@@ -20,6 +20,7 @@ use crate::browser_service::{
     BrowserRpcContext, FabushiBrowserRpcHandler, LiveBrowserRpcConfig, LiveBrowserRpcService,
     is_browser_rpc_method,
 };
+use crate::federation::FabushiFederationService;
 use crate::memory::FabushiMemoryService;
 use crate::storage::FabushiStateDb;
 
@@ -37,6 +38,7 @@ pub use workspace_ops::FabushiWorkspaceOps;
 pub struct FabushiServerOps {
     state_db: Arc<FabushiStateDb>,
     bots: Arc<FabushiBotsOps>,
+    federation: Arc<FabushiFederationService>,
     workspace: Arc<FabushiWorkspaceOps>,
     browser_rpc: Arc<RwLock<Arc<dyn FabushiBrowserRpcHandler>>>,
     browser_rpc_custom: Arc<std::sync::atomic::AtomicBool>,
@@ -50,6 +52,10 @@ impl FabushiServerOps {
     ) -> Self {
         let browser_dir = worktrees_root.join("browser_service");
         let bots = Arc::new(FabushiBotsOps::new(Arc::clone(&state_db), memory));
+        let federation = Arc::new(FabushiFederationService::new(
+            Arc::clone(&state_db),
+            Some(Arc::clone(&bots)),
+        ));
         let workspace = Arc::new(FabushiWorkspaceOps::new(
             Arc::clone(&state_db),
             worktrees_root,
@@ -59,6 +65,7 @@ impl FabushiServerOps {
         Self {
             state_db,
             bots,
+            federation,
             workspace,
             browser_rpc: Arc::new(RwLock::new(default_browser_rpc)),
             browser_rpc_custom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -113,6 +120,10 @@ impl FabushiServerOps {
 
     pub fn bots(&self) -> &Arc<FabushiBotsOps> {
         &self.bots
+    }
+
+    pub fn federation(&self) -> &Arc<FabushiFederationService> {
+        &self.federation
     }
 
     pub fn workspace(&self) -> &Arc<FabushiWorkspaceOps> {

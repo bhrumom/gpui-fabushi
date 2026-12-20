@@ -145,6 +145,15 @@ pub enum ScenesWorkspaceEvent {
         manifest: fabushi_harness::apps::FabushiAppManifestV1,
         also_publish_to_market: bool,
     },
+    ConnectExternalSite {
+        url: String,
+    },
+    SyncExternalSite {
+        domain: String,
+    },
+    RemoveExternalSite {
+        domain: String,
+    },
     EnsureFappPluginInstalled {
         app_id: String,
         version: String,
@@ -5572,6 +5581,25 @@ impl ScenesWorkspace {
                     }
                 }
             }
+            PublishTargetMode::ExternalSiteBot => {
+                let raw_url = self.state.publish_draft.site_url.trim().to_string();
+                if raw_url.is_empty() {
+                    self.state.publish_draft.error_message = Some(
+                        tr_str(
+                            &self.language_id,
+                            "请输入公开网站域名或 API 地址（例如 https://sarvakosa.com）",
+                            "Enter a public website domain or API URL (e.g. https://sarvakosa.com)",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.state.publish_draft.submitting = true;
+                self.state.publish_draft.error_message = None;
+                cx.emit(ScenesWorkspaceEvent::ConnectExternalSite { url: raw_url });
+                cx.notify();
+            }
             PublishTargetMode::CodeScene => {
                 if !self.is_authenticated {
                     cx.emit(ScenesWorkspaceEvent::RequireAuth {
@@ -5594,6 +5622,22 @@ impl ScenesWorkspace {
                 }
             }
         }
+    }
+
+    pub fn set_connected_federated_sites(
+        &mut self,
+        sites: Vec<super::state::ConnectedFederatedSiteSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.connected_federated_sites = sites;
+        cx.notify();
+    }
+
+    pub fn finish_external_site_connect(&mut self, cx: &mut Context<Self>) {
+        self.state.publish_draft.submitting = false;
+        self.state.publish_draft.error_message = None;
+        self.state.publish_draft.site_url.clear();
+        self.close_publish_modal(cx);
     }
 
     pub fn submit_comment_draft(&mut self, cx: &mut Context<Self>) {
@@ -5637,6 +5681,7 @@ impl ScenesWorkspace {
             SceneInputField::PublishTags => Some(&mut self.state.publish_draft.tags_csv),
             SceneInputField::PublishHtml => Some(&mut self.state.publish_draft.html_bundle),
             SceneInputField::PublishLaunchUrl => Some(&mut self.state.publish_draft.launch_url),
+            SceneInputField::PublishSiteUrl => Some(&mut self.state.publish_draft.site_url),
             SceneInputField::PublishVideoUrl => Some(&mut self.state.publish_draft.video_url),
             SceneInputField::PublishRepoUrl => Some(&mut self.state.publish_draft.source_repo_url),
         }

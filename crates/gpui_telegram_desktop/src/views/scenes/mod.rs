@@ -23,9 +23,10 @@ pub use pool::{
     should_loading_finished_mark_warm_ready, should_reload_slot_on_plugin_installed,
 };
 pub use state::{
-    DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS, ImmersiveAuthorInfo, ImmersiveFeedFilter, ImmersiveFeedItem,
-    ImmersiveItemPayload, PublishSceneDraft, STARTER_THREE_SCENE_TEMPLATE, SceneInputField,
-    ScenesWorkspaceState, TelemetryDisplayFingerprint, displayed_fps_bucket,
+    ConnectedFederatedSiteSummary, DOUYIN_WHEEL_SWITCH_DEBOUNCE_MS, ImmersiveAuthorInfo,
+    ImmersiveFeedFilter, ImmersiveFeedItem, ImmersiveItemPayload, PublishSceneDraft,
+    STARTER_THREE_SCENE_TEMPLATE, SceneInputField, ScenesWorkspaceState,
+    TelemetryDisplayFingerprint, displayed_fps_bucket,
 };
 pub use workspace::{
     ScenesWorkspace, ScenesWorkspaceEvent, encode_bgra_snapshot_to_poster_jpeg,

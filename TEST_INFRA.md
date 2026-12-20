@@ -6665,3 +6665,31 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, all `crates/fabushi_harness/src/**/*.rs` <= 800 lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 (`CAP-01..05`) violations**; `inherited/` untouched; `crates/browser-policy/Cargo.toml` zero `{ workspace = true }`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions vs `origin/main`).
+
+---
+
+### Fabushi Decentralized Site-as-a-Bot Federation & Open Swipe Ecosystem (`fabushi.site/v1`, Live `sarvakosa.com`) (Append-Only Verification Record, 2026-12-19)
+
+- **Scope & Architectural Surface**:
+  - **Architecture PRD & Reference Manifest**:
+    - Authored `PRD/2026-12-19-fabushi-federated-site-bot-and-open-swipe-ecosystem.md` and drop-in reference manifest `docs/federation/sarvakosa-well-known-fabushi.example.json`.
+  - **Layer 1 Unified Federation Kernel (`crates/fabushi_harness/src/federation/*`, mounted on `FabushiServerOps::federation()`)**:
+    - Implemented 8 modular files (`types.rs`, `parsers_web.rs`, `parsers.rs`, `parsers_commerce.rs`, `discovery.rs`, `store.rs`, `mod.rs`, `tests.rs` — all `<= 632` lines, strictly within H1 `<= 800`-line ratchet).
+    - 4-tier auto-discovery over SSRF-hardened `SafeHttpClient` (2 MiB bounded response cap): native `/.well-known/fabushi.json` (`fabushi.site/v1`), direct JSON Feed 1.1 (`_fabushi` extensions), zero-code AI/GEO Knowledge + OpenAPI (`/.well-known/ai-knowledge.json` + `/openapi.json` + Atom/RSS), and zero-code UCP (`/.well-known/ucp`) / Shopify (`/products.json`) / WooCommerce (`/wp-json/wc/store/v1/products`) / HTML `<link rel="alternate">`.
+    - **Site-as-a-Bot**: Every onboarded website automatically syncs a deterministic `site_bot_<domain>` `BotRecord` into `FabushiBotsOps`, scans declared/derived Skills through `crate::skills::scan_skill_content` (fail-closed on `Blocked`), enforces same-origin GET-only read-only skill execution with `untrusted_external_data: true`, converts external MiniApps / Web & 3D Games into `FabushiAppManifestV1` (`HostedUrl`), ranks Swipe Feed items via 128-dim `reco_embed` + `UserInterestProfile` with multi-source round-robin diversity, and persists in `FabushiStateDb` `kv_state` (`fed:site:*`, `fed:items:*`, preserving `CURRENT_SCHEMA_VERSION = 12`).
+  - **Layer 3 Server, CLI & Desktop "刷一刷" Integration**:
+    - Server (`crates/gpui_telegram_server/src/routes/{fabushi_federation.rs,fabushi_harness.rs,mod.rs}`): mounted canonical `AuthBearer`-gated `/api/v1/fabushi/federation/{discover,sites,sites/{domain},sites/{domain}/sync,sites/{domain}/skills/{slug}/invoke,feed,apps}`.
+    - CLI (`crates/gpui_telegram_cli/src/{unified_parser.rs,fabushi_harness_cmd.rs}`): added `fabushi federation|site|sites <discover|connect|list|get|sync|remove|feed|apps|invoke>` with zero `gpui_telegram_desktop` dependency (`H5` PASS).
+    - Desktop (`crates/gpui_telegram_desktop/src/views/{app_shell/{fabushi_local_harness.rs,shell_scenes.rs},scenes/{state.rs,mod.rs,workspace.rs,render_overlays.rs}}`): mounted local-first `FabushiLocalHarness::federation_service()`, added `PublishTargetMode::ExternalSiteBot` onboarding UI with `https://sarvakosa.com` quick-fill & connected Site Bot Sync/Remove management, and projected live federated items / external MiniApps & Games into the unified "刷一刷" feed as `HostedUrl` cards authored by each site's Bot.
+- **Automated Verification Evidence (All Executed & Green)**:
+  - `cargo test --offline --locked -p fabushi_harness --lib federation::tests`: **4 / 4 PASS** (SSRF/same-origin fail-closed, `fabushi.site/v1` native manifest + malicious skill blocking + 3D Game, zero-code `sarvakosa.com` AI Knowledge/OpenAPI/Atom/GEO parsing, Shopify/WooCommerce/UCP/JSON Feed + 128-dim interest ranking).
+  - `cargo test --offline --locked -p fabushi_harness --lib live_sarvakosa_onboarding_and_skill_invocation -- --ignored --nocapture`: **1 / 1 PASS** (0.68s LIVE against `https://sarvakosa.com`: `tier=ZeroCodeAiKnowledge`, `bot_id=site_bot_sarvakosa_com`, `handle=@sarvakosa.com`, `skills_bound=4` [`sarvakosa-getprimarysourcecitations`, `sarvakosa-getbuddhistentity`, `sarvakosa-searchbuddhistknowledge`, `sarvakosa-getcorpusstats`], `apps_registered=1` [`org.fabushi.fed.sarvakosa-com`], `items_ingested=71`, live skill invocation for `"大悲咒"` HTTP 200 with `4` hits).
+  - `cargo test --offline --locked -p fabushi_harness --lib server_ops`: **4 / 4 PASS**.
+  - `cargo test --offline --locked -p gpui_telegram_cli --lib`: **43 / 43 PASS** (including `parses_federation_site_bot_commands`).
+  - `cargo test --offline --locked -p gpui_telegram_server --test fabushi_federation_routes_tests`: **1 / 1 PASS** (`401` unauth fail-closed, `403` SSRF loopback/IMDS fail-closed, `fabushi.site/v1` onboarding, `/federation/{sites,feed,apps}`, `/bots` Site-as-a-Bot + `skill_projects` verification, `DELETE` cleanup) + `--test fabushi_scenes_routes_tests`: **1 / 1 PASS**.
+  - `cargo check --offline --locked -p fabushi_harness -p gpui_telegram_cli -p gpui_telegram_server` & `-p gpui_telegram_desktop --lib` & `-p gpui_telegram_desktop --test fabushi_scenes_desktop_tests`: **PASS** (zero warnings in all added/modified federation files).
+- **Mandatory Delivery Guardrails (2026-12-19)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN** (single root `target/`, zero nested `target/`).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, 401 files scanned, max 799 lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 violations**; `inherited/` untouched; `crates/browser-policy/Cargo.toml` zero `{ workspace = true }`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions).

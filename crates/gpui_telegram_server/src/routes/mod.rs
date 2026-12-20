@@ -22,6 +22,7 @@ pub mod devices;
 pub mod e2ee;
 pub mod extension_bridge;
 pub mod extension_sign_in;
+pub mod fabushi_federation;
 pub mod fabushi_harness;
 pub mod fabushi_miniapp_mount;
 pub mod fabushi_miniapp_proxy;

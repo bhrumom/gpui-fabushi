@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use fabushi_harness::apps::{InstalledAppStatus, build_interactive_fapp_package, is_valid_app_id};
+use fabushi_harness::federation::{FederatedFeedQuery, FederatedItemKind, format_minor_price};
 use fabushi_harness::scenes::DynamicSceneRegistration;
 use gpui::*;
 use gpui_telegram_client::net::api_fapp_apps::ConditionalFetch;
@@ -13,7 +14,7 @@ use gpui_telegram_proto::fabushi_scenes_contracts::{
     CodeSceneFeedTab, CreateCodeSceneRequest, ScenesListQuery,
 };
 use gpui_telegram_proto::miniapp_package_contracts::{
-    AppDistributionKind, InteractivePluginSpec,
+    AppDistributionKind, InteractiveAssetKind, InteractivePluginSpec, InteractiveRenderEngine,
 };
 use tokio::sync::Semaphore;
 
@@ -27,8 +28,8 @@ use crate::views::nav_rail::NavDestination;
 use crate::views::scenes::state::MAX_CONCURRENT_CLOUD_PREFETCHES;
 use crate::views::scenes::workspace::decode_image_bytes_to_render_image;
 use crate::views::scenes::{
-    ImmersiveAuthorInfo, ImmersiveFeedItem, ImmersiveItemPayload, ScenesWorkspace,
-    ScenesWorkspaceEvent,
+    ConnectedFederatedSiteSummary, ImmersiveAuthorInfo, ImmersiveFeedItem, ImmersiveItemPayload,
+    ScenesWorkspace, ScenesWorkspaceEvent,
 };
 use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
@@ -175,6 +176,7 @@ impl AppShell {
         })
         .detach();
         self.scenes_workspace = Some(created.clone());
+        self.sync_connected_federated_sites_to_scenes(cx);
         self.refresh_remote_fworld_manifest(cx);
         created
     }
@@ -369,6 +371,119 @@ impl AppShell {
                     featured_rank: remote_meta_by_id.get(&key).map(|rm| rm.rank),
                 },
             });
+        }
+
+        // 2b. Decentralized Federated External Sites ("Site-as-a-Bot": knowledge, independent
+        //     store goods, external MiniApps, and Web/3D Games) from local FabushiFederationService
+        let local_harness = self.ensure_fabushi_harness();
+        let fed_service = local_harness.federation_service();
+        let fed_sites = fed_service.list_sites().unwrap_or_default();
+        let site_skills_by_domain: HashMap<String, usize> = fed_sites
+            .iter()
+            .map(|s| (s.domain.clone(), s.skills.len()))
+            .collect();
+        if let Ok(fed_items) = fed_service.list_feed_items(&FederatedFeedQuery::default()) {
+            for fed in fed_items {
+                let key = fed.id.trim().to_ascii_lowercase();
+                if !seen_ids.insert(key) {
+                    continue;
+                }
+                let launch_url = fed
+                    .media
+                    .stage_url
+                    .clone()
+                    .unwrap_or_else(|| fed.canonical_url.clone());
+                let (category, asset_kind) = match fed.kind {
+                    FederatedItemKind::Game => ("game".to_string(), InteractiveAssetKind::WebGame),
+                    FederatedItemKind::Scene3d => {
+                        ("entertainment".to_string(), InteractiveAssetKind::Scene3d)
+                    }
+                    FederatedItemKind::Product => {
+                        ("commerce".to_string(), InteractiveAssetKind::UiPlugin)
+                    }
+                    FederatedItemKind::MiniApp => {
+                        let cat = fed
+                            .app
+                            .as_ref()
+                            .map(|a| a.category.clone())
+                            .unwrap_or_else(|| "reference".to_string());
+                        (cat, InteractiveAssetKind::UiPlugin)
+                    }
+                    FederatedItemKind::Knowledge
+                    | FederatedItemKind::Media
+                    | FederatedItemKind::Moment => {
+                        ("reference".to_string(), InteractiveAssetKind::UiPlugin)
+                    }
+                };
+                let mut tags = fed.tags.clone();
+                if let Some(ref comm) = fed.commerce {
+                    tags.insert(0, format_minor_price(comm.price_cents, &comm.currency));
+                }
+                if let Some(&sc) = site_skills_by_domain.get(&fed.source_domain)
+                    && sc > 0
+                {
+                    tags.push(format!("Bot Skills: {sc}"));
+                }
+                let slug = fabushi_harness::scenes::sanitize_scene_slug(&fed.id);
+                let author = ImmersiveAuthorInfo {
+                    actor_id: fed.bot_id.clone(),
+                    is_bot: true,
+                    bot_id: None,
+                    display_name: fed.bot_name.clone(),
+                    handle: fed.bot_handle.clone(),
+                    avatar_seed: fed.source_domain.clone(),
+                    avatar_shape: None,
+                    avatar_color: "#0EA5E9".to_string(),
+                    avatar_url: fed.bot_avatar_url.clone(),
+                };
+                let icon_emoji = fed
+                    .app
+                    .as_ref()
+                    .and_then(|a| a.icon_emoji.clone())
+                    .unwrap_or_else(|| fed.kind.default_emoji().to_string());
+                items.push(ImmersiveFeedItem {
+                    id: fed.id.clone(),
+                    title: fed.title.clone(),
+                    description: fed.summary.clone(),
+                    tags,
+                    author,
+                    likes_count: 0,
+                    comments_count: 0,
+                    bookmarks_count: 0,
+                    is_liked: false,
+                    is_bookmarked: false,
+                    created_at: fed.published_at_ms,
+                    payload: ImmersiveItemPayload::UiPlugin {
+                        app_id: fed.id.clone(),
+                        slug,
+                        version: "1.0.0".to_string(),
+                        category,
+                        icon_emoji: Some(icon_emoji),
+                        distribution_kind: AppDistributionKind::HostedUrl,
+                        launch_url: Some(launch_url),
+                        download_url: fed.app.as_ref().and_then(|a| a.fapp_download_url.clone()),
+                        local_fapp_path: None,
+                        installed: true,
+                        interactive: Some(InteractivePluginSpec {
+                            has_ui: true,
+                            swipe_feed_eligible: true,
+                            asset_kind,
+                            render_engine: if asset_kind.is_3d() {
+                                InteractiveRenderEngine::WebGl2
+                            } else {
+                                InteractiveRenderEngine::Dom
+                            },
+                            has_audio: fed.media.audio_url.is_some()
+                                || fed.media.video_url.is_some(),
+                            cover_asset: fed.media.cover_url.clone(),
+                            controls_hint: fed.media.controls_hint.clone(),
+                            source_attribution: Some(fed.source_domain.clone()),
+                            ..Default::default()
+                        }),
+                        featured_rank: None,
+                    },
+                });
+            }
         }
 
         // 3. Remote Cloud Plugin Market catalog UI plugins (streamed on demand & prefetched)
@@ -1570,6 +1685,15 @@ impl AppShell {
             } => {
                 self.publish_hosted_web_game_from_scenes(manifest, also_publish_to_market, cx);
             }
+            ScenesWorkspaceEvent::ConnectExternalSite { url } => {
+                self.connect_external_site_from_scenes(url, cx);
+            }
+            ScenesWorkspaceEvent::SyncExternalSite { domain } => {
+                self.sync_external_site_from_scenes(domain, cx);
+            }
+            ScenesWorkspaceEvent::RemoveExternalSite { domain } => {
+                self.remove_external_site_from_scenes(domain, cx);
+            }
             ScenesWorkspaceEvent::EnsureFappPluginInstalled {
                 app_id,
                 version,
@@ -1966,5 +2090,115 @@ impl AppShell {
             });
         })
         .detach();
+    }
+
+    fn build_connected_federated_site_summaries(&mut self) -> Vec<ConnectedFederatedSiteSummary> {
+        let harness = self.ensure_fabushi_harness();
+        harness
+            .federation_service()
+            .list_sites()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|site| ConnectedFederatedSiteSummary {
+                domain: site.domain,
+                bot_id: site.bot.bot_id,
+                bot_name: site.bot.display_name,
+                handle: site.bot.handle,
+                discovery_tier: site.discovery_tier.as_str().to_string(),
+                skills_count: site.skills.len(),
+                skill_slugs: site.skills.into_iter().map(|s| s.slug).collect(),
+                apps_count: site.apps.len(),
+                items_count: site.item_count,
+            })
+            .collect()
+    }
+
+    pub fn sync_connected_federated_sites_to_scenes(&mut self, cx: &mut Context<Self>) {
+        let summaries = self.build_connected_federated_site_summaries();
+        if let Some(sw) = self.scenes_workspace.clone() {
+            sw.update(cx, |w, wcx| {
+                w.set_connected_federated_sites(summaries, wcx);
+            });
+        }
+    }
+
+    fn connect_external_site_from_scenes(&mut self, url: String, cx: &mut Context<Self>) {
+        let harness = self.ensure_fabushi_harness();
+        let fed = Arc::clone(harness.federation_service());
+        let handle = resolve_browser_tokio_handle(None);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = handle
+                .spawn(async move { fed.connect_site(&url).await })
+                .await;
+            let _ = weak.update(app, |shell, cx| match res {
+                Ok(Ok(report)) => {
+                    let first_item_id = report.sample_items.first().map(|it| it.id.clone());
+                    shell.sync_connected_federated_sites_to_scenes(cx);
+                    shell.push_moments_items_to_scenes_workspace(cx);
+                    if let Some(sw) = shell.scenes_workspace.clone() {
+                        sw.update(cx, |w, wcx| {
+                            w.finish_external_site_connect(wcx);
+                            if let Some(ref fid) = first_item_id {
+                                w.focus_plugin_or_item(fid, wcx);
+                            }
+                        });
+                    }
+                    eprintln!(
+                        "[fabushi-federation] onboarded site domain={} bot_id={} skills={} apps={} items={}",
+                        report.site.domain,
+                        report.bot_id,
+                        report.skills_bound,
+                        report.apps_registered,
+                        report.items_ingested
+                    );
+                }
+                Ok(Err(err)) => {
+                    if let Some(sw) = shell.scenes_workspace.clone() {
+                        sw.update(cx, |w, wcx| {
+                            w.on_publish_failed(err.to_string(), wcx);
+                        });
+                    }
+                }
+                Err(err) => {
+                    if let Some(sw) = shell.scenes_workspace.clone() {
+                        sw.update(cx, |w, wcx| {
+                            w.on_publish_failed(format!("federation task failed: {err}"), wcx);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sync_external_site_from_scenes(&mut self, domain: String, cx: &mut Context<Self>) {
+        let harness = self.ensure_fabushi_harness();
+        let fed = Arc::clone(harness.federation_service());
+        let handle = resolve_browser_tokio_handle(None);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let res = handle
+                .spawn(async move { fed.sync_site(&domain).await })
+                .await;
+            let _ = weak.update(app, |shell, cx| {
+                if let Ok(Ok(_)) = res {
+                    shell.sync_connected_federated_sites_to_scenes(cx);
+                    shell.push_moments_items_to_scenes_workspace(cx);
+                } else if let Ok(Err(err)) = res
+                    && let Some(sw) = shell.scenes_workspace.clone()
+                {
+                    sw.update(cx, |w, wcx| {
+                        w.on_publish_failed(err.to_string(), wcx);
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn remove_external_site_from_scenes(&mut self, domain: String, cx: &mut Context<Self>) {
+        let harness = self.ensure_fabushi_harness();
+        let _ = harness.federation_service().remove_site(&domain);
+        self.sync_connected_federated_sites_to_scenes(cx);
+        self.push_moments_items_to_scenes_workspace(cx);
     }
 }

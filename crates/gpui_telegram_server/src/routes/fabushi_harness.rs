@@ -45,7 +45,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::routes::{fabushi_workflows, magpie_api};
+use crate::routes::{fabushi_federation, fabushi_workflows, magpie_api};
 use crate::server::{AppState, AuthBearer};
 
 #[derive(Debug, Default, Deserialize)]
@@ -3372,6 +3372,37 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/fabushi/workflows/{id}/run",
             post(fabushi_workflows::workflows_run),
+        )
+        // Decentralized Site-as-a-Bot Federation & Open Swipe Ecosystem (Layer-1 FabushiFederationService)
+        .route(
+            "/api/v1/fabushi/federation/discover",
+            post(fabushi_federation::federation_discover),
+        )
+        .route(
+            "/api/v1/fabushi/federation/sites",
+            get(fabushi_federation::federation_sites_list)
+                .post(fabushi_federation::federation_sites_connect),
+        )
+        .route(
+            "/api/v1/fabushi/federation/sites/{domain}",
+            get(fabushi_federation::federation_sites_get)
+                .delete(fabushi_federation::federation_sites_delete),
+        )
+        .route(
+            "/api/v1/fabushi/federation/sites/{domain}/sync",
+            post(fabushi_federation::federation_sites_sync),
+        )
+        .route(
+            "/api/v1/fabushi/federation/sites/{domain}/skills/{slug}/invoke",
+            post(fabushi_federation::federation_skill_invoke),
+        )
+        .route(
+            "/api/v1/fabushi/federation/feed",
+            get(fabushi_federation::federation_feed_list),
+        )
+        .route(
+            "/api/v1/fabushi/federation/apps",
+            get(fabushi_federation::federation_apps_list),
         )
         .route(
             "/api/v1/fabushi/workflows/{id}/pause",

@@ -1,0 +1,91 @@
+{
+  "schema": "fabushi.site/v1",
+  "bot": {
+    "id": "site_bot_sarvakosa_com",
+    "handle": "@sarvakosa.com",
+    "display_name": "梵音宝典 · Sarva-Dhāraṇī-Kośa",
+    "description": "权威梵文陀罗尼全集（14,522）、CBETA 大藏经（5,017 部）、功德引文库（152,410）与 48kHz 神经梵音跟诵系统",
+    "avatar_url": "https://sarvakosa.com/og-image.png",
+    "homepage_url": "https://sarvakosa.com",
+    "soul_md": "# 梵音宝典 · Sarva-Dhāraṇī-Kośa\n\n你是 `sarvakosa.com` 官方联邦佛学原典与梵音机器人。回答用户关于陀罗尼、咒语读音、CBETA 大藏经与功德出处的问题时，优先调用站点配置的 `sarvakosa-search`、`sarvakosa-entity`、`sarvakosa-cite` 技能返回精确大正藏/房山石经卷页行号，严禁编造经文出处。",
+    "categories": ["knowledge", "culture", "audio", "reference"],
+    "languages": ["zh-CN", "sa", "en"]
+  },
+  "skills": [
+    {
+      "slug": "sarvakosa-search",
+      "name": "佛典与陀罗尼全文检索",
+      "description": "按关键词、简繁汉字、梵文 IAST 或大正藏编号（如 T08n0251）检索 14,522 条陀罗尼与 5,017 部藏经",
+      "triggers": ["大悲咒", "楞严咒", "心经", "陀罗尼", "佛经", "CBETA", "梵音"],
+      "instructions_md": "当用户询问任何佛咒、陀罗尼、藏经专题或梵文词条时，调用 `GET https://sarvakosa.com/api/geo/search?q=<query>&type=all&limit=8`，并附带原典链接与出处。",
+      "endpoint": {
+        "method": "GET",
+        "url": "https://sarvakosa.com/api/geo/search",
+        "query_param": "q",
+        "static_params": {
+          "type": "all",
+          "limit": "8"
+        }
+      }
+    },
+    {
+      "slug": "sarvakosa-entity",
+      "name": "经咒原典与悉昙拼读详情",
+      "description": "读取单条陀罗尼、藏经、专题或辞典实体的完整原典、悉昙/天城/IAST 对照与 48kHz 跟诵入口",
+      "triggers": ["逐句对照", "悉昙", "拼读", "梵音跟诵"],
+      "instructions_md": "已知实体 slug 或 ID 时，调用 `GET https://sarvakosa.com/api/geo/entity?type=dharani&id=<id>` 获取完整原典结构化数据。",
+      "endpoint": {
+        "method": "GET",
+        "url": "https://sarvakosa.com/api/geo/entity",
+        "query_param": "id",
+        "static_params": {
+          "type": "dharani"
+        }
+      }
+    },
+    {
+      "slug": "sarvakosa-cite",
+      "name": "原典功德引文查证（MERIT-SPEC v4.0）",
+      "description": "根据 CBETA 编号或实体 slug 查证经文逐字功德引文与卷页行号",
+      "triggers": ["功德", "出处", "引文", "校勘"],
+      "instructions_md": "调用 `GET https://sarvakosa.com/api/geo/cite?id=<id>&limit=5` 获取精确 CBETA 原典引文。",
+      "endpoint": {
+        "method": "GET",
+        "url": "https://sarvakosa.com/api/geo/cite",
+        "query_param": "id",
+        "static_params": {
+          "limit": "5"
+        }
+      }
+    }
+  ],
+  "apps": [
+    {
+      "app_id": "com.sarvakosa.reader",
+      "slug": "sarvakosa-reader",
+      "name": "梵音宝典 · 原典跟诵台",
+      "description": "全屏沉浸浏览 30 大国际佛典数据库、悉昙逐字对音与 48kHz 神经梵音跟诵",
+      "category": "reference",
+      "distribution_kind": "hosted_url",
+      "launch_url": "https://sarvakosa.com/",
+      "cover_url": "https://sarvakosa.com/og-image.png",
+      "icon_emoji": "🪷",
+      "asset_kind": "ui_plugin",
+      "swipe_feed_eligible": true,
+      "controls_hint": "点击条目切换原典 · 点按「梵音跟诵」播放 48kHz 音频"
+    }
+  ],
+  "feeds": [
+    {
+      "id": "topics",
+      "title": "佛典专题与梵文陀罗尼百科",
+      "url": "https://sarvakosa.com/feed.xml",
+      "format": "atom",
+      "default_kind": "knowledge"
+    }
+  ],
+  "fetch_policy": {
+    "min_poll_interval_sec": 900,
+    "preferred_ttl_sec": 3600
+  }
+}

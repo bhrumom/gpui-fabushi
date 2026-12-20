@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.70.0",
+    "date": "2026-12-20",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.70.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "正式推出 **Fabushi 去中心化网站即 Bot 联邦与开放「刷一刷」生态（`fabushi.site/v1`）**：任何外部网站、独立电商或知识库只需一个网址即可零上传快速入驻，自动成为具备真实域名身份、配置 Skills 能力与原生内容流的 Fabushi Bot，全面支持外部**小程序（MiniApp）、H5/WebGL/3D 小游戏、互动场景、独立站商品与知识卡片**直连「刷一刷」。",
+            "内置 4 级渐进式自动发现引擎与 **`https://sarvakosa.com` 真实零改动接入**：依次支持原生 `/.well-known/fabushi.json`、JSON Feed 1.1（含 `_fabushi` 互动/商品扩展）、AI/GEO 知识图谱 + OpenAPI（自动发现 `sarvakosa.com` 的 `/.well-known/ai-knowledge.json`、`/openapi.json` 与 `/feed.xml`，一键生成 `site_bot_sarvakosa_com`、绑定 4 项实时检索 Skills、注册互动阅读小程序并入流真实内容），以及零代码适配 UCP（`/.well-known/ucp`）、Shopify `/products.json`、WooCommerce Store API 与标准 Atom/RSS。",
+            "全链路安全加固与三端接入：统一复用 SSRF 防护与 2 MiB 有界拉取、外部 Skill 静态安全扫描（阻断恶意指令与提示词注入）、同源只读 `GET` 技能调用及 128 维本地兴趣排序；新增服务端 `/api/v1/fabushi/federation/*` 规范接口、CLI `fabushi federation|site` 命令簇，以及桌面端「刷一刷」发布弹窗内的「外部网站 / Bot 接入」管理界面（内置 `sarvakosa.com` 一键接入、同步与移除）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched **Fabushi Decentralized Site-as-a-Bot Federation & Open Swipe Ecosystem (`fabushi.site/v1`)**: any external website, knowledge hub, or independent storefront can onboard via a single URL without manual platform re-uploads, automatically becoming a first-class Fabushi Bot with verified domain identity, security-scanned Skills, and live Swipe Feed streams for **external MiniApps, H5/WebGL/3D games, interactive scenes, storefront products, and knowledge cards**.",
+            "Added a 4-tier progressive discovery engine with **zero-code live onboarding for `https://sarvakosa.com`**: natively supports `/.well-known/fabushi.json`, JSON Feed 1.1 (`_fabushi` commerce/interactive extensions), AI/GEO knowledge graphs + OpenAPI (automatically discovering `sarvakosa.com`'s `/.well-known/ai-knowledge.json`, `/openapi.json`, and `/feed.xml` to provision `site_bot_sarvakosa_com`, bind 4 live search/citation Skills, register an interactive reader app, and ingest real items), plus zero-code adapters for UCP (`/.well-known/ucp`), Shopify `/products.json`, WooCommerce Store API, and Atom/RSS.",
+            "Hardened end-to-end across Kernel, Server, CLI, and Desktop: enforces SSRF-safe bounded HTTP fetching (2 MiB cap), fail-closed static Skill security scanning, same-origin read-only `GET` skill execution, and 128-dim local interest ranking; shipped canonical `/api/v1/fabushi/federation/*` APIs, `fabushi federation|site` CLI commands, and Desktop Swipe Feed external Site-Bot onboarding UI with one-click `sarvakosa.com` fill, sync, and removal."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.69.3",
     "date": "2026-12-17",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.69.3",

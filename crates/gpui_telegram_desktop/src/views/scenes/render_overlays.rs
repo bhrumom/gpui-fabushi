@@ -13,7 +13,7 @@ use crate::theme::{IconName, TdesktopThemePalette};
 
 use super::render_stage::resolve_stage_image_source;
 use super::state::{ImmersiveAuthorInfo, ImmersiveFeedItem, SceneInputField};
-use super::workspace::ScenesWorkspace;
+use super::workspace::{ScenesWorkspace, ScenesWorkspaceEvent};
 
 pub(super) fn format_scene_count(n: i64) -> String {
     if n >= 10_000 {
@@ -549,6 +549,8 @@ pub(super) fn render_publish_scene_modal(
     let also_publish = draft.also_publish_to_market;
     let identities = ws.state.available_publish_identities.clone();
     let selected_actor_id = draft.selected_actor_id.clone();
+    let connected_sites = ws.state.connected_federated_sites.clone();
+    let is_external_site = target_mode == PublishTargetMode::ExternalSiteBot;
 
     div()
         .id("scenes-publish-modal-backdrop")
@@ -605,8 +607,8 @@ pub(super) fn render_publish_scene_modal(
                                         .text_color(rgb(0xFFFFFF))
                                         .child(tr_str(
                                             lang,
-                                            "发布互动插件 / 3D 世界 / 游戏",
-                                            "Publish Interactive Plugin / 3D World / Game",
+                                            "发布作品 / 接入去中心化外部网站",
+                                            "Publish Asset / Connect Decentralized Site",
                                         )),
                                 ),
                         )
@@ -615,26 +617,36 @@ pub(super) fn render_publish_scene_modal(
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .when(target_mode != PublishTargetMode::OnlineWebGame, |el| {
-                                    el.child(
-                                        div()
-                                            .id("scenes-publish-template-btn")
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(8.0))
-                                            .bg(rgba(0x25F4EE1E))
-                                            .hover(|s| s.bg(rgba(0x25F4EE30)))
-                                            .cursor_pointer()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(0x5EEAD4))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.state.publish_draft.load_starter_template();
-                                                cx.notify();
-                                            }))
-                                            .child(tr_str(lang, "填入 3D 模板", "Load 3D Starter")),
-                                    )
-                                })
+                                .when(
+                                    target_mode != PublishTargetMode::OnlineWebGame
+                                        && !is_external_site,
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .id("scenes-publish-template-btn")
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgba(0x25F4EE1E))
+                                                .hover(|s| s.bg(rgba(0x25F4EE30)))
+                                                .cursor_pointer()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0x5EEAD4))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state
+                                                        .publish_draft
+                                                        .load_starter_template();
+                                                    cx.notify();
+                                                }))
+                                                .child(tr_str(
+                                                    lang,
+                                                    "填入 3D 模板",
+                                                    "Load 3D Starter",
+                                                )),
+                                        )
+                                    },
+                                )
                                 .child(
                                     div()
                                         .id("scenes-publish-close-btn")
@@ -683,7 +695,6 @@ pub(super) fn render_publish_scene_modal(
                             )
                         })
                         .child(
-                            // Publish target mode selector: Interactive .fapp Plugin / Online Web Game / Code Scene
                             div()
                                 .flex()
                                 .flex_col()
@@ -693,7 +704,7 @@ pub(super) fn render_publish_scene_modal(
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(0xCBD5E1))
-                                        .child(tr_str(lang, "发布形态", "Publish Format")),
+                                        .child(tr_str(lang, "发布 / 接入形态", "Publish / Connect Format")),
                                 )
                                 .child(div().flex().flex_wrap().gap(px(8.0)).children(
                                     PublishTargetMode::ALL.into_iter().map(|mode| {
@@ -701,13 +712,18 @@ pub(super) fn render_publish_scene_modal(
                                         let lbl = match mode {
                                             PublishTargetMode::InteractivePlugin => tr_str(
                                                 lang,
-                                                "标准插件包 (.fapp · 同步市场与刷一刷)",
-                                                "Plugin Package (.fapp · Market & Swipe)",
+                                                "标准插件包 (.fapp)",
+                                                "Plugin Package (.fapp)",
                                             ),
                                             PublishTargetMode::OnlineWebGame => tr_str(
                                                 lang,
                                                 "在线 Web 游戏 (HTTPS)",
                                                 "Online Web Game (HTTPS)",
+                                            ),
+                                            PublishTargetMode::ExternalSiteBot => tr_str(
+                                                lang,
+                                                "外部网站 / Bot 接入 (开放协议)",
+                                                "Connect Site-as-a-Bot (Open Feed)",
                                             ),
                                             PublishTargetMode::CodeScene => tr_str(
                                                 lang,
@@ -741,7 +757,207 @@ pub(super) fn render_publish_scene_modal(
                                     }),
                                 )),
                         )
-                        .when(!identities.is_empty(), |el| {
+                        .when(is_external_site, |el| {
+                            el.child(
+                                div()
+                                    .p(px(12.0))
+                                    .rounded(px(12.0))
+                                    .bg(rgba(0x0EA5E918))
+                                    .border_1()
+                                    .border_color(rgba(0x38BDF840))
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(0xE0F2FE))
+                                    .child(tr_str(
+                                        lang,
+                                        "一个网站 = 一个机器人 Bot + Skills + 全生态内容源。输入任意域名或 API 链接（自动兼容 /.well-known/fabushi.json、AI Knowledge/OpenAPI、Shopify/WooCommerce 独立站、UCP、RSS/Atom 与在线小游戏），一键入驻「刷一刷」。",
+                                        "1 Website = 1 Fabushi Bot + Skills + Open Ecosystem Feed. Enter any domain or API URL (supports /.well-known/fabushi.json, AI Knowledge/OpenAPI, Shopify/WooCommerce, UCP, RSS/Atom & Web Games) to onboard directly into Swipe.",
+                                    )),
+                            )
+                            .child(render_publish_field(
+                                "scenes-pub-site-url",
+                                tr_str(
+                                    lang,
+                                    "外部网站域名或开放接口 URL *",
+                                    "External Website Domain or Open Feed URL *",
+                                ),
+                                "https://sarvakosa.com",
+                                &draft.site_url,
+                                SceneInputField::PublishSiteUrl,
+                                active_field,
+                                false,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("scenes-fed-quick-sarvakosa")
+                                            .px(px(11.0))
+                                            .py(px(6.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgba(0x10B98126))
+                                            .hover(|s| s.bg(rgba(0x10B9813C)))
+                                            .border_1()
+                                            .border_color(rgba(0x34D39966))
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xA7F3D0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.publish_draft.site_url =
+                                                    "https://sarvakosa.com".to_string();
+                                                this.state.publish_draft.error_message = None;
+                                                cx.notify();
+                                            }))
+                                            .child(tr_str(
+                                                lang,
+                                                "🪷 一键填入示范源：sarvakosa.com（梵音宝典 Bot + Skills + 藏经流）",
+                                                "🪷 Quick-Fill Flagship Demo: sarvakosa.com (Bot + Skills + Canon Feed)",
+                                            )),
+                                    ),
+                            )
+                            .when(!connected_sites.is_empty(), |box_el| {
+                                box_el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(8.0))
+                                        .pt(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xCBD5E1))
+                                                .child(tr_str(
+                                                    lang,
+                                                    "已接入的外部站点 Bot",
+                                                    "Connected External Site Bots",
+                                                )),
+                                        )
+                                        .children(connected_sites.iter().enumerate().map(
+                                            |(idx, site)| {
+                                                let dom_sync = site.domain.clone();
+                                                let dom_del = site.domain.clone();
+                                                let skills_preview = if site.skill_slugs.is_empty()
+                                                {
+                                                    tr_str(lang, "无只读 API Skill", "No API Skills")
+                                                        .to_string()
+                                                } else {
+                                                    site.skill_slugs
+                                                        .iter()
+                                                        .take(3)
+                                                        .cloned()
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ")
+                                                };
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "scenes-fed-site-row-{idx}"
+                                                    )))
+                                                    .p(px(10.0))
+                                                    .rounded(px(10.0))
+                                                    .bg(rgba(0xFFFFFF0A))
+                                                    .border_1()
+                                                    .border_color(rgba(0xFFFFFF16))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(3.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.5))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(rgb(0xF8FAFC))
+                                                                    .child(format!(
+                                                                        "{}  ({})",
+                                                                        site.bot_name, site.handle
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(rgb(0x94A3B8))
+                                                                    .child(format!(
+                                                                        "Skills: {} [{}] · Apps: {} · Feed: {}",
+                                                                        site.skills_count,
+                                                                        skills_preview,
+                                                                        site.apps_count,
+                                                                        site.items_count
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "scenes-fed-sync-{idx}"
+                                                                    )))
+                                                                    .px(px(8.0))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(rgba(0x38BDF824))
+                                                                    .hover(|s| {
+                                                                        s.bg(rgba(0x38BDF83A))
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(rgb(0x7DD3FC))
+                                                                    .on_click(cx.listener(
+                                                                        move |_, _, _, cx| {
+                                                                            cx.emit(ScenesWorkspaceEvent::SyncExternalSite {
+                                                                                domain: dom_sync.clone(),
+                                                                            });
+                                                                        },
+                                                                    ))
+                                                                    .child(tr_str(
+                                                                        lang, "同步", "Sync",
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "scenes-fed-del-{idx}"
+                                                                    )))
+                                                                    .px(px(8.0))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(rgba(0xEF444424))
+                                                                    .hover(|s| {
+                                                                        s.bg(rgba(0xEF44443C))
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(rgb(0xFCA5A5))
+                                                                    .on_click(cx.listener(
+                                                                        move |_, _, _, cx| {
+                                                                            cx.emit(ScenesWorkspaceEvent::RemoveExternalSite {
+                                                                                domain: dom_del.clone(),
+                                                                            });
+                                                                        },
+                                                                    ))
+                                                                    .child(tr_str(
+                                                                        lang, "移除", "Remove",
+                                                                    )),
+                                                            ),
+                                                    )
+                                            },
+                                        )),
+                                )
+                            })
+                        })
+                        .when(!is_external_site && !identities.is_empty(), |el| {
                             el.child(
                                 div()
                                     .flex()
@@ -813,30 +1029,32 @@ pub(super) fn render_publish_scene_modal(
                                     )),
                             )
                         })
-                        .child(render_publish_field(
-                            "scenes-pub-title",
-                            tr_str(lang, "作品标题 *", "Title *"),
-                            tr_str(lang, "例如：星云波纹场 · 实时 3D 交互", "e.g. Nebula Wave Field"),
-                            &draft.title,
-                            SceneInputField::PublishTitle,
-                            active_field,
-                            false,
-                            cx,
-                        ))
-                        .child(render_publish_field(
-                            "scenes-pub-subtitle",
-                            tr_str(lang, "副标题 / 一句话亮点", "Subtitle / Hook"),
-                            tr_str(
-                                lang,
-                                "例如：Three.js r180 实时交互世界",
-                                "e.g. Interactive Three.js r180 world",
-                            ),
-                            &draft.subtitle,
-                            SceneInputField::PublishSubtitle,
-                            active_field,
-                            false,
-                            cx,
-                        ))
+                        .when(!is_external_site, |el| {
+                            el.child(render_publish_field(
+                                "scenes-pub-title",
+                                tr_str(lang, "作品标题 *", "Title *"),
+                                tr_str(lang, "例如：星云波纹场 · 实时 3D 交互", "e.g. Nebula Wave Field"),
+                                &draft.title,
+                                SceneInputField::PublishTitle,
+                                active_field,
+                                false,
+                                cx,
+                            ))
+                            .child(render_publish_field(
+                                "scenes-pub-subtitle",
+                                tr_str(lang, "副标题 / 一句话亮点", "Subtitle / Hook"),
+                                tr_str(
+                                    lang,
+                                    "例如：Three.js r180 实时交互世界",
+                                    "e.g. Interactive Three.js r180 world",
+                                ),
+                                &draft.subtitle,
+                                SceneInputField::PublishSubtitle,
+                                active_field,
+                                false,
+                                cx,
+                            ))
+                        })
                         .when(target_mode == PublishTargetMode::InteractivePlugin, |el| {
                             el.child(
                                 div()
@@ -952,50 +1170,55 @@ pub(super) fn render_publish_scene_modal(
                                 cx,
                             ))
                         })
-                        .when(target_mode != PublishTargetMode::OnlineWebGame, |el| {
+                        .when(
+                            target_mode != PublishTargetMode::OnlineWebGame && !is_external_site,
+                            |el| {
+                                el.child(render_publish_field(
+                                    "scenes-pub-html",
+                                    tr_str(
+                                        lang,
+                                        "单文件 HTML / Three.js 源码 *（支持 Cmd/Ctrl+V 粘贴，内置离线 three@0.180.0 与 addons）",
+                                        "Single-file HTML / Three.js Bundle * (Paste via Cmd/Ctrl+V; offline three@0.180.0 + addons built-in)",
+                                    ),
+                                    tr_str(
+                                        lang,
+                                        "<!doctype html>...（或点击右上角「填入 3D 模板」）",
+                                        "<!doctype html>... (or click Load 3D Starter above)",
+                                    ),
+                                    &draft.html_bundle,
+                                    SceneInputField::PublishHtml,
+                                    active_field,
+                                    true,
+                                    cx,
+                                ))
+                            },
+                        )
+                        .when(!is_external_site, |el| {
                             el.child(render_publish_field(
-                                "scenes-pub-html",
+                                "scenes-pub-desc",
+                                tr_str(lang, "作品简介", "Description"),
                                 tr_str(
                                     lang,
-                                    "单文件 HTML / Three.js 源码 *（支持 Cmd/Ctrl+V 粘贴，内置离线 three@0.180.0 与 addons）",
-                                    "Single-file HTML / Three.js Bundle * (Paste via Cmd/Ctrl+V; offline three@0.180.0 + addons built-in)",
+                                    "介绍视觉亮点、游览轨迹或玩法操作...",
+                                    "Describe visuals, camera tour, or controls...",
                                 ),
-                                tr_str(
-                                    lang,
-                                    "<!doctype html>...（或点击右上角「填入 3D 模板」）",
-                                    "<!doctype html>... (or click Load 3D Starter above)",
-                                ),
-                                &draft.html_bundle,
-                                SceneInputField::PublishHtml,
+                                &draft.description,
+                                SceneInputField::PublishDescription,
                                 active_field,
-                                true,
+                                false,
+                                cx,
+                            ))
+                            .child(render_publish_field(
+                                "scenes-pub-tags",
+                                tr_str(lang, "标签（逗号分隔）", "Tags (comma-separated)"),
+                                "ThreeJS, WebGL2, 3D",
+                                &draft.tags_csv,
+                                SceneInputField::PublishTags,
+                                active_field,
+                                false,
                                 cx,
                             ))
                         })
-                        .child(render_publish_field(
-                            "scenes-pub-desc",
-                            tr_str(lang, "作品简介", "Description"),
-                            tr_str(
-                                lang,
-                                "介绍视觉亮点、游览轨迹或玩法操作...",
-                                "Describe visuals, camera tour, or controls...",
-                            ),
-                            &draft.description,
-                            SceneInputField::PublishDescription,
-                            active_field,
-                            false,
-                            cx,
-                        ))
-                        .child(render_publish_field(
-                            "scenes-pub-tags",
-                            tr_str(lang, "标签（逗号分隔）", "Tags (comma-separated)"),
-                            "ThreeJS, WebGL2, 3D",
-                            &draft.tags_csv,
-                            SceneInputField::PublishTags,
-                            active_field,
-                            false,
-                            cx,
-                        ))
                         .when(target_mode == PublishTargetMode::CodeScene, |el| {
                             el.child(render_publish_field(
                                 "scenes-pub-video",
@@ -1012,70 +1235,75 @@ pub(super) fn render_publish_scene_modal(
                                 cx,
                             ))
                         })
-                        .child(render_publish_field(
-                            "scenes-pub-repo",
-                            tr_str(lang, "来源 / 开源仓库链接（可选）", "Source Repository URL (optional)"),
-                            "https://github.com/...",
-                            &draft.source_repo_url,
-                            SceneInputField::PublishRepoUrl,
-                            active_field,
-                            false,
-                            cx,
-                        ))
-                        .when(target_mode != PublishTargetMode::CodeScene, |el| {
-                            el.child(
-                                div()
-                                    .id("scenes-pub-market-toggle")
-                                    .cursor_pointer()
-                                    .px(px(12.0))
-                                    .py(px(8.0))
-                                    .rounded(px(10.0))
-                                    .bg(if also_publish {
-                                        rgba(0x10B98122)
-                                    } else {
-                                        rgba(0xFFFFFF0D)
-                                    })
-                                    .border_1()
-                                    .border_color(if also_publish {
-                                        rgba(0x10B98166)
-                                    } else {
-                                        rgba(0xFFFFFF18)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.publish_draft.also_publish_to_market =
-                                            !this.state.publish_draft.also_publish_to_market;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(rgb(0xE2E8F0))
-                                            .child(tr_str(
-                                                lang,
-                                                "安装到本机并同步上传到插件市场",
-                                                "Install locally & publish to Plugin Market",
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if also_publish {
-                                                rgb(0x6EE7B7)
-                                            } else {
-                                                rgb(0x94A3B8)
-                                            })
-                                            .child(if also_publish {
-                                                tr_str(lang, "已开启 ✓", "Enabled ✓")
-                                            } else {
-                                                tr_str(lang, "仅本机", "Local Only")
-                                            }),
-                                    ),
-                            )
+                        .when(!is_external_site, |el| {
+                            el.child(render_publish_field(
+                                "scenes-pub-repo",
+                                tr_str(lang, "来源 / 开源仓库链接（可选）", "Source Repository URL (optional)"),
+                                "https://github.com/...",
+                                &draft.source_repo_url,
+                                SceneInputField::PublishRepoUrl,
+                                active_field,
+                                false,
+                                cx,
+                            ))
                         })
+                        .when(
+                            target_mode != PublishTargetMode::CodeScene && !is_external_site,
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("scenes-pub-market-toggle")
+                                        .cursor_pointer()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(10.0))
+                                        .bg(if also_publish {
+                                            rgba(0x10B98122)
+                                        } else {
+                                            rgba(0xFFFFFF0D)
+                                        })
+                                        .border_1()
+                                        .border_color(if also_publish {
+                                            rgba(0x10B98166)
+                                        } else {
+                                            rgba(0xFFFFFF18)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.publish_draft.also_publish_to_market =
+                                                !this.state.publish_draft.also_publish_to_market;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(0xE2E8F0))
+                                                .child(tr_str(
+                                                    lang,
+                                                    "安装到本机并同步上传到插件市场",
+                                                    "Install locally & publish to Plugin Market",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if also_publish {
+                                                    rgb(0x6EE7B7)
+                                                } else {
+                                                    rgb(0x94A3B8)
+                                                })
+                                                .child(if also_publish {
+                                                    tr_str(lang, "已开启 ✓", "Enabled ✓")
+                                                } else {
+                                                    tr_str(lang, "仅本机", "Local Only")
+                                                }),
+                                        ),
+                                )
+                            },
+                        )
                         .when(target_mode == PublishTargetMode::CodeScene, |el| {
                             let vis = draft.visibility;
                             el.child(
@@ -1199,7 +1427,11 @@ pub(super) fn render_publish_scene_modal(
                                     this.submit_publish_draft(cx);
                                 }))
                                 .child(if draft.submitting {
-                                    tr_str(lang, "正在发布...", "Publishing...")
+                                    if is_external_site {
+                                        tr_str(lang, "正在探测并接入...", "Discovering & Connecting...")
+                                    } else {
+                                        tr_str(lang, "正在发布...", "Publishing...")
+                                    }
                                 } else {
                                     match target_mode {
                                         PublishTargetMode::InteractivePlugin => {
@@ -1207,6 +1439,13 @@ pub(super) fn render_publish_scene_modal(
                                         }
                                         PublishTargetMode::OnlineWebGame => {
                                             tr_str(lang, "添加并体验", "Add & Play")
+                                        }
+                                        PublishTargetMode::ExternalSiteBot => {
+                                            tr_str(
+                                                lang,
+                                                "一键探测并接入网站 Bot",
+                                                "Discover & Connect Site Bot",
+                                            )
                                         }
                                         PublishTargetMode::CodeScene => {
                                             if draft.visibility.is_private() {

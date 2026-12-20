@@ -18,6 +18,7 @@ pub mod browser_service;
 pub mod computer_use;
 pub mod drivers;
 pub mod engine;
+pub mod federation;
 pub mod feed;
 pub mod fworld;
 pub mod gateway;

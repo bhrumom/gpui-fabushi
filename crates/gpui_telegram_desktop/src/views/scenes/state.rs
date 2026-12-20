@@ -50,7 +50,7 @@ impl TourPlaybackState {
     }
 }
 
-/// Target artifact mode inside the unified `+ 发布` creator modal.
+/// Target artifact mode inside the unified `+ 发布 / 接入` creator modal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PublishTargetMode {
     /// Package HTML/3D/Game/2D asset into a standard `.fapp` plugin, install locally, and
@@ -59,17 +59,26 @@ pub enum PublishTargetMode {
     InteractivePlugin,
     /// Register an online Web App / Web Game (`HostedUrl`) into local apps & 刷一刷.
     OnlineWebGame,
+    /// Onboard an external website via URL as a federated Site-as-a-Bot (identity + Skills +
+    /// MiniApps/Games + Goods + Swipe Feed content).
+    ExternalSiteBot,
     /// Publish a standalone live Code Scene to `/api/v1/fabushi/scenes`.
     CodeScene,
 }
 
 impl PublishTargetMode {
-    pub const ALL: [Self; 3] = [Self::InteractivePlugin, Self::OnlineWebGame, Self::CodeScene];
+    pub const ALL: [Self; 4] = [
+        Self::InteractivePlugin,
+        Self::OnlineWebGame,
+        Self::ExternalSiteBot,
+        Self::CodeScene,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InteractivePlugin => "interactive_plugin",
             Self::OnlineWebGame => "online_web_game",
+            Self::ExternalSiteBot => "external_site_bot",
             Self::CodeScene => "code_scene",
         }
     }
@@ -668,12 +677,27 @@ pub enum SceneInputField {
     PublishTags,
     PublishHtml,
     PublishLaunchUrl,
+    PublishSiteUrl,
     PublishVideoUrl,
     PublishRepoUrl,
 }
 
-/// Creator draft for the unified `+ 发布` modal (Interactive `.fapp` Plugin, Online Web Game,
-/// or live Code Scene).
+/// Summary of an onboarded external federated website ("Site-as-a-Bot") shown in the 刷一刷 modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedFederatedSiteSummary {
+    pub domain: String,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub handle: String,
+    pub discovery_tier: String,
+    pub skills_count: usize,
+    pub skill_slugs: Vec<String>,
+    pub apps_count: usize,
+    pub items_count: usize,
+}
+
+/// Creator draft for the unified `+ 发布 / 接入` modal (Interactive `.fapp` Plugin, Online Web Game,
+/// External Site-as-a-Bot, or live Code Scene).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishSceneDraft {
     pub target_mode: PublishTargetMode,
@@ -693,6 +717,7 @@ pub struct PublishSceneDraft {
     pub controls_hint: String,
     pub html_bundle: String,
     pub launch_url: String,
+    pub site_url: String,
     pub video_url: String,
     pub source_repo_url: String,
     pub visibility: ContentVisibility,
@@ -720,6 +745,7 @@ impl Default for PublishSceneDraft {
             controls_hint: String::new(),
             html_bundle: String::new(),
             launch_url: String::new(),
+            site_url: String::new(),
             video_url: String::new(),
             source_repo_url: String::new(),
             visibility: ContentVisibility::Public,
@@ -1173,6 +1199,7 @@ pub struct ScenesWorkspaceState {
     pub comment_draft: String,
     pub publish_modal_open: bool,
     pub publish_draft: PublishSceneDraft,
+    pub connected_federated_sites: Vec<ConnectedFederatedSiteSummary>,
     pub active_input: SceneInputField,
     pub hydrated_bundle_ids: HashSet<String>,
     pub fetching_bundle_ids: HashSet<String>,
@@ -1240,6 +1267,7 @@ impl ScenesWorkspaceState {
             comment_draft: String::new(),
             publish_modal_open: false,
             publish_draft: PublishSceneDraft::default(),
+            connected_federated_sites: Vec::new(),
             active_input: SceneInputField::None,
             hydrated_bundle_ids: HashSet::new(),
             fetching_bundle_ids: HashSet::new(),

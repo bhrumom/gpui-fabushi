@@ -780,7 +780,8 @@ pub fn parse_unified_command(
         "harness" | "rpc" | "orca" | "hermes" | "orchestration" | "workspace" | "workspaces"
         | "webhooks" | "webhook" | "automations" | "automation" | "worktree" | "worktrees"
         | "ide" | "computer" | "artifacts" | "artifact" | "plugin" | "plugins"
-        | "serve" | "profile" | "proactive" | "moments" | "moment" => {
+        | "serve" | "profile" | "proactive" | "moments" | "moment" | "federation"
+        | "site" | "sites" => {
             crate::fabushi_harness_cmd::parse_harness_command(
                 head,
                 args,
@@ -2424,5 +2425,62 @@ mod tests {
             "0".to_string(),
         ];
         assert!(parse_args(&bad_bot, &registry, &schema, None).is_err());
+    }
+
+    #[test]
+    fn parses_federation_site_bot_commands() {
+        let registry = build_default_registry();
+        let schema = default_cli_schema(&registry);
+
+        let connect_args = vec![
+            "federation".to_string(),
+            "connect".to_string(),
+            "https://sarvakosa.com".to_string(),
+        ];
+        let parsed = parse_args(&connect_args, &registry, &schema, None).expect("connect parse");
+        match parsed.command {
+            CliCommand::Unified(UnifiedCommand::Harness(cmd)) => {
+                assert_eq!(cmd.namespace, "federation");
+                assert_eq!(cmd.subcommand, "connect");
+                assert_eq!(cmd.args, vec!["https://sarvakosa.com".to_string()]);
+            }
+            other => panic!("expected FabushiHarness command, got {other:?}"),
+        }
+
+        let alias_args = vec![
+            "site".to_string(),
+            "discover".to_string(),
+            "sarvakosa.com".to_string(),
+        ];
+        let parsed_alias = parse_args(&alias_args, &registry, &schema, None).expect("alias parse");
+        match parsed_alias.command {
+            CliCommand::Unified(UnifiedCommand::Harness(cmd)) => {
+                assert_eq!(cmd.namespace, "federation");
+                assert_eq!(cmd.subcommand, "discover");
+                assert_eq!(cmd.args, vec!["sarvakosa.com".to_string()]);
+            }
+            other => panic!("expected FabushiHarness command, got {other:?}"),
+        }
+
+        let invoke_args = vec![
+            "federation".to_string(),
+            "invoke".to_string(),
+            "--domain".to_string(),
+            "sarvakosa.com".to_string(),
+            "--skill".to_string(),
+            "sarvakosa-geo-search".to_string(),
+            "--query".to_string(),
+            "大悲咒".to_string(),
+        ];
+        let parsed_invoke =
+            parse_args(&invoke_args, &registry, &schema, None).expect("invoke parse");
+        match parsed_invoke.command {
+            CliCommand::Unified(UnifiedCommand::Harness(cmd)) => {
+                assert_eq!(cmd.namespace, "federation");
+                assert_eq!(cmd.subcommand, "invoke");
+                assert_eq!(cmd.args.len(), 6);
+            }
+            other => panic!("expected FabushiHarness command, got {other:?}"),
+        }
     }
 }

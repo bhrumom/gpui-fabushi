@@ -18,6 +18,7 @@ use fabushi_harness::brand::{
 use fabushi_harness::computer_use::{
     CuaDriverSidecarConfig, ENV_CUA_DRIVER_BIN, LiveComputerUseCoordinator, SidecarAvailability,
 };
+use fabushi_harness::federation::FabushiFederationService;
 use fabushi_harness::feed::FabushiFeedService;
 use fabushi_harness::mcp::StdioMcpPool;
 use fabushi_harness::memory::{FabushiMemoryService, L1MemoryLimits};
@@ -27,6 +28,7 @@ use fabushi_harness::proactive::{
 use fabushi_harness::scheduler::FabushiScheduler;
 use fabushi_harness::BotActivityStore;
 use fabushi_harness::security::approval::ApprovalLedger;
+use fabushi_harness::server_ops::FabushiBotsOps;
 use fabushi_harness::storage::{CrashRecoveryReport, FabushiStateDb, StorageError};
 use fabushi_harness::workflows::{
     ExecutionSurface, FabushiWorkflowService, VaultWorkflowSecretResolver, WorkflowAiDriver,
@@ -244,6 +246,7 @@ pub struct FabushiLocalHarness {
     memory_service: Option<Arc<FabushiMemoryService>>,
     scheduler: Arc<FabushiScheduler>,
     feed_service: Arc<FabushiFeedService>,
+    federation_service: Arc<FabushiFederationService>,
     feed_scheduler_started: AtomicBool,
     proactive_service: Arc<FabushiProactiveService>,
     proactive_scheduler_started: AtomicBool,
@@ -423,6 +426,13 @@ impl FabushiLocalHarness {
             Arc::clone(&state_db),
             memory_service.clone(),
         ));
+        let local_bots_ops = memory_service
+            .as_ref()
+            .map(|mem| Arc::new(FabushiBotsOps::new(Arc::clone(&state_db), Arc::clone(mem))));
+        let federation_service = Arc::new(FabushiFederationService::new(
+            Arc::clone(&state_db),
+            local_bots_ops,
+        ));
         let keyring_policy = KeyringServicePolicy::for_component(
             "desktop",
             &[
@@ -482,6 +492,7 @@ impl FabushiLocalHarness {
             memory_service,
             scheduler,
             feed_service,
+            federation_service,
             feed_scheduler_started: AtomicBool::new(false),
             proactive_service,
             proactive_scheduler_started: AtomicBool::new(false),
@@ -826,6 +837,12 @@ impl FabushiLocalHarness {
 
     pub fn feed_service(&self) -> &Arc<FabushiFeedService> {
         &self.feed_service
+    }
+
+    /// Returns the single Layer-1 [`FabushiFederationService`] managing decentralized
+    /// external Site-as-a-Bot onboarding, Skills, MiniApps/Games, and Swipe Feed items.
+    pub fn federation_service(&self) -> &Arc<FabushiFederationService> {
+        &self.federation_service
     }
 
     /// Returns the single Layer-1 [`FabushiProactiveService`] managing durable prospective

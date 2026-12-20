@@ -68,6 +68,7 @@ pub fn parse_harness_command(
         "artifact" => "artifacts".to_string(),
         "plugin" => "plugins".to_string(),
         "moment" => "moments".to_string(),
+        "site" | "sites" => "federation".to_string(),
         other => other.to_string(),
     };
 
@@ -452,6 +453,154 @@ pub async fn execute_harness_command(
                 "/api/v1/fabushi/ide/profile-state",
                 Some(token),
                 None,
+                &[],
+            )
+            .await?
+        }
+        // --- Decentralized Site-as-a-Bot Federation ---
+        ("federation", "discover") => {
+            let url = flag_value(&cmd.args, &["--url"])
+                .or_else(|| first_positional(&cmd.args))
+                .ok_or_else(|| {
+                    CliError::Usage("Usage: fabushi federation discover <site-url>".into())
+                })?;
+            let body = json!({ "url": url });
+            http.request_json(
+                Method::POST,
+                "/api/v1/fabushi/federation/discover",
+                Some(token),
+                Some(&body),
+                &[],
+            )
+            .await?
+        }
+        ("federation", "connect" | "add") => {
+            let url = flag_value(&cmd.args, &["--url"])
+                .or_else(|| first_positional(&cmd.args))
+                .ok_or_else(|| {
+                    CliError::Usage("Usage: fabushi federation connect <site-url>".into())
+                })?;
+            let body = json!({ "url": url });
+            http.request_json(
+                Method::POST,
+                "/api/v1/fabushi/federation/sites",
+                Some(token),
+                Some(&body),
+                &[],
+            )
+            .await?
+        }
+        ("federation", "list" | "sites") => {
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/federation/sites",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
+        }
+        ("federation", "get" | "show") => {
+            let domain = flag_value(&cmd.args, &["--domain"])
+                .or_else(|| first_positional(&cmd.args))
+                .ok_or_else(|| {
+                    CliError::Usage("Usage: fabushi federation get <domain>".into())
+                })?;
+            http.request_json(
+                Method::GET,
+                &format!("/api/v1/fabushi/federation/sites/{domain}"),
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
+        }
+        ("federation", "sync") => {
+            let domain = flag_value(&cmd.args, &["--domain"])
+                .or_else(|| first_positional(&cmd.args))
+                .ok_or_else(|| {
+                    CliError::Usage("Usage: fabushi federation sync <domain>".into())
+                })?;
+            let body = json!({});
+            http.request_json(
+                Method::POST,
+                &format!("/api/v1/fabushi/federation/sites/{domain}/sync"),
+                Some(token),
+                Some(&body),
+                &[],
+            )
+            .await?
+        }
+        ("federation", "remove" | "delete") => {
+            let domain = flag_value(&cmd.args, &["--domain"])
+                .or_else(|| first_positional(&cmd.args))
+                .ok_or_else(|| {
+                    CliError::Usage("Usage: fabushi federation remove <domain>".into())
+                })?;
+            http.request_json(
+                Method::DELETE,
+                &format!("/api/v1/fabushi/federation/sites/{domain}"),
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
+        }
+        ("federation", "feed") => {
+            let mut query_owned: Vec<(&str, String)> = Vec::new();
+            if let Some(d) = flag_value(&cmd.args, &["--domain"]) {
+                query_owned.push(("domain", d));
+            }
+            if let Some(k) = flag_value(&cmd.args, &["--kind"]) {
+                query_owned.push(("kind", k));
+            }
+            if let Some(l) = flag_value(&cmd.args, &["--limit"]) {
+                query_owned.push(("limit", l));
+            }
+            if let Some(q) = flag_value(&cmd.args, &["--query", "-q"]) {
+                query_owned.push(("q", q));
+            }
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/federation/feed",
+                Some(token),
+                None,
+                &query_owned,
+            )
+            .await?
+        }
+        ("federation", "apps") => {
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/federation/apps",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
+        }
+        ("federation", "invoke") => {
+            let domain = flag_value(&cmd.args, &["--domain"])
+                .or_else(|| first_positional(&cmd.args))
+                .ok_or_else(|| {
+                    CliError::Usage(
+                        "Usage: fabushi federation invoke --domain <domain> --skill <slug> [--query <text>]"
+                            .into(),
+                    )
+                })?;
+            let slug = flag_value(&cmd.args, &["--skill", "--slug"]).ok_or_else(|| {
+                CliError::Usage(
+                    "Usage: fabushi federation invoke --domain <domain> --skill <slug> [--query <text>]"
+                        .into(),
+                )
+            })?;
+            let query = flag_value(&cmd.args, &["--query", "-q"]);
+            let body = json!({ "query": query });
+            http.request_json(
+                Method::POST,
+                &format!("/api/v1/fabushi/federation/sites/{domain}/skills/{slug}/invoke"),
+                Some(token),
+                Some(&body),
                 &[],
             )
             .await?

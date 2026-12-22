@@ -5436,7 +5436,7 @@ impl ScenesWorkspace {
         } else {
             EmbeddedWkWebView::attach_with_config(window, cfg)
         };
-        let Some((wv, wakeup_rx)) = attached else {
+        let Some((mut wv, wakeup_rx)) = attached else {
             return;
         };
         wv.set_auto_claim_on_click(true);

@@ -31,7 +31,6 @@ static const int32_t kFabushiSlotWarmStandby = 3;
 static NSString *const kFabushiSwipeAnimKey = @"fabushiSwipe";
 static NSString *const kFabushiCoverFadeAnimKey = @"fabushiCoverFade";
 static NSString *const kFabushiShimmerAnimKey = @"fabushiCoverShimmer";
-static const uint32_t kFabushiDefaultSwipeDurationMs = 195;
 
 static inline CGColorRef fabushi_srgb_cgcolor(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a].CGColor;

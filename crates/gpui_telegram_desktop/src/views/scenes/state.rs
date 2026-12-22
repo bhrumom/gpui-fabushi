@@ -534,22 +534,23 @@ impl ImmersiveFeedItem {
         }
     }
 
-    /// Canonical lowercase slug emitted by `window.__FABUSHI_SCENE_HOST__` bridge events for
-    /// strict per-slide event filtering (eliminates cross-slide state contamination).
+    /// Canonical normalized slug matching `window.__FABUSHI_SCENE_HOST__` bridge events for
+    /// strict per-slide event filtering (eliminates cross-slide state contamination on community slugs).
     pub fn stage_slug(&self) -> String {
-        match &self.payload {
+        let raw = match &self.payload {
             ImmersiveItemPayload::UiPlugin { slug, app_id, .. } => {
                 let s = slug.trim();
                 if !s.is_empty() {
-                    s.to_ascii_lowercase()
+                    s
                 } else {
-                    app_id.trim().to_ascii_lowercase()
+                    app_id.trim()
                 }
             }
-            ImmersiveItemPayload::CodeScene(scene) => scene.slug.trim().to_ascii_lowercase(),
-            ImmersiveItemPayload::Game { id, .. } => id.trim().to_ascii_lowercase(),
-            _ => self.id.trim().to_ascii_lowercase(),
-        }
+            ImmersiveItemPayload::CodeScene(scene) => scene.slug.trim(),
+            ImmersiveItemPayload::Game { id, .. } => id.trim(),
+            _ => self.id.trim(),
+        };
+        fabushi_harness::scenes::sanitize_scene_slug(raw)
     }
 
     /// Returns `true` when gameplay/navigation keys (`Arrow*`, `WASD`, `Space`, `J`/`K`/`R`/`T`)

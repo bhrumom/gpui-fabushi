@@ -1,0 +1,2752 @@
+{
+  "schema": "fabushi.swipe_perf_e2e_baseline/v1",
+  "timestamp_utc": "2026-12-16T14:31:09Z",
+  "git_head": "70ba90d870c212fa5978f40f3fb4f3b8f87b5160",
+  "git_short": "70ba90d8",
+  "version": "2.68.5",
+  "governor_cache_epoch": "webgl-gov-v3-tbdr-120hz",
+  "mode": "auto",
+  "viewport": {
+    "width": 1280,
+    "height": 720
+  },
+  "device_scale_factor": 2,
+  "chrome_version": "Google Chrome 158.0.8127.36",
+  "webgl_version": "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+  "webgl_renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+  "webgl_max_texture_size": 8192,
+  "sample_ms": 2500,
+  "nav_timeout_ms": 20000,
+  "scenes": [
+    {
+      "slug": "world-slices-xl-sonnet",
+      "app_id": "io.fabushi.showcase.world-slices-xl-sonnet",
+      "catalog_rank": 1,
+      "fapp_size_bytes": 467473,
+      "aot_gpu_load_score": 100,
+      "aot_profile": {
+        "gpuLoadScore": 100,
+        "has2kShadows": true,
+        "has4kShadows": true,
+        "hasBloom": true,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": false,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": true,
+        "htmlBytes": 1522983,
+        "multiPassCount": 25,
+        "shaderCount": 29,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": {
+        "capShaderLoops": true,
+        "disableAa": true,
+        "downgradeFloatRt": true,
+        "finishToFlush": true,
+        "gpuLoadScore": 100,
+        "msaaCap": 0,
+        "shadowMapCap": 1024,
+        "staticDprCap": 0.8799999952316284
+      },
+      "live_governor_stats": {
+        "version": "webgl-gov-v3-tbdr-120hz",
+        "mode": "auto",
+        "active": true,
+        "drsScale": 1,
+        "staticDprCap": 0.8799999952316284,
+        "gpuLoadScore": 100,
+        "frameMs": null,
+        "shadowMapsClamped": 0,
+        "auxFbosScaled": 0,
+        "floatRtsDowngraded": 0,
+        "msaaDowngraded": 0,
+        "shadersOptimized": 1,
+        "shadowPassesSkipped": 0,
+        "finishesFlushed": 0,
+        "preserveDbDisabled": 0,
+        "canvasUploadsCoalesced": 0
+      },
+      "nav_to_dom_ready_ms": 970.8,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": 18981.9,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "safety_timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 1126,
+      "canvas_backing_height": 634,
+      "reported_dpr": 0.88,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 0
+      },
+      "boot_sync_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 0
+      },
+      "shader_compile_count": 135,
+      "compile_shader_count": 90,
+      "link_program_count": 45,
+      "shader_compile_total_ms": 0.4,
+      "steady_shader_compile_count": 87,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 7,
+      "longtask_total_ms": 8538.0,
+      "boot_longtask_count": 3,
+      "boot_longtask_total_ms": 1203.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 21164.6,
+      "estimated_vram_bytes": 13809524,
+      "peak_vram_bytes": 13809524,
+      "console_errors": [],
+      "page_errors": [],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 45043.07,
+      "status": "timeout",
+      "host_mem_anon_mb": 24.46,
+      "host_mem_peak_anon_mb": 1810.22,
+      "host_mem_current_mb": 3390.18,
+      "host_mem_peak_current_mb": 5207.58,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "world-slices-xl-gemini",
+      "app_id": "io.fabushi.showcase.world-slices-xl-gemini",
+      "catalog_rank": 2,
+      "fapp_size_bytes": 181830,
+      "aot_gpu_load_score": 100,
+      "aot_profile": {
+        "gpuLoadScore": 100,
+        "has2kShadows": true,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": true,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": false,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": true,
+        "htmlBytes": 677091,
+        "multiPassCount": 9,
+        "shaderCount": 25,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 404 (Not Found)"
+      ],
+      "page_errors": [
+        "main_thread_blocked_at_timeout"
+      ],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 57367.21,
+      "status": "timeout",
+      "host_mem_anon_mb": 33.69,
+      "host_mem_peak_anon_mb": 1247.99,
+      "host_mem_current_mb": 3399.51,
+      "host_mem_peak_current_mb": 4653.01,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "world-slices-xxl",
+      "app_id": "io.fabushi.showcase.world-slices-xxl",
+      "catalog_rank": 3,
+      "fapp_size_bytes": 840012,
+      "aot_gpu_load_score": 100,
+      "aot_profile": {
+        "gpuLoadScore": 100,
+        "has2kShadows": false,
+        "has4kShadows": true,
+        "hasBloom": true,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": true,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": true,
+        "htmlBytes": 2071925,
+        "multiPassCount": 56,
+        "shaderCount": 183,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [],
+      "page_errors": [
+        "goto_error: Page.goto: Timeout 20000ms exceeded.\nCall log:\n  - navigating to \"http://127.0.0.1:35069/s/4bc2ca14b6f016aa0002bebc155c7b91/fapp/io.fabushi.showcase.world-slices-xxl/?mode=browse&autoplay=1&muted=1&preload=0&dpr=auto\", waiting until \"domcontentloaded\"\n"
+      ],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 23544.86,
+      "status": "timeout",
+      "host_mem_anon_mb": 25.05,
+      "host_mem_peak_anon_mb": 1135.82,
+      "host_mem_current_mb": 3390.66,
+      "host_mem_peak_current_mb": 4536.04,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "time-slices-xl",
+      "app_id": "io.fabushi.showcase.time-slices-xl",
+      "catalog_rank": 5,
+      "fapp_size_bytes": 447749,
+      "aot_gpu_load_score": 97,
+      "aot_profile": {
+        "gpuLoadScore": 97,
+        "has2kShadows": true,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": false,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": false,
+        "hasSsao": false,
+        "htmlBytes": 1515003,
+        "multiPassCount": 30,
+        "shaderCount": 5,
+        "usesRawWebgl2": false,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [],
+      "page_errors": [
+        "main_thread_blocked_at_timeout"
+      ],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 29187.39,
+      "status": "timeout",
+      "host_mem_anon_mb": 38.7,
+      "host_mem_peak_anon_mb": 1784.8,
+      "host_mem_current_mb": 3404.39,
+      "host_mem_peak_current_mb": 5183.7,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "galaxy-space-shooter-swarm",
+      "app_id": "io.fabushi.showcase.galaxy-space-shooter-swarm",
+      "catalog_rank": 6,
+      "fapp_size_bytes": 562126,
+      "aot_gpu_load_score": 100,
+      "aot_profile": {
+        "gpuLoadScore": 100,
+        "has2kShadows": true,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": true,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": false,
+        "hasSsao": true,
+        "htmlBytes": 1738178,
+        "multiPassCount": 62,
+        "shaderCount": 94,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": {
+        "capShaderLoops": true,
+        "disableAa": true,
+        "downgradeFloatRt": true,
+        "finishToFlush": true,
+        "gpuLoadScore": 100,
+        "msaaCap": 0,
+        "shadowMapCap": 1024,
+        "staticDprCap": 0.8799999952316284
+      },
+      "live_governor_stats": {
+        "version": "webgl-gov-v3-tbdr-120hz",
+        "mode": "auto",
+        "active": true,
+        "drsScale": 1,
+        "staticDprCap": 0.8799999952316284,
+        "gpuLoadScore": 100,
+        "frameMs": null,
+        "shadowMapsClamped": 1,
+        "auxFbosScaled": 0,
+        "floatRtsDowngraded": 0,
+        "msaaDowngraded": 0,
+        "shadersOptimized": 2,
+        "shadowPassesSkipped": 0,
+        "finishesFlushed": 0,
+        "preserveDbDisabled": 0,
+        "canvasUploadsCoalesced": 0
+      },
+      "nav_to_dom_ready_ms": 2795.1,
+      "nav_to_first_gl_draw_ms": 825.1,
+      "nav_to_first_frame_ready_ms": 3795.8,
+      "first_frame_ready_fallback": false,
+      "first_frame_ready_reason": "live",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 517.1,
+      "draw_calls_per_frame": {
+        "mean": 273.0,
+        "p95": 273.0
+      },
+      "triangles_per_frame": {
+        "mean": 1187449.0,
+        "p95": 1187449.0
+      },
+      "fbo_switches_per_frame": {
+        "mean": 132.0,
+        "p95": 132.0
+      },
+      "shaded_pixels_per_frame": {
+        "mean": 23191984.0,
+        "p95": 23191984.0
+      },
+      "canvas_backing_width": 1126,
+      "canvas_backing_height": 633,
+      "reported_dpr": 0.88,
+      "tex_uploads_per_frame": {
+        "mean": 3.0,
+        "p95": 3.0
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": 4329472.0,
+        "p95": 4329472.0
+      },
+      "sync_gpu_stalls": 126,
+      "sync_gpu_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 126
+      },
+      "boot_sync_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 15
+      },
+      "shader_compile_count": 309,
+      "compile_shader_count": 206,
+      "link_program_count": 103,
+      "shader_compile_total_ms": 1.1,
+      "steady_shader_compile_count": 144,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "longtask_count": 5,
+      "longtask_total_ms": 12675.0,
+      "boot_longtask_count": 2,
+      "boot_longtask_total_ms": 2672.0,
+      "frame_ms": {
+        "p50": 19996.2,
+        "p95": 19996.2,
+        "p99": 19996.2,
+        "mean": 19996.2
+      },
+      "fps": {
+        "p50": 0.05,
+        "mean": 0.05
+      },
+      "frames_sampled": 1,
+      "sample_window_ms": 20021.5,
+      "estimated_vram_bytes": 316093043,
+      "peak_vram_bytes": 318870227,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 404 (Not Found)"
+      ],
+      "page_errors": [],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 60894.75,
+      "status": "ok",
+      "host_mem_anon_mb": 38.7,
+      "host_mem_peak_anon_mb": 1011.09,
+      "host_mem_current_mb": 3404.08,
+      "host_mem_peak_current_mb": 4432.98,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "prismhold-realms",
+      "app_id": "io.fabushi.showcase.prismhold-realms",
+      "catalog_rank": 7,
+      "fapp_size_bytes": 459808,
+      "aot_gpu_load_score": 100,
+      "aot_profile": {
+        "gpuLoadScore": 100,
+        "has2kShadows": true,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": true,
+        "hasMsaa": false,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": true,
+        "htmlBytes": 1540141,
+        "multiPassCount": 42,
+        "shaderCount": 1,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": {
+        "capShaderLoops": true,
+        "disableAa": true,
+        "downgradeFloatRt": true,
+        "finishToFlush": true,
+        "gpuLoadScore": 100,
+        "msaaCap": 0,
+        "shadowMapCap": 1024,
+        "staticDprCap": 0.8799999952316284
+      },
+      "live_governor_stats": {
+        "version": "webgl-gov-v3-tbdr-120hz",
+        "mode": "auto",
+        "active": true,
+        "drsScale": 1,
+        "staticDprCap": 0.8799999952316284,
+        "gpuLoadScore": 100,
+        "frameMs": 26.2,
+        "shadowMapsClamped": 0,
+        "auxFbosScaled": 0,
+        "floatRtsDowngraded": 0,
+        "msaaDowngraded": 0,
+        "shadersOptimized": 1,
+        "shadowPassesSkipped": 0,
+        "finishesFlushed": 0,
+        "preserveDbDisabled": 0,
+        "canvasUploadsCoalesced": 0
+      },
+      "nav_to_dom_ready_ms": 833.5,
+      "nav_to_first_gl_draw_ms": 2165.9,
+      "nav_to_first_frame_ready_ms": 2828.7,
+      "first_frame_ready_fallback": false,
+      "first_frame_ready_reason": "live",
+      "warm_resume_to_frame1_ms": {
+        "p50": 14854.2,
+        "p95": 14854.2,
+        "p99": 14854.2,
+        "samples": [
+          14854.2
+        ]
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 513.3,
+      "draw_calls_per_frame": {
+        "mean": 167.714,
+        "p95": 426.4
+      },
+      "triangles_per_frame": {
+        "mean": 578.571,
+        "p95": 1145.4
+      },
+      "fbo_switches_per_frame": {
+        "mean": 168.0,
+        "p95": 426.4
+      },
+      "shaded_pixels_per_frame": {
+        "mean": 13155181.714,
+        "p95": 30447206.4
+      },
+      "canvas_backing_width": 1280,
+      "canvas_backing_height": 720,
+      "reported_dpr": 0.88,
+      "tex_uploads_per_frame": {
+        "mean": 0.286,
+        "p95": 1.4
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": 599332.571,
+        "p95": 2936729.6
+      },
+      "sync_gpu_stalls": 15,
+      "sync_gpu_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 15
+      },
+      "boot_sync_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 15
+      },
+      "shader_compile_count": 45,
+      "compile_shader_count": 30,
+      "link_program_count": 15,
+      "shader_compile_total_ms": 6.7,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": 3.7,
+        "p95": 23.22,
+        "p99": 23.604
+      },
+      "longtask_count": 4,
+      "longtask_total_ms": 18005.0,
+      "boot_longtask_count": 5,
+      "boot_longtask_total_ms": 1603.0,
+      "frame_ms": {
+        "p50": 959.0,
+        "p95": 9581.7,
+        "p99": 11618.1,
+        "mean": 2677.05
+      },
+      "fps": {
+        "p50": 1.04,
+        "mean": 0.37
+      },
+      "frames_sampled": 7,
+      "sample_window_ms": 46164.6,
+      "estimated_vram_bytes": 346516610,
+      "peak_vram_bytes": 346516610,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 404 (Not Found)"
+      ],
+      "page_errors": [],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 73311.82,
+      "status": "ok",
+      "host_mem_anon_mb": 35.02,
+      "host_mem_peak_anon_mb": 1042.97,
+      "host_mem_current_mb": 3400.84,
+      "host_mem_peak_current_mb": 4433.69,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "dark-fantasy-castle",
+      "app_id": "io.fabushi.showcase.dark-fantasy-castle",
+      "catalog_rank": 8,
+      "fapp_size_bytes": 246639,
+      "aot_gpu_load_score": 90,
+      "aot_profile": {
+        "gpuLoadScore": 90,
+        "has2kShadows": true,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": false,
+        "hasMidpassCopy": false,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": false,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": false,
+        "htmlBytes": 798079,
+        "multiPassCount": 26,
+        "shaderCount": 4,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 404 (Not Found)"
+      ],
+      "page_errors": [
+        "main_thread_unresponsive_before_steady"
+      ],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 29223.01,
+      "status": "timeout",
+      "host_mem_anon_mb": 39.39,
+      "host_mem_peak_anon_mb": 1265.81,
+      "host_mem_current_mb": 3405.59,
+      "host_mem_peak_current_mb": 4654.55,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "photoreal-ship",
+      "app_id": "io.fabushi.showcase.photoreal-ship",
+      "catalog_rank": 9,
+      "fapp_size_bytes": 253282,
+      "aot_gpu_load_score": 100,
+      "aot_profile": {
+        "gpuLoadScore": 100,
+        "has2kShadows": true,
+        "has4kShadows": true,
+        "hasBloom": true,
+        "hasCanvas2dUpload": false,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": false,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": false,
+        "htmlBytes": 769730,
+        "multiPassCount": 16,
+        "shaderCount": 10,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": {
+        "capShaderLoops": true,
+        "disableAa": true,
+        "downgradeFloatRt": true,
+        "finishToFlush": true,
+        "gpuLoadScore": 100,
+        "msaaCap": 0,
+        "shadowMapCap": 1024,
+        "staticDprCap": 0.8799999952316284
+      },
+      "live_governor_stats": {
+        "version": "webgl-gov-v3-tbdr-120hz",
+        "mode": "auto",
+        "active": true,
+        "drsScale": 1,
+        "staticDprCap": 0.8799999952316284,
+        "gpuLoadScore": 100,
+        "frameMs": 183.8,
+        "shadowMapsClamped": 0,
+        "auxFbosScaled": 0,
+        "floatRtsDowngraded": 9,
+        "msaaDowngraded": 0,
+        "shadersOptimized": 3,
+        "shadowPassesSkipped": 0,
+        "finishesFlushed": 0,
+        "preserveDbDisabled": 0,
+        "canvasUploadsCoalesced": 0
+      },
+      "nav_to_dom_ready_ms": 400.5,
+      "nav_to_first_gl_draw_ms": 577.0,
+      "nav_to_first_frame_ready_ms": 16637.9,
+      "first_frame_ready_fallback": false,
+      "first_frame_ready_reason": "live",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 1126,
+      "canvas_backing_height": 634,
+      "reported_dpr": 0.88,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 0
+      },
+      "boot_sync_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 135
+      },
+      "shader_compile_count": 135,
+      "compile_shader_count": 90,
+      "link_program_count": 45,
+      "shader_compile_total_ms": 0.3,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0,
+      "boot_longtask_count": 8,
+      "boot_longtask_total_ms": 13469.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 14544.4,
+      "estimated_vram_bytes": 326788515,
+      "peak_vram_bytes": 326788515,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 404 (Not Found)"
+      ],
+      "page_errors": [],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 42974.86,
+      "status": "ok",
+      "host_mem_anon_mb": 39.41,
+      "host_mem_peak_anon_mb": 1092.34,
+      "host_mem_current_mb": 3405.68,
+      "host_mem_peak_current_mb": 4498.66,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "ultra-realistic-blockworld-sonnet",
+      "app_id": "io.fabushi.showcase.ultra-realistic-blockworld-sonnet",
+      "catalog_rank": 10,
+      "fapp_size_bytes": 223123,
+      "aot_gpu_load_score": 100,
+      "aot_profile": {
+        "gpuLoadScore": 100,
+        "has2kShadows": true,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": false,
+        "hasMidpassCopy": false,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": true,
+        "htmlBytes": 699921,
+        "multiPassCount": 44,
+        "shaderCount": 11,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": {
+        "capShaderLoops": true,
+        "disableAa": true,
+        "downgradeFloatRt": true,
+        "finishToFlush": true,
+        "gpuLoadScore": 100,
+        "msaaCap": 0,
+        "shadowMapCap": 1024,
+        "staticDprCap": 0.8799999952316284
+      },
+      "live_governor_stats": {
+        "version": "webgl-gov-v3-tbdr-120hz",
+        "mode": "auto",
+        "active": true,
+        "drsScale": 1,
+        "staticDprCap": 0.8799999952316284,
+        "gpuLoadScore": 100,
+        "frameMs": null,
+        "shadowMapsClamped": 0,
+        "auxFbosScaled": 0,
+        "floatRtsDowngraded": 0,
+        "msaaDowngraded": 0,
+        "shadersOptimized": 0,
+        "shadowPassesSkipped": 0,
+        "finishesFlushed": 0,
+        "preserveDbDisabled": 0,
+        "canvasUploadsCoalesced": 0
+      },
+      "nav_to_dom_ready_ms": 205.9,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": 18212.8,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "safety_timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 300,
+      "canvas_backing_height": 150,
+      "reported_dpr": 0.88,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 0
+      },
+      "boot_sync_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 0
+      },
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 14559.5,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [],
+      "page_errors": [
+        "Evaluating a string as JavaScript violates the following Content Security Policy directive because 'unsafe-eval' is not an allowed source of script: script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' blob: data:\".\n"
+      ],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 38307.84,
+      "status": "timeout",
+      "host_mem_anon_mb": 39.45,
+      "host_mem_peak_anon_mb": 326.96,
+      "host_mem_current_mb": 3405.29,
+      "host_mem_peak_current_mb": 3712.55,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "snow-globe",
+      "app_id": "io.fabushi.showcase.snow-globe",
+      "catalog_rank": 14,
+      "fapp_size_bytes": 114259,
+      "aot_gpu_load_score": 89,
+      "aot_profile": {
+        "gpuLoadScore": 89,
+        "has2kShadows": true,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": false,
+        "hasMsaa": false,
+        "hasPreserveDrawingBuffer": false,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": false,
+        "htmlBytes": 332652,
+        "multiPassCount": 22,
+        "shaderCount": 16,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [],
+      "page_errors": [
+        "main_thread_blocked_at_timeout"
+      ],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 26595.12,
+      "status": "timeout",
+      "host_mem_anon_mb": 39.86,
+      "host_mem_peak_anon_mb": 1152.02,
+      "host_mem_current_mb": 3406.1,
+      "host_mem_peak_current_mb": 4557.51,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "spectrum-slices",
+      "app_id": "io.fabushi.showcase.spectrum-slices",
+      "catalog_rank": 16,
+      "fapp_size_bytes": 143050,
+      "aot_gpu_load_score": 81,
+      "aot_profile": {
+        "gpuLoadScore": 81,
+        "has2kShadows": false,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": false,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": false,
+        "hasMidpassCopy": false,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": false,
+        "htmlBytes": 431142,
+        "multiPassCount": 17,
+        "shaderCount": 8,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": {
+        "capShaderLoops": true,
+        "disableAa": true,
+        "downgradeFloatRt": true,
+        "finishToFlush": true,
+        "gpuLoadScore": 81,
+        "msaaCap": 0,
+        "shadowMapCap": 1024,
+        "staticDprCap": 1
+      },
+      "live_governor_stats": {
+        "version": "webgl-gov-v3-tbdr-120hz",
+        "mode": "auto",
+        "active": true,
+        "drsScale": 1,
+        "staticDprCap": 1,
+        "gpuLoadScore": 81,
+        "frameMs": null,
+        "shadowMapsClamped": 0,
+        "auxFbosScaled": 0,
+        "floatRtsDowngraded": 3,
+        "msaaDowngraded": 0,
+        "shadersOptimized": 3,
+        "shadowPassesSkipped": 0,
+        "finishesFlushed": 0,
+        "preserveDbDisabled": 0,
+        "canvasUploadsCoalesced": 0
+      },
+      "nav_to_dom_ready_ms": 604.9,
+      "nav_to_first_gl_draw_ms": 8244.2,
+      "nav_to_first_frame_ready_ms": 5517.7,
+      "first_frame_ready_fallback": false,
+      "first_frame_ready_reason": "live",
+      "warm_resume_to_frame1_ms": {
+        "p50": 5811.9,
+        "p95": 5811.9,
+        "p99": 5811.9,
+        "samples": [
+          5811.9
+        ]
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 508.6,
+      "draw_calls_per_frame": {
+        "mean": 4810.0,
+        "p95": 4810.0
+      },
+      "triangles_per_frame": {
+        "mean": 70002230.0,
+        "p95": 70002230.0
+      },
+      "fbo_switches_per_frame": {
+        "mean": 114.0,
+        "p95": 114.0
+      },
+      "shaded_pixels_per_frame": {
+        "mean": 13664902.0,
+        "p95": 13664902.0
+      },
+      "canvas_backing_width": 576,
+      "canvas_backing_height": 720,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": 13.0,
+        "p95": 13.0
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": 23373520.0,
+        "p95": 23373520.0
+      },
+      "sync_gpu_stalls": 54,
+      "sync_gpu_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 54
+      },
+      "boot_sync_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 0
+      },
+      "shader_compile_count": 54,
+      "compile_shader_count": 36,
+      "link_program_count": 18,
+      "shader_compile_total_ms": 1.1,
+      "steady_shader_compile_count": 54,
+      "canvas_resize_reallocations": 2,
+      "js_raf_cpu_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "longtask_count": 11,
+      "longtask_total_ms": 18564.0,
+      "boot_longtask_count": 4,
+      "boot_longtask_total_ms": 5147.0,
+      "frame_ms": {
+        "p50": 16057.6,
+        "p95": 16057.6,
+        "p99": 16057.6,
+        "mean": 16057.6
+      },
+      "fps": {
+        "p50": 0.06,
+        "mean": 0.06
+      },
+      "frames_sampled": 1,
+      "sample_window_ms": 17171.2,
+      "estimated_vram_bytes": 324705667,
+      "peak_vram_bytes": 324705667,
+      "console_errors": [],
+      "page_errors": [],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 62916.47,
+      "status": "ok",
+      "host_mem_anon_mb": 27.25,
+      "host_mem_peak_anon_mb": 1098.66,
+      "host_mem_current_mb": 3393.35,
+      "host_mem_peak_current_mb": 4506.34,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "impossible-house",
+      "app_id": "io.fabushi.showcase.impossible-house",
+      "catalog_rank": 19,
+      "fapp_size_bytes": 130673,
+      "aot_gpu_load_score": 79,
+      "aot_profile": {
+        "gpuLoadScore": 79,
+        "has2kShadows": true,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": false,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": false,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": false,
+        "hasSsao": false,
+        "htmlBytes": 346644,
+        "multiPassCount": 17,
+        "shaderCount": 5,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [],
+      "page_errors": [
+        "scene_watchdog_timeout_after_110s"
+      ],
+      "hung_gpu_killed": true,
+      "elapsed_ms": 112951.17,
+      "status": "timeout",
+      "host_mem_anon_mb": 29.23,
+      "host_mem_peak_anon_mb": 1292.23,
+      "host_mem_current_mb": 3395.16,
+      "host_mem_peak_current_mb": 4695.14,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "ultra-realistic-blockworld-opus",
+      "app_id": "io.fabushi.showcase.ultra-realistic-blockworld-opus",
+      "catalog_rank": 24,
+      "fapp_size_bytes": 173574,
+      "aot_gpu_load_score": 100,
+      "aot_profile": {
+        "gpuLoadScore": 100,
+        "has2kShadows": true,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": false,
+        "hasMidpassCopy": false,
+        "hasMsaa": false,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": true,
+        "htmlBytes": 509710,
+        "multiPassCount": 34,
+        "shaderCount": 21,
+        "usesRawWebgl2": false,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [],
+      "page_errors": [
+        "main_thread_blocked_at_timeout"
+      ],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 32710.64,
+      "status": "timeout",
+      "host_mem_anon_mb": 29.63,
+      "host_mem_peak_anon_mb": 886.04,
+      "host_mem_current_mb": 3395.71,
+      "host_mem_peak_current_mb": 4276.54,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "lanternfall",
+      "app_id": "io.fabushi.showcase.lanternfall",
+      "catalog_rank": 26,
+      "fapp_size_bytes": 596699,
+      "aot_gpu_load_score": 14,
+      "aot_profile": {
+        "gpuLoadScore": 14,
+        "has2kShadows": false,
+        "has4kShadows": false,
+        "hasBloom": false,
+        "hasCanvas2dUpload": false,
+        "hasEffectComposer": false,
+        "hasFloatRt": false,
+        "hasGlFinish": false,
+        "hasMidpassCopy": false,
+        "hasMsaa": false,
+        "hasPreserveDrawingBuffer": false,
+        "hasRaymarchOrSsr": false,
+        "hasSsao": false,
+        "htmlBytes": 2072,
+        "multiPassCount": 0,
+        "shaderCount": 0,
+        "usesRawWebgl2": false,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": {
+        "capShaderLoops": false,
+        "disableAa": false,
+        "downgradeFloatRt": false,
+        "finishToFlush": true,
+        "gpuLoadScore": 14,
+        "msaaCap": 2,
+        "shadowMapCap": 2048,
+        "staticDprCap": 1.5
+      },
+      "live_governor_stats": {
+        "version": "webgl-gov-v3-tbdr-120hz",
+        "mode": "auto",
+        "active": true,
+        "drsScale": 1,
+        "staticDprCap": 1.5,
+        "gpuLoadScore": 14,
+        "frameMs": 16.3,
+        "shadowMapsClamped": 0,
+        "auxFbosScaled": 0,
+        "floatRtsDowngraded": 0,
+        "msaaDowngraded": 0,
+        "shadersOptimized": 0,
+        "shadowPassesSkipped": 0,
+        "finishesFlushed": 0,
+        "preserveDbDisabled": 0,
+        "canvasUploadsCoalesced": 0
+      },
+      "nav_to_dom_ready_ms": 333.7,
+      "nav_to_first_gl_draw_ms": 9395.3,
+      "nav_to_first_frame_ready_ms": 23134.5,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "live",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 1080,
+      "canvas_backing_height": 1350,
+      "reported_dpr": 1.5,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 0
+      },
+      "boot_sync_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 180
+      },
+      "shader_compile_count": 180,
+      "compile_shader_count": 120,
+      "link_program_count": 60,
+      "shader_compile_total_ms": 1.2,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0,
+      "boot_longtask_count": 8,
+      "boot_longtask_total_ms": 22501.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 14527.4,
+      "estimated_vram_bytes": 290407097,
+      "peak_vram_bytes": 290407097,
+      "console_errors": [],
+      "page_errors": [],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 71606.79,
+      "status": "timeout",
+      "host_mem_anon_mb": 29.84,
+      "host_mem_peak_anon_mb": 1134.23,
+      "host_mem_current_mb": 3395.75,
+      "host_mem_peak_current_mb": 4543.69,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "first-light",
+      "app_id": "io.fabushi.showcase.first-light",
+      "catalog_rank": 27,
+      "fapp_size_bytes": 154699,
+      "aot_gpu_load_score": 14,
+      "aot_profile": {
+        "gpuLoadScore": 14,
+        "has2kShadows": false,
+        "has4kShadows": false,
+        "hasBloom": false,
+        "hasCanvas2dUpload": false,
+        "hasEffectComposer": false,
+        "hasFloatRt": false,
+        "hasGlFinish": false,
+        "hasMidpassCopy": false,
+        "hasMsaa": false,
+        "hasPreserveDrawingBuffer": false,
+        "hasRaymarchOrSsr": false,
+        "hasSsao": false,
+        "htmlBytes": 1808,
+        "multiPassCount": 0,
+        "shaderCount": 0,
+        "usesRawWebgl2": false,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [],
+      "page_errors": [
+        "scene_watchdog_timeout_after_110s"
+      ],
+      "hung_gpu_killed": true,
+      "elapsed_ms": 112845.72,
+      "status": "timeout",
+      "host_mem_anon_mb": 30.27,
+      "host_mem_peak_anon_mb": 1125.87,
+      "host_mem_current_mb": 3396.53,
+      "host_mem_peak_current_mb": 4532.02,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "the-pilot",
+      "app_id": "io.fabushi.showcase.the-pilot",
+      "catalog_rank": 30,
+      "fapp_size_bytes": 125612,
+      "aot_gpu_load_score": 97,
+      "aot_profile": {
+        "gpuLoadScore": 97,
+        "has2kShadows": true,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": false,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": false,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": false,
+        "htmlBytes": 353120,
+        "multiPassCount": 33,
+        "shaderCount": 18,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [],
+      "page_errors": [
+        "scene_watchdog_timeout_after_110s"
+      ],
+      "hung_gpu_killed": true,
+      "elapsed_ms": 112548.88,
+      "status": "timeout",
+      "host_mem_anon_mb": 25.03,
+      "host_mem_peak_anon_mb": 1790.82,
+      "host_mem_current_mb": 3391.09,
+      "host_mem_peak_current_mb": 5198.98,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "mogged",
+      "app_id": "io.fabushi.showcase.mogged",
+      "catalog_rank": 32,
+      "fapp_size_bytes": 144789,
+      "aot_gpu_load_score": 100,
+      "aot_profile": {
+        "gpuLoadScore": 100,
+        "has2kShadows": true,
+        "has4kShadows": true,
+        "hasBloom": true,
+        "hasCanvas2dUpload": false,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": false,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": true,
+        "hasSsao": true,
+        "htmlBytes": 410551,
+        "multiPassCount": 18,
+        "shaderCount": 21,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [],
+      "page_errors": [
+        "main_thread_blocked_at_timeout"
+      ],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 31713.9,
+      "status": "timeout",
+      "host_mem_anon_mb": 28.02,
+      "host_mem_peak_anon_mb": 384.47,
+      "host_mem_current_mb": 3394.16,
+      "host_mem_peak_current_mb": 3770.56,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "two-hundred-ms",
+      "app_id": "io.fabushi.showcase.two-hundred-ms",
+      "catalog_rank": 35,
+      "fapp_size_bytes": 215175,
+      "aot_gpu_load_score": 77,
+      "aot_profile": {
+        "gpuLoadScore": 77,
+        "has2kShadows": false,
+        "has4kShadows": false,
+        "hasBloom": true,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": true,
+        "hasMidpassCopy": false,
+        "hasMsaa": true,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": false,
+        "hasSsao": false,
+        "htmlBytes": 649086,
+        "multiPassCount": 10,
+        "shaderCount": 3,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 404 (Not Found)"
+      ],
+      "page_errors": [
+        "main_thread_blocked_at_timeout"
+      ],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 44533.72,
+      "status": "timeout",
+      "host_mem_anon_mb": 28.06,
+      "host_mem_peak_anon_mb": 902.65,
+      "host_mem_current_mb": 3394.12,
+      "host_mem_peak_current_mb": 4321.91,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "one-cut",
+      "app_id": "io.fabushi.showcase.one-cut",
+      "catalog_rank": 50,
+      "fapp_size_bytes": 92484,
+      "aot_gpu_load_score": 58,
+      "aot_profile": {
+        "gpuLoadScore": 58,
+        "has2kShadows": false,
+        "has4kShadows": false,
+        "hasBloom": false,
+        "hasCanvas2dUpload": true,
+        "hasEffectComposer": false,
+        "hasFloatRt": true,
+        "hasGlFinish": false,
+        "hasMidpassCopy": false,
+        "hasMsaa": false,
+        "hasPreserveDrawingBuffer": true,
+        "hasRaymarchOrSsr": false,
+        "hasSsao": false,
+        "htmlBytes": 202462,
+        "multiPassCount": 9,
+        "shaderCount": 5,
+        "usesRawWebgl2": true,
+        "usesThreeJs": true
+      },
+      "live_shim_aot": null,
+      "live_governor_stats": null,
+      "nav_to_dom_ready_ms": null,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": null,
+      "first_frame_ready_fallback": true,
+      "first_frame_ready_reason": "timeout",
+      "warm_resume_to_frame1_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "samples": []
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 0.0,
+      "draw_calls_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "triangles_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "fbo_switches_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "shaded_pixels_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "canvas_backing_width": 0,
+      "canvas_backing_height": 0,
+      "reported_dpr": 1.0,
+      "tex_uploads_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": null,
+        "p95": null
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {},
+      "boot_sync_stalls_breakdown": {},
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0.0,
+      "boot_longtask_count": 0,
+      "boot_longtask_total_ms": 0.0,
+      "frame_ms": {
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "mean": null
+      },
+      "fps": {
+        "p50": null,
+        "mean": null
+      },
+      "frames_sampled": 0,
+      "sample_window_ms": 0.0,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [],
+      "page_errors": [
+        "goto_error: Page.goto: Timeout 20000ms exceeded.\nCall log:\n  - navigating to \"http://127.0.0.1:37573/s/ed9178331e155d59599d7503302d9ddf/fapp/io.fabushi.showcase.one-cut/?mode=browse&autoplay=1&muted=1&preload=0&dpr=auto\", waiting until \"domcontentloaded\"\n"
+      ],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 26595.69,
+      "status": "timeout",
+      "host_mem_anon_mb": 28.45,
+      "host_mem_peak_anon_mb": 841.49,
+      "host_mem_current_mb": 3394.66,
+      "host_mem_peak_current_mb": 4234.41,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    },
+    {
+      "slug": "neon-snake",
+      "app_id": "community.fabushi-studio.neon-snake",
+      "catalog_rank": 4,
+      "fapp_size_bytes": 15628,
+      "aot_gpu_load_score": 4,
+      "aot_profile": {
+        "gpuLoadScore": 4,
+        "has2kShadows": false,
+        "has4kShadows": false,
+        "hasBloom": false,
+        "hasCanvas2dUpload": false,
+        "hasEffectComposer": false,
+        "hasFloatRt": false,
+        "hasGlFinish": false,
+        "hasMidpassCopy": false,
+        "hasMsaa": false,
+        "hasPreserveDrawingBuffer": false,
+        "hasRaymarchOrSsr": false,
+        "hasSsao": false,
+        "htmlBytes": 19952,
+        "multiPassCount": 0,
+        "shaderCount": 0,
+        "usesRawWebgl2": false,
+        "usesThreeJs": false
+      },
+      "live_shim_aot": {
+        "capShaderLoops": false,
+        "disableAa": false,
+        "downgradeFloatRt": false,
+        "finishToFlush": true,
+        "gpuLoadScore": 4,
+        "msaaCap": 2,
+        "shadowMapCap": 2048,
+        "staticDprCap": 1.5
+      },
+      "live_governor_stats": {
+        "version": "webgl-gov-v3-tbdr-120hz",
+        "mode": "auto",
+        "active": true,
+        "drsScale": 1,
+        "staticDprCap": 1.5,
+        "gpuLoadScore": 4,
+        "frameMs": 108.2,
+        "shadowMapsClamped": 0,
+        "auxFbosScaled": 0,
+        "floatRtsDowngraded": 0,
+        "msaaDowngraded": 0,
+        "shadersOptimized": 0,
+        "shadowPassesSkipped": 0,
+        "finishesFlushed": 0,
+        "preserveDbDisabled": 0,
+        "canvasUploadsCoalesced": 0
+      },
+      "nav_to_dom_ready_ms": 107.2,
+      "nav_to_first_gl_draw_ms": null,
+      "nav_to_first_frame_ready_ms": 118.8,
+      "first_frame_ready_fallback": false,
+      "first_frame_ready_reason": "live",
+      "warm_resume_to_frame1_ms": {
+        "p50": 25.2,
+        "p95": 69.62,
+        "p99": 77.284,
+        "samples": [
+          3.9,
+          25.2,
+          31.3,
+          4.0,
+          79.2
+        ]
+      },
+      "paused_raf_callbacks": 0,
+      "paused_gl_draws": 0,
+      "pause_window_ms": 509.2,
+      "draw_calls_per_frame": {
+        "mean": 0.0,
+        "p95": 0.0
+      },
+      "triangles_per_frame": {
+        "mean": 0.0,
+        "p95": 0.0
+      },
+      "fbo_switches_per_frame": {
+        "mean": 0.0,
+        "p95": 0.0
+      },
+      "shaded_pixels_per_frame": {
+        "mean": 0.0,
+        "p95": 0.0
+      },
+      "canvas_backing_width": 1920,
+      "canvas_backing_height": 1080,
+      "reported_dpr": 1.5,
+      "tex_uploads_per_frame": {
+        "mean": 0.0,
+        "p95": 0.0
+      },
+      "tex_upload_bytes_per_frame": {
+        "mean": 0.0,
+        "p95": 0.0
+      },
+      "sync_gpu_stalls": 0,
+      "sync_gpu_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 0
+      },
+      "boot_sync_stalls_breakdown": {
+        "finish": 0,
+        "readPixels": 0,
+        "getShaderParameter": 0,
+        "getProgramParameter": 0
+      },
+      "shader_compile_count": 0,
+      "compile_shader_count": 0,
+      "link_program_count": 0,
+      "shader_compile_total_ms": 0.0,
+      "steady_shader_compile_count": 0,
+      "canvas_resize_reallocations": 0,
+      "js_raf_cpu_ms": {
+        "p50": 0.3,
+        "p95": 0.66,
+        "p99": 0.776
+      },
+      "longtask_count": 0,
+      "longtask_total_ms": 0,
+      "boot_longtask_count": 1,
+      "boot_longtask_total_ms": 63.0,
+      "frame_ms": {
+        "p50": 91.0,
+        "p95": 191.22,
+        "p99": 210.364,
+        "mean": 95.048
+      },
+      "fps": {
+        "p50": 10.99,
+        "mean": 10.52
+      },
+      "frames_sampled": 25,
+      "sample_window_ms": 2525.3,
+      "estimated_vram_bytes": 0,
+      "peak_vram_bytes": 0,
+      "console_errors": [
+        "Failed to load resource: the server responded with a status of 503 (Service Unavailable)",
+        "Failed to load resource: the server responded with a status of 404 (Not Found)"
+      ],
+      "page_errors": [],
+      "hung_gpu_killed": false,
+      "elapsed_ms": 9740.14,
+      "status": "ok",
+      "host_mem_anon_mb": 28.48,
+      "host_mem_peak_anon_mb": 406.38,
+      "host_mem_current_mb": 3394.65,
+      "host_mem_peak_current_mb": 3791.45,
+      "host_mem_peak_mb": 7235.04,
+      "shm_used_mb": 0.0
+    }
+  ],
+  "summary": {
+    "total_scenes": 20,
+    "ok_count": 5,
+    "timeout_count": 15,
+    "error_count": 0,
+    "webgl_scene_count": 3,
+    "median_nav_to_first_frame_ready_ms": 11077.8,
+    "p95_nav_to_first_frame_ready_ms": 21681.09,
+    "webgl_median_frame_ms_p50": 16057.6,
+    "webgl_median_frame_ms_p95": 16057.6,
+    "webgl_median_fps_p50": 0.06,
+    "webgl_median_draw_calls": 273.0,
+    "webgl_median_triangles": 1187449.0,
+    "webgl_median_shaded_mpix": 13.665,
+    "webgl_total_sync_gpu_stalls": 195,
+    "webgl_total_canvas_resize_reallocations": 2,
+    "total_post_ready_longtasks": 27,
+    "total_paused_raf_callbacks": 0,
+    "total_paused_gl_draws": 0,
+    "median_warm_resume_p95_ms": 5811.9
+  },
+  "switch_cycle_summary": {
+    "status": "timeout",
+    "hung_gpu_killed": true,
+    "elapsed_ms": 242689.2,
+    "scenes_cycled": [
+      "dark-fantasy-castle",
+      "photoreal-ship",
+      "snow-globe",
+      "spectrum-slices",
+      "impossible-house",
+      "neon-snake"
+    ],
+    "baseline_vram_bytes": 0,
+    "peak_cycle_vram_bytes": 187761471,
+    "post_cycle_vram_bytes": 0,
+    "vram_leak_delta_bytes": 0,
+    "baseline_js_heap_bytes": 915088,
+    "peak_cycle_js_heap_bytes": 638985376,
+    "post_cycle_js_heap_bytes": 638985376,
+    "js_heap_delta_bytes": 638070288,
+    "baseline_host_anon_mb": 288.89,
+    "post_cycle_host_anon_mb": 294.63,
+    "host_mem_anon_delta_mb": 5.74,
+    "warm_resume_to_frame1_ms": {
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "samples": []
+    },
+    "warm_preload_promote_to_frame1_ms": {
+      "p50": null,
+      "p95": null,
+      "p99": null,
+      "samples": []
+    },
+    "per_step": [
+      {
+        "slug": "dark-fantasy-castle",
+        "status": "error",
+        "nav_to_first_frame_ready_ms": 25311.0,
+        "nav_ready_wall_ms": 33658.85,
+        "live_vram_bytes": 187761471,
+        "js_heap_bytes": 638985376,
+        "paused_raf_callbacks": 0,
+        "paused_gl_draws": 0,
+        "warm_resume_to_frame1_ms": null
+      },
+      {
+        "slug": "photoreal-ship",
+        "status": "error",
+        "nav_to_first_frame_ready_ms": null,
+        "nav_ready_wall_ms": 8.35,
+        "live_vram_bytes": 0,
+        "js_heap_bytes": 0,
+        "paused_raf_callbacks": 0,
+        "paused_gl_draws": 0,
+        "warm_resume_to_frame1_ms": null
+      },
+      {
+        "slug": "snow-globe",
+        "status": "error",
+        "nav_to_first_frame_ready_ms": null,
+        "nav_ready_wall_ms": 2.55,
+        "live_vram_bytes": 0,
+        "js_heap_bytes": 0,
+        "paused_raf_callbacks": 0,
+        "paused_gl_draws": 0,
+        "warm_resume_to_frame1_ms": null
+      },
+      {
+        "slug": "spectrum-slices",
+        "status": "error",
+        "nav_to_first_frame_ready_ms": null,
+        "nav_ready_wall_ms": 10.11,
+        "live_vram_bytes": 0,
+        "js_heap_bytes": 0,
+        "paused_raf_callbacks": 0,
+        "paused_gl_draws": 0,
+        "warm_resume_to_frame1_ms": null
+      },
+      {
+        "slug": "impossible-house",
+        "status": "error",
+        "nav_to_first_frame_ready_ms": null,
+        "nav_ready_wall_ms": 2.5,
+        "live_vram_bytes": 0,
+        "js_heap_bytes": 0,
+        "paused_raf_callbacks": 0,
+        "paused_gl_draws": 0,
+        "warm_resume_to_frame1_ms": null
+      },
+      {
+        "slug": "neon-snake",
+        "status": "error",
+        "nav_to_first_frame_ready_ms": null,
+        "nav_ready_wall_ms": 2.52,
+        "live_vram_bytes": 0,
+        "js_heap_bytes": 0,
+        "paused_raf_callbacks": 0,
+        "paused_gl_draws": 0,
+        "warm_resume_to_frame1_ms": null
+      }
+    ],
+    "host_mem_anon_mb": 30.34,
+    "host_mem_peak_anon_mb": 1317.78,
+    "host_mem_current_mb": 3396.89,
+    "host_mem_peak_current_mb": 4707.08,
+    "host_mem_peak_mb": 7235.04,
+    "shm_used_mb": 0.0
+  }
+}

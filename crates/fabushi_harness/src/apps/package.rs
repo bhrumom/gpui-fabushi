@@ -3,17 +3,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::path::Path;
 
 use chrono::Utc;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipWriter};
 
 use super::manifest::{
     FABUSHI_HOST_API_VERSION, FabushiAppManifestV1, FappSignatureEnvelope,
@@ -21,9 +20,14 @@ use super::manifest::{
 };
 use super::wasm_runtime::{WasmError, WasmSandboxLimits};
 use crate::skills::SkillScanReport;
+pub(super) use super::package_cover::extract_safe_zip_entries;
+pub use super::package_cover::{
+    MAX_FAST_COVER_BYTES, MAX_FAST_COVER_META_BYTES, PreHashedFappBytes, extract_fapp_cover_fast,
+    extract_verified_fapp_cover_fast,
+};
 use super::package_verify::{
     parse_integrity_manifest, scan_verified_package_files, verify_integrity_manifest,
-    verify_package_signature, verify_raw_zip_central_directory,
+    verify_package_signature,
 };
 pub use super::package_verify::is_host_allowed_by_policy;
 
@@ -466,11 +470,9 @@ pub fn verifying_key_from_hex(raw_hex: &str) -> Result<VerifyingKey, PackageErro
         .map_err(|e| PackageError::KeyEncoding(format!("invalid Ed25519 public key: {e}")))
 }
 
-/// Computes lowercase hex SHA-256 of `bytes`.
+/// Computes lowercase hex SHA-256 of `bytes` using hardware-accelerated `ring::digest::SHA256`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
 /// Constant-time verification that `bytes` matches `expected_sha256_hex`.
@@ -520,127 +522,12 @@ pub fn sign_integrity_bytes(
     })
 }
 
-/// Safely unpacks a `.fapp` ZIP archive into memory, enforcing size limits, raw PKZIP
-/// central-directory Trojan-Zip checks, symlink rejection, zip-slip protection, and zip-bomb caps.
-pub(super) fn extract_safe_zip_entries(
+fn inspect_and_verify_fapp_with_sha(
     bytes: &[u8],
-) -> Result<BTreeMap<String, Vec<u8>>, PackageError> {
-    if bytes.len() > MAX_FAPP_COMPRESSED_BYTES {
-        return Err(PackageError::ArchiveTooLarge {
-            size: bytes.len(),
-            max: MAX_FAPP_COMPRESSED_BYTES,
-        });
-    }
-
-    verify_raw_zip_central_directory(bytes)?;
-    let mut archive =
-        ZipArchive::new(Cursor::new(bytes)).map_err(|e| PackageError::Zip(e.to_string()))?;
-    if archive.len() > MAX_FAPP_FILES {
-        return Err(PackageError::TooManyFiles {
-            count: archive.len(),
-            max: MAX_FAPP_FILES,
-        });
-    }
-
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut total_uncompressed = 0usize;
-
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| PackageError::Zip(format!("entry #{i}: {e}")))?;
-        let raw_name = entry
-            .name()
-            .map_err(|e| PackageError::UnsafeArchiveEntry {
-                path: format!("entry#{i}"),
-                reason: format!("invalid UTF-8 archive entry name: {e}"),
-            })?
-            .into_owned();
-        if let Some(mode) = entry.unix_mode() {
-            if (mode & 0o170000) == 0o120000 {
-                return Err(PackageError::UnsafeArchiveEntry {
-                    path: raw_name,
-                    reason: "symlink entry rejected".to_string(),
-                });
-            }
-        }
-        if entry.enclosed_name().is_none() {
-            return Err(PackageError::UnsafeArchiveEntry {
-                path: raw_name,
-                reason: "zip-slip path traversal rejected".to_string(),
-            });
-        }
-        if entry.is_dir() {
-            let trimmed = raw_name.trim_end_matches('/');
-            if !trimmed.is_empty() {
-                validate_safe_archive_rel_path(trimmed).map_err(|reason| {
-                    PackageError::UnsafeArchiveEntry {
-                        path: raw_name,
-                        reason,
-                    }
-                })?;
-            }
-            continue;
-        }
-        let clean_path = validate_safe_archive_rel_path(&raw_name).map_err(|reason| {
-            PackageError::UnsafeArchiveEntry {
-                path: raw_name,
-                reason,
-            }
-        })?;
-        if files.contains_key(&clean_path) {
-            return Err(PackageError::DuplicateArchiveEntry { path: clean_path });
-        }
-
-        let compressed_size = entry.compressed_size();
-        let remaining_total = MAX_FAPP_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
-        let ratio_cap = MAX_FAPP_RATIO_THRESHOLD_BYTES
-            .max(compressed_size.max(1).saturating_mul(MAX_FAPP_COMPRESSION_RATIO));
-        let hard_cap = (MAX_FAPP_SINGLE_FILE_BYTES as u64)
-            .min(remaining_total as u64)
-            .min(ratio_cap);
-        let mut buf = Vec::new();
-        entry
-            .by_ref()
-            .take(hard_cap.saturating_add(1))
-            .read_to_end(&mut buf)?;
-        let uncompressed_len = buf.len() as u64;
-        if buf.len() > MAX_FAPP_SINGLE_FILE_BYTES {
-            return Err(PackageError::SingleFileTooLarge {
-                path: clean_path,
-                max: MAX_FAPP_SINGLE_FILE_BYTES,
-            });
-        }
-        if total_uncompressed.saturating_add(buf.len()) > MAX_FAPP_UNCOMPRESSED_BYTES {
-            return Err(PackageError::TotalUncompressedTooLarge {
-                max: MAX_FAPP_UNCOMPRESSED_BYTES,
-            });
-        }
-        let denom = compressed_size.max(1);
-        if uncompressed_len > hard_cap
-            || (uncompressed_len > MAX_FAPP_RATIO_THRESHOLD_BYTES
-                && uncompressed_len > denom.saturating_mul(MAX_FAPP_COMPRESSION_RATIO))
-        {
-            return Err(PackageError::ZipBombSuspected {
-                path: clean_path,
-                ratio: uncompressed_len.div_ceil(denom),
-            });
-        }
-        total_uncompressed = total_uncompressed.saturating_add(buf.len());
-        files.insert(clean_path, buf);
-    }
-
-    Ok(files)
-}
-
-/// Inspects, unpacks safely in memory, verifies integrity & Ed25519 signature, and statically
-/// scans a `.fapp` archive before installation.
-pub fn inspect_and_verify_fapp(
-    bytes: &[u8],
+    package_sha256: String,
     policy: &FappVerificationPolicy,
 ) -> Result<VerifiedFappPackage, PackageError> {
     let files = extract_safe_zip_entries(bytes)?;
-    let package_sha256 = sha256_hex(bytes);
 
     let manifest_bytes = files
         .get(MANIFEST_PATH)
@@ -691,24 +578,30 @@ pub fn inspect_and_verify_fapp(
     })
 }
 
-/// Fast-unpacks a locally cached `.fapp` archive whose exact archive SHA-256 matches
-/// `expected_package_sha256` and previously passed full [`inspect_and_verify_fapp`] under the
-/// current [`FappVerificationPolicy::policy_fingerprint`].
-///
-/// Still enforces full Trojan-ZIP Central Directory checks, zip-slip/zip-bomb extraction limits,
-/// `manifest.json` schema validation, and `integrity.sha256` completeness while skipping redundant
-/// per-file hashing, Ed25519 signature verification, and full-HTML SAST re-scanning.
-pub fn unpack_trusted_cached_fapp(
+/// Inspects, unpacks safely in memory, verifies integrity & Ed25519 signature, and statically
+/// scans a `.fapp` archive before installation.
+pub fn inspect_and_verify_fapp(
     bytes: &[u8],
-    expected_package_sha256: &str,
+    policy: &FappVerificationPolicy,
 ) -> Result<VerifiedFappPackage, PackageError> {
-    let expected = expected_package_sha256.trim();
-    if expected.len() != 64 || !verify_bytes_sha256_ct(bytes, expected) {
-        return Err(PackageError::IntegrityMismatch {
-            path: "archive".to_string(),
-            reason: "cached archive SHA-256 does not match expected package digest".to_string(),
-        });
-    }
+    let package_sha256 = sha256_hex(bytes);
+    inspect_and_verify_fapp_with_sha(bytes, package_sha256, policy)
+}
+
+/// Single-hash variant of [`inspect_and_verify_fapp`] that reuses [`PreHashedFappBytes::sha256`]
+/// without rehashing the entire compressed archive, while still enforcing full ZIP hardening,
+/// per-file integrity verification, Ed25519 signature validation, and static security scanning.
+pub fn inspect_and_verify_fapp_prehashed(
+    archive: &PreHashedFappBytes,
+    policy: &FappVerificationPolicy,
+) -> Result<VerifiedFappPackage, PackageError> {
+    inspect_and_verify_fapp_with_sha(archive.bytes(), archive.sha256().to_string(), policy)
+}
+
+fn unpack_trusted_cached_fapp_with_sha(
+    bytes: &[u8],
+    verified_package_sha256: String,
+) -> Result<VerifiedFappPackage, PackageError> {
     let files = extract_safe_zip_entries(bytes)?;
     let manifest_bytes = files
         .get(MANIFEST_PATH)
@@ -733,7 +626,7 @@ pub fn unpack_trusted_cached_fapp(
 
     Ok(VerifiedFappPackage {
         manifest,
-        package_sha256: expected.to_ascii_lowercase(),
+        package_sha256: verified_package_sha256,
         integrity_sha256_raw: integrity_raw,
         file_hashes,
         files,
@@ -745,6 +638,35 @@ pub fn unpack_trusted_cached_fapp(
             scanned_skills: BTreeMap::new(),
         },
     })
+}
+
+/// Fast-unpacks a locally cached `.fapp` archive whose exact archive SHA-256 matches
+/// `expected_package_sha256` and previously passed full [`inspect_and_verify_fapp`] under the
+/// current [`FappVerificationPolicy::policy_fingerprint`].
+///
+/// Still enforces full Trojan-ZIP Central Directory checks, zip-slip/zip-bomb extraction limits,
+/// `manifest.json` schema validation, and `integrity.sha256` completeness while skipping redundant
+/// per-file hashing, Ed25519 signature verification, and full-HTML SAST re-scanning.
+pub fn unpack_trusted_cached_fapp(
+    bytes: &[u8],
+    expected_package_sha256: &str,
+) -> Result<VerifiedFappPackage, PackageError> {
+    let expected = expected_package_sha256.trim();
+    if expected.len() != 64 || !verify_bytes_sha256_ct(bytes, expected) {
+        return Err(PackageError::IntegrityMismatch {
+            path: "archive".to_string(),
+            reason: "cached archive SHA-256 does not match expected package digest".to_string(),
+        });
+    }
+    unpack_trusted_cached_fapp_with_sha(bytes, expected.to_ascii_lowercase())
+}
+
+/// Zero-rehash variant of [`unpack_trusted_cached_fapp`] accepting a [`PreHashedFappBytes`] proof
+/// whose digest has already been constant-time verified (e.g., by `SceneDiskCache`).
+pub fn unpack_trusted_cached_fapp_preverified(
+    archive: &PreHashedFappBytes,
+) -> Result<VerifiedFappPackage, PackageError> {
+    unpack_trusted_cached_fapp_with_sha(archive.bytes(), archive.sha256().to_string())
 }
 
 

@@ -17,6 +17,7 @@ use crate::apps::package::sha256_hex;
 use super::disk_cache::PreparedDiskCache;
 use super::runtime_html::{SceneInteractionMode, default_runtime_cache_epoch};
 use super::runtime_server::RuntimeServerState;
+use super::scene_profiler::ScenePerfProfile;
 use super::tour_bridge::SceneDprMode;
 use super::vendor::resolve_vendor_three_asset;
 
@@ -26,6 +27,8 @@ const MAX_REWRITTEN_JS_ENTRIES: usize = 192;
 const MAX_REWRITTEN_JS_BYTES: usize = 32 * 1024 * 1024;
 const MAX_LOOPBACK_COVER_ENTRIES: usize = 128;
 const MAX_LOOPBACK_COVER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BUNDLE_PROFILE_ENTRIES: usize = 256;
+const MAX_BUNDLE_PROFILE_BYTES: usize = 64 * 1024;
 
 pub(super) const HTML_CACHE_CONTROL: &str = "private, max-age=60";
 pub(super) const IMMUTABLE_ASSET_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
@@ -184,6 +187,7 @@ pub(super) struct PreparedResponseCache {
     html: Mutex<BoundedBytesLru<PreparedHtmlCacheKey, CachedPreparedHtml>>,
     rewritten_js: Mutex<BoundedBytesLru<RewrittenJsCacheKey, Bytes>>,
     covers: Mutex<BoundedBytesLru<(String, String), CachedLoopbackCover>>,
+    bundle_profiles: Mutex<BoundedBytesLru<String, ScenePerfProfile>>,
     disk: RwLock<Option<Arc<PreparedDiskCache>>>,
     epoch: RwLock<String>,
 }
@@ -208,6 +212,10 @@ impl PreparedResponseCache {
             covers: Mutex::new(BoundedBytesLru::new(
                 MAX_LOOPBACK_COVER_ENTRIES,
                 MAX_LOOPBACK_COVER_BYTES,
+            )),
+            bundle_profiles: Mutex::new(BoundedBytesLru::new(
+                MAX_BUNDLE_PROFILE_ENTRIES,
+                MAX_BUNDLE_PROFILE_BYTES,
             )),
             disk: RwLock::new(disk),
             epoch: RwLock::new(default_runtime_cache_epoch()),
@@ -399,6 +407,23 @@ impl PreparedResponseCache {
         let sz = cover.body.len();
         self.covers.lock().insert((app_id, version_key), cover, sz);
     }
+
+    pub(super) fn get_bundle_profile(&self, pkg_sha: &str) -> Option<ScenePerfProfile> {
+        let clean = pkg_sha.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        self.bundle_profiles.lock().get(&clean.to_ascii_lowercase())
+    }
+
+    pub(super) fn insert_bundle_profile(&self, pkg_sha: String, profile: ScenePerfProfile) {
+        let clean = pkg_sha.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return;
+        }
+        let est_bytes = clean.len() + std::mem::size_of::<ScenePerfProfile>();
+        self.bundle_profiles.lock().insert(clean, profile, est_bytes);
+    }
 }
 
 fn normalize_etag(tag: &str) -> &str {
@@ -480,8 +505,13 @@ pub(super) fn security_headers_bytes_response(
 
 /// Fast-path response builder for cached HTML using pre-parsed `HeaderValue`s and zero-copy `Bytes`.
 pub(super) fn cached_html_response(cached: CachedPreparedHtml, req_headers: &HeaderMap) -> Response {
+    let cache_control = if cached.etag.starts_with("\"fapp-html-partial-") {
+        "no-store"
+    } else {
+        HTML_CACHE_CONTROL
+    };
     if if_none_match_matches(req_headers, &cached.etag) {
-        return not_modified_response(&cached.etag, HTML_CACHE_CONTROL);
+        return not_modified_response(&cached.etag, cache_control);
     }
     let mut resp = (StatusCode::OK, cached.body).into_response();
     let headers = resp.headers_mut();
@@ -498,7 +528,7 @@ pub(super) fn cached_html_response(cached: CachedPreparedHtml, req_headers: &Hea
     }
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(HTML_CACHE_CONTROL),
+        HeaderValue::from_static(cache_control),
     );
     resp
 }

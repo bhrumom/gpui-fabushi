@@ -1,37 +1,64 @@
-//! Static-at-Boot Zero-Flicker AOT WebGL2 Turbo Governor (`window.__FABUSHI_WEBGL_GOVERNOR__`).
+//! Adaptive 120Hz WebGL2 Governor v4 (`window.__FABUSHI_WEBGL_GOVERNOR__`).
 //!
 //! Injected in `<head>` immediately after [`super::tour_bridge_shim_js`] and BEFORE any scene or
 //! Three.js script executes. Governed by static AOT profile (`window.__FABUSHI_SHIM_CFG__.aot`)
 //! + `dprMode: 'extreme' | 'turbo' | 'auto' | 'crisp'`:
-//! 1. **Zero-Flicker `getContext` Hardening**: forces `preserveDrawingBuffer: false` and
-//!    `powerPreference: 'high-performance'`, NEVER injects `desynchronized: true` (preserving
-//!    compositor vsync double-buffering), and disables `antialias` per AOT budget.
-//! 2. **Zero Runtime Backbuffer Clears**: resolution scaling is applied ONCE via
-//!    `window.devicePixelRatio` BEFORE Three.js/scene boot (so default canvas, all offscreen RTs,
-//!    Three.js `WebGLState.viewport`, and screen-resolution uniforms stay 100% coherent with ZERO
-//!    post-draw `canvas.width/height` mutations or PID black flashes).
-//! 3. **Creation-Time GPU Resource Governance**: clamps oversized square shadow/depth maps
-//!    (`>= 1024` -> `aot.shadowMapCap`) with paired FBO color attachment + viewport/scissor sync,
-//!    downgrades full-screen `RGBA32F`/`RGB32F` color RTs to `RGBA16F`/`RGB16F`, and caps offscreen
-//!    MSAA sample counts (`aot.msaaCap`).
-//! 4. **Non-Blocking `gl.finish` -> `gl.flush` + Parallel Async Shader Compilation**: replaces
-//!    synchronous `gl.finish()` GPU pipeline stalls with `gl.flush()`, NEVER calls synchronous
-//!    `gl.getShaderParameter(COMPILE_STATUS)` inside `compileShader` (preserving multi-core
-//!    `KHR_parallel_shader_compile`), and lazily self-heals rewritten GLSL ONLY if the scene itself
-//!    observes a compile/link failure.
+//! 1. **Zero-Flicker Coherent Resolution & Pre-Draw Hysteresis DRS (`SP-F01`)**: closes the
+//!    48/106 DPR bypass via coherent WebGL canvas backing-store + screen-proportional offscreen RT
+//!    + `viewport`/`scissor`/`blitFramebuffer` + `uRes`/`uTexel` uniform scaling (never scaling 2D
+//!    HUD canvases); applies hysteresis DRS transitions strictly **pre-draw** before `cb(ts)` runs.
+//! 2. **Zero-Overhead `crisp` Passthrough (`SP-F01`)**: skips wrapping hot WebGL2 prototype methods
+//!    when `mode === 'crisp'` and cleanly restores original prototypes on `setMode('crisp')`.
+//! 3. **Sync-Stall Suppression & VRAM Governance (`SP-F01`)**: converts `gl.finish()` -> `gl.flush()`,
+//!    caches `getProgramParameter`/`getShaderParameter` (bypassing non-rewritten Three.js
+//!    `checkShaderErrors` stalls while preserving rewritten-shader self-heal), caps cubemap RTs,
+//!    and downgrades `RGBA32F`/`RGB32F`/`R32F`/`RG32F` empty 2D RTs to 16-bit half-float.
+//! 4. **Hardened GLSL v4, Oversized RT & Shadow/Cubemap Cadence (`SP-F02`)**: catches all 12+
+//!    evading fragment loops, scales oversized RTs (`>= 2048`) & `auto`/`turbo`/`extreme` auxiliary
+//!    FBOs, and elides skipped shadow/cubemap passes (`bindFramebuffer` + `clear` + `draw*`).
+
+use std::sync::OnceLock;
+
+use super::webgl_governor_drs_js::WEBGL_GOVERNOR_DRS_JS;
+use super::webgl_governor_glsl_js::WEBGL_GOVERNOR_GLSL_JS;
+use super::webgl_governor_patch_js::WEBGL_GOVERNOR_PATCH_JS;
+use super::webgl_governor_shader_patch_js::WEBGL_GOVERNOR_SHADER_PATCH_JS;
 
 /// Cache epoch tag invalidated whenever WebGL2 Governor injection semantics change.
-pub const WEBGL_GOVERNOR_CACHE_EPOCH: &str = "webgl-gov-v3-tbdr-120hz";
+pub const WEBGL_GOVERNOR_CACHE_EPOCH: &str = "webgl-gov-v4-adaptive-120hz";
 
-/// Returns the standalone `<script>` payload installing `window.__FABUSHI_WEBGL_GOVERNOR__`.
+/// Returns the assembled standalone `<script>` payload installing `window.__FABUSHI_WEBGL_GOVERNOR__`.
 pub fn build_webgl_governor_script() -> &'static str {
-    WEBGL_GOVERNOR_SCRIPT_BODY
+    static SCRIPT: OnceLock<String> = OnceLock::new();
+    SCRIPT
+        .get_or_init(|| {
+            let mut out = String::with_capacity(
+                WEBGL_GOVERNOR_CORE_JS.len()
+                    + WEBGL_GOVERNOR_GLSL_JS.len()
+                    + WEBGL_GOVERNOR_SHADER_PATCH_JS.len()
+                    + WEBGL_GOVERNOR_PATCH_JS.len()
+                    + WEBGL_GOVERNOR_DRS_JS.len()
+                    + 80,
+            );
+            out.push_str("<script>\n(function() {\n");
+            out.push_str(WEBGL_GOVERNOR_CORE_JS);
+            out.push('\n');
+            out.push_str(WEBGL_GOVERNOR_GLSL_JS);
+            out.push('\n');
+            out.push_str(WEBGL_GOVERNOR_SHADER_PATCH_JS);
+            out.push('\n');
+            out.push_str(WEBGL_GOVERNOR_PATCH_JS);
+            out.push('\n');
+            out.push_str(WEBGL_GOVERNOR_DRS_JS);
+            out.push_str("\n})();\n</script>");
+            out
+        })
+        .as_str()
 }
 
-pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
-(function() {
+const WEBGL_GOVERNOR_CORE_JS: &str = r#"
   if (window.__FABUSHI_WEBGL_GOVERNOR__) return;
-  const GOV_VERSION = 'webgl-gov-v3-tbdr-120hz';
+  const GOV_VERSION = 'webgl-gov-v4-adaptive-120hz';
   const SHIM = window.__FABUSHI_RUNTIME_SHIM__ || null;
   const CFG = window.__FABUSHI_SHIM_CFG__ || {};
   const AOT = (CFG && CFG.aot && typeof CFG.aot === 'object') ? CFG.aot : null;
@@ -54,10 +81,63 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
     : Math.max(1, Number(window.devicePixelRatio) || 1);
   const aotScore = (AOT && typeof AOT.gpuLoadScore === 'number') ? AOT.gpuLoadScore : 0;
 
+  function computeBudgets(m, score) {
+    if (m === 'crisp') {
+      return {
+        maxCanvasPixels: Infinity, maxRtDim: 4096, maxCubeRt: 2048,
+        raymarchCap: 1024, sdfRaymarchCap: 1024, bvhCap: 1024, ssrCap: 1024, aoCap: 1024,
+        convStride: 1, shadowCadence: 1, cubeCadence: 1
+      };
+    }
+    if (m === 'extreme') {
+      return {
+        maxCanvasPixels: score >= 88 ? (640 * 360) : (800 * 450),
+        maxRtDim: 512, maxCubeRt: 128,
+        raymarchCap: 16, sdfRaymarchCap: 28, bvhCap: 64, ssrCap: 8, aoCap: 6,
+        convStride: 3, shadowCadence: 4, cubeCadence: 8
+      };
+    }
+    if (m === 'turbo') {
+      return {
+        maxCanvasPixels: score >= 88 ? (800 * 450) : (960 * 540),
+        maxRtDim: 1024, maxCubeRt: 256,
+        raymarchCap: 20, sdfRaymarchCap: 36, bvhCap: 96, ssrCap: 10, aoCap: 8,
+        convStride: 3, shadowCadence: 3, cubeCadence: 6
+      };
+    }
+    if (score >= 88) {
+      return {
+        maxCanvasPixels: 960 * 540, maxRtDim: 1024, maxCubeRt: 256,
+        raymarchCap: 24, sdfRaymarchCap: 48, bvhCap: 128, ssrCap: 12, aoCap: 8,
+        convStride: 2, shadowCadence: 2, cubeCadence: 4
+      };
+    }
+    if (score >= 55) {
+      return {
+        maxCanvasPixels: 1152 * 648, maxRtDim: 1536, maxCubeRt: 256,
+        raymarchCap: 24, sdfRaymarchCap: 48, bvhCap: 128, ssrCap: 12, aoCap: 8,
+        convStride: 2, shadowCadence: 2, cubeCadence: 4
+      };
+    }
+    if (AOT && score < 30) {
+      return {
+        maxCanvasPixels: 1920 * 1080, maxRtDim: 2048, maxCubeRt: 512,
+        raymarchCap: 24, sdfRaymarchCap: 48, bvhCap: 128, ssrCap: 12, aoCap: 8,
+        convStride: 2, shadowCadence: 1, cubeCadence: 2
+      };
+    }
+    return {
+      maxCanvasPixels: 1280 * 720, maxRtDim: 2048, maxCubeRt: 512,
+      raymarchCap: 24, sdfRaymarchCap: 48, bvhCap: 128, ssrCap: 12, aoCap: 8,
+      convStride: 2, shadowCadence: 1, cubeCadence: 2
+    };
+  }
+
   function getPolicy(m, useAotExact) {
+    const b = computeBudgets(m, aotScore);
     if (useAotExact && AOT) {
       const isCrisp = m === 'crisp';
-      return {
+      return Object.assign({
         mode: m,
         active: !isCrisp,
         staticDprCap: (typeof AOT.staticDprCap === 'number' && AOT.staticDprCap > 0) ? AOT.staticDprCap : (isCrisp ? 2.0 : 1.25),
@@ -67,91 +147,97 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
         maxMsaa: (typeof AOT.msaaCap === 'number' && AOT.msaaCap >= 0) ? AOT.msaaCap : (isCrisp ? 16 : 2),
         finishToFlush: AOT.finishToFlush !== false,
         shaderOpt: !!AOT.capShaderLoops,
-        raymarchCap: m === 'extreme' ? 16 : (m === 'turbo' ? 20 : 24),
-        ssrCap: m === 'extreme' ? 8 : (m === 'turbo' ? 10 : 12),
-        aoCap: m === 'extreme' ? 6 : 8,
         gpuLoadScore: aotScore
-      };
+      }, b);
     }
     if (m === 'crisp') {
-      return {
+      return Object.assign({
         mode: 'crisp', active: false, staticDprCap: 2.0,
         maxShadow: 4096, downgradeFloatRt: false, disableAa: false, maxMsaa: 16,
-        finishToFlush: true, shaderOpt: false, raymarchCap: 1024, ssrCap: 1024, aoCap: 1024,
-        gpuLoadScore: aotScore
-      };
+        finishToFlush: true, shaderOpt: false, gpuLoadScore: aotScore
+      }, b);
     }
     if (m === 'extreme') {
-      return {
+      return Object.assign({
         mode: 'extreme', active: true,
         staticDprCap: aotScore >= 88 ? 0.62 : (aotScore >= 55 ? 0.72 : 0.9),
         maxShadow: 512, downgradeFloatRt: true, disableAa: true, maxMsaa: 0,
-        finishToFlush: true, shaderOpt: true, raymarchCap: 16, ssrCap: 8, aoCap: 6,
-        gpuLoadScore: aotScore
-      };
+        finishToFlush: true, shaderOpt: true, gpuLoadScore: aotScore
+      }, b);
     }
     if (m === 'turbo') {
-      return {
+      return Object.assign({
         mode: 'turbo', active: true,
         staticDprCap: aotScore >= 88 ? 0.75 : (aotScore >= 55 ? 0.85 : 1.0),
         maxShadow: 1024, downgradeFloatRt: true, disableAa: true, maxMsaa: 0,
-        finishToFlush: true, shaderOpt: true, raymarchCap: 20, ssrCap: 10, aoCap: 8,
-        gpuLoadScore: aotScore
-      };
+        finishToFlush: true, shaderOpt: true, gpuLoadScore: aotScore
+      }, b);
     }
     if (aotScore >= 88) {
-      return {
+      return Object.assign({
         mode: 'auto', active: true, staticDprCap: 0.88,
         maxShadow: 1024, downgradeFloatRt: true, disableAa: true, maxMsaa: 0,
-        finishToFlush: true, shaderOpt: true, raymarchCap: 24, ssrCap: 12, aoCap: 8,
-        gpuLoadScore: aotScore
-      };
+        finishToFlush: true, shaderOpt: true, gpuLoadScore: aotScore
+      }, b);
     }
     if (aotScore >= 55) {
-      return {
+      return Object.assign({
         mode: 'auto', active: true, staticDprCap: 1.0,
         maxShadow: 1024, downgradeFloatRt: true, disableAa: true, maxMsaa: 0,
-        finishToFlush: true, shaderOpt: true, raymarchCap: 24, ssrCap: 12, aoCap: 8,
-        gpuLoadScore: aotScore
-      };
+        finishToFlush: true, shaderOpt: true, gpuLoadScore: aotScore
+      }, b);
     }
     if (AOT && aotScore < 30) {
-      return {
+      return Object.assign({
         mode: 'auto', active: true, staticDprCap: 1.5,
         maxShadow: 2048, downgradeFloatRt: false, disableAa: false, maxMsaa: 2,
-        finishToFlush: true, shaderOpt: false, raymarchCap: 24, ssrCap: 12, aoCap: 8,
-        gpuLoadScore: aotScore
-      };
+        finishToFlush: true, shaderOpt: false, gpuLoadScore: aotScore
+      }, b);
     }
-    return {
+    return Object.assign({
       mode: 'auto', active: true, staticDprCap: 1.25,
       maxShadow: 2048, downgradeFloatRt: true, disableAa: false, maxMsaa: 2,
-      finishToFlush: true, shaderOpt: true, raymarchCap: 24, ssrCap: 12, aoCap: 8,
-      gpuLoadScore: aotScore
-    };
+      finishToFlush: true, shaderOpt: true, gpuLoadScore: aotScore
+    }, b);
   }
 
   let mode = initialMode;
   let policy = getPolicy(mode, true);
   let emaFrameMs = null, lastFrameMs = null;
+  let frameSeq = 0, frameSeqBumped = false, shadowFlushEpoch = 1, skipNextTimingSample = false;
+
+  const DRS_STEPS = [1.0, 0.78, 0.62, 0.50];
+  const DRS_LOW_FPS_MS = 28.5, DRS_DOWN_SUSTAIN_MS = 1500;
+  const DRS_UP_FPS_MS = 13.0, DRS_UP_SUSTAIN_MS = 4000, DRS_COOLDOWN_MS = 3000;
+  const PRE_READY_SEVERE_MS = 180.0, PRE_READY_HEAVY_MS = 100.0, PRE_READY_BOOT_GL_SEVERE_MS = 1200.0;
+  let drsStepIdx = 0, pendingDrsStepIdx = 0, drsScale = 1.0;
+  let lastDrsChangeMs = -1e9, lowSinceMs = 0, highSinceMs = 0;
+  let lastDrawStartMs = 0, maxPreReadyFrameMs = 0;
+  let firstPreReadyGlDrawMs = 0, preReadyGlDrawCount = 0, preReadyDrawingRafs = 0;
+  let frameGlDrawCount = 0, lastDrawingGl = null, resumeGraceFrames = 0;
 
   const stats = {
-    shadowMapsClamped: 0, auxFbosScaled: 0, floatRtsDowngraded: 0, msaaDowngraded: 0,
-    shadersOptimized: 0, shadowPassesSkipped: 0, finishesFlushed: 0, preserveDbDisabled: 0,
-    canvasUploadsCoalesced: 0
+    shadowMapsClamped: 0, auxFbosScaled: 0, cubeRtsClamped: 0, floatRtsDowngraded: 0,
+    msaaDowngraded: 0, shadersOptimized: 0, shadowPassesSkipped: 0, finishesFlushed: 0,
+    syncStallsSuppressed: 0, preserveDbDisabled: 0, canvasUploadsCoalesced: 0, drsTransitions: 0
   };
 
   // Canonical WebGL2 constants.
   const GL_TEXTURE_2D = 0x0DE1, GL_TEXTURE0 = 0x84C0, GL_RENDERBUFFER = 0x8D41;
+  const GL_TEXTURE_CUBE_MAP = 0x8513, GL_TEXTURE_CUBE_MAP_POSITIVE_X = 0x8515, GL_TEXTURE_CUBE_MAP_NEGATIVE_Z = 0x851A;
   const GL_FRAMEBUFFER = 0x8D40, GL_READ_FRAMEBUFFER = 0x8CA8, GL_DRAW_FRAMEBUFFER = 0x8CA9;
   const GL_COLOR_ATTACHMENT0 = 0x8CE0, GL_COLOR_ATTACHMENT15 = 0x8CEF;
   const GL_DEPTH_ATTACHMENT = 0x8D00, GL_DEPTH_STENCIL_ATTACHMENT = 0x821A;
   const GL_DEPTH_COMPONENT = 0x1902, GL_DEPTH_STENCIL = 0x84F9;
   const GL_DEPTH_COMPONENT16 = 0x81A5, GL_DEPTH_COMPONENT24 = 0x81A6, GL_DEPTH_COMPONENT32F = 0x8CAC;
   const GL_DEPTH24_STENCIL8 = 0x88F0, GL_DEPTH32F_STENCIL8 = 0x8CAD;
+  const GL_RGBA = 0x1908, GL_RGBA8 = 0x8058;
   const GL_RGBA32F = 0x8814, GL_RGB32F = 0x8815, GL_RGBA16F = 0x881A, GL_RGB16F = 0x881B;
+  const GL_R8 = 0x8229, GL_R16F = 0x822D, GL_R32F = 0x822E, GL_RG16F = 0x822F, GL_RG32F = 0x8230, GL_RED = 0x1903;
   const GL_HALF_FLOAT = 0x140B;
-  const GL_FRAGMENT_SHADER = 0x8B30, GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82;
+  const GL_FRAGMENT_SHADER = 0x8B30, GL_DELETE_STATUS = 0x8B80, GL_COMPILE_STATUS = 0x8B81;
+  const GL_LINK_STATUS = 0x8B82, GL_VALIDATE_STATUS = 0x8B83, GL_COMPLETION_STATUS_KHR = 0x91B1;
+  const UNKNOWN_FBO = {};
 
   const CANVAS_COALESCE_MIN_PIXELS = 196608; // 512 * 384
   const CANVAS_COALESCE_INTERVAL_MS = 160;
@@ -161,12 +247,17 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
       || fmt === GL_DEPTH_COMPONENT16 || fmt === GL_DEPTH_COMPONENT24
       || fmt === GL_DEPTH_COMPONENT32F || fmt === GL_DEPTH24_STENCIL8 || fmt === GL_DEPTH32F_STENCIL8;
   }
+  function isCubeFaceTarget(t) { return t >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && t <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z; }
   function isColorAttachment(att) { return att >= GL_COLOR_ATTACHMENT0 && att <= GL_COLOR_ATTACHMENT15; }
   function isDepthAttachment(att) { return att === GL_DEPTH_ATTACHMENT || att === GL_DEPTH_STENCIL_ATTACHMENT; }
-  // Downgrade any 2D empty float color RT (including 2x2 boot stubs and 512x512/1024x1024 square FBOs),
-  // while strictly excluding 1D lookup tables (w === 1 || h === 1).
-  function isDowngradableFloatColorRt(w, h) {
-    return w >= 2 && h >= 2 && !(h === 1 || w === 1);
+  function isSingleChannelRedFormat(fmt) { return fmt === GL_R8 || fmt === GL_R16F || fmt === GL_R32F || fmt === GL_RED; }
+  function isDowngradableFloatColorRt(w, h) { return w >= 2 && h >= 2 && !(h === 1 || w === 1); }
+  function downgradeFloatFormat(internalFmt, type) {
+    if (internalFmt === GL_RGBA32F) return { internalFmt: GL_RGBA16F, type: GL_HALF_FLOAT, downgraded: true };
+    if (internalFmt === GL_RGB32F) return { internalFmt: GL_RGB16F, type: GL_HALF_FLOAT, downgraded: true };
+    if (internalFmt === GL_R32F) return { internalFmt: GL_R16F, type: GL_HALF_FLOAT, downgraded: true };
+    if (internalFmt === GL_RG32F) return { internalFmt: GL_RG16F, type: GL_HALF_FLOAT, downgraded: true };
+    return { internalFmt: internalFmt, type: type, downgraded: false };
   }
   function isLargeCanvasSource(src) {
     if (!src || typeof src !== 'object') return false;
@@ -188,12 +279,22 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
     st = ctxStateMap.get(gl);
     if (!st) {
       st = {
-        activeUnit: 0, boundTex2D: Object.create(null), boundRb: null,
-        boundDrawFbo: null, boundReadFbo: null,
+        activeUnit: 0, boundTex2D: Object.create(null), boundTexCube: Object.create(null),
+        boundRb: null, boundDrawFbo: null, boundReadFbo: null,
+        realBoundDrawFbo: null, realBoundReadFbo: null,
+        elidedDrawFbo: null, elidedTarget: 0, skippingPass: false,
         hasScaledFbo: false, hasCoalescedCanvas: false,
+        defaultFbo: null, lastDefaultVp: null, lastDefaultScissor: null,
+        lastRequestedVp: null, lastRequestedScissor: null,
+        realVp: null, realScissor: null,
+        vpSkipped: false, scissorSkipped: false, vpRemapped: false, scissorRemapped: false,
         texMeta: new WeakMap(), rbMeta: new WeakMap(), fboMeta: new WeakMap(),
         canvasTexState: new WeakMap(),
-        shaders: new WeakMap(), programShaders: new WeakMap()
+        shaders: new WeakMap(), programShaders: new WeakMap(),
+        shaderParamCache: new WeakMap(), progParamCache: new WeakMap(),
+        progFailed: new WeakMap(),
+        resUniformLocs: new WeakMap(),
+        screenPropTexs: new Set(), screenPropRbs: new Set(), trackedFbos: new Set()
       };
       ctxStateMap.set(gl, st);
       try { Object.defineProperty(gl, '__fabushiGlState', { value: st, configurable: true }); } catch (_) {}
@@ -201,12 +302,51 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
     return st;
   }
 
-  function isAuxOffscreenRtSize(gl, origW, origH) {
-    if (!policy.active || mode !== 'extreme') return false;
-    if (origW < 384 || origW > 1024 || origH < 256 || origH > 1024) return false;
+  function computeScaledCanvasDims(origW, origH) {
+    if (!policy.active || origW <= 300 || origH <= 150) return { w: origW, h: origH, scaled: false };
+    const px = origW * origH;
+    const bootScale = px > policy.maxCanvasPixels ? Math.sqrt(policy.maxCanvasPixels / px) : 1.0;
+    let effScale = Math.min(1.0, bootScale * Math.max(0.45, drsScale));
+    if (effScale >= 0.995) return { w: origW, h: origH, scaled: false };
+    if (origW < origH) {
+      const minAxis = Math.min(origW, origH);
+      if (minAxis * effScale < 240) {
+        effScale = Math.min(1.0, 240 / minAxis);
+      }
+      const aw = Math.min(origW, Math.max(2, Math.round(origW * effScale) & ~1));
+      const ah = Math.min(origH, Math.max(2, Math.round(origH * effScale) & ~1));
+      return { w: aw, h: ah, scaled: (aw < origW || ah < origH) };
+    }
+    const aw = Math.min(origW, Math.max(320, Math.round(origW * effScale) & ~1));
+    const ah = Math.min(origH, Math.max(180, Math.round(origH * effScale) & ~1));
+    return { w: aw, h: ah, scaled: (aw < origW || ah < origH) };
+  }
+
+  function hasUnscaledImmutableColor(st, origW, origH) {
+    if (!st || !st.boundDrawFbo) return false;
+    const fm = st.fboMeta.get(st.boundDrawFbo);
+    if (!fm || fm.colorAttachments.size === 0) return false;
+    let found = false;
+    fm.colorAttachments.forEach(function(att) {
+      if (att.kind === 'tex' && !att.meta.mutable
+        && att.meta.origW === origW && att.meta.origH === origH
+        && att.meta.actualW === origW && att.meta.actualH === origH) {
+        found = true;
+      }
+    });
+    return found;
+  }
+
+  function isAuxOffscreenRtSize(gl, st, origW, origH) {
+    if (!policy.active) return false;
+    if (mode !== 'extreme' && mode !== 'turbo' && !(mode === 'auto' && policy.gpuLoadScore >= 80)) return false;
+    if (origW < 384 || origW > 2048 || origH < 256 || origH > 2048) return false;
     const cw = (gl && gl.canvas && gl.canvas.width > 300) ? (gl.canvas.width | 0) : 0;
     const ch = (gl && gl.canvas && gl.canvas.height > 150) ? (gl.canvas.height | 0) : 0;
     if (cw > 0 && ch > 0 && Math.abs(origW - cw) <= 2 && Math.abs(origH - ch) <= 2) return false;
+    const df = st && st.defaultFbo;
+    if (df && ((Math.abs(origW - df.origW) <= 4 && Math.abs(origH - df.origH) <= 4)
+      || (Math.abs(origW - df.actualW) <= 4 && Math.abs(origH - df.actualH) <= 4))) return false;
     const dpr = Number(window.devicePixelRatio) || 1;
     const vw = Math.round((Number(window.innerWidth) || 0) * dpr);
     const vh = Math.round((Number(window.innerHeight) || 0) * dpr);
@@ -215,31 +355,85 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
   }
 
   function planRtSize(gl, st, origW, origH, isDepth, allowAuxColor) {
+    // Rule 1: square shadow/depth maps >= 1024 -> maxShadow
     if (policy.active && isDepth && origW === origH && origW >= 1024 && origW > policy.maxShadow) {
-      return { w: policy.maxShadow, h: policy.maxShadow, shadowClamped: true, auxScaled: false };
+      return { w: policy.maxShadow, h: policy.maxShadow, shadowClamped: true, auxScaled: false, screenProp: 0 };
     }
-    if ((isDepth || allowAuxColor) && isAuxOffscreenRtSize(gl, origW, origH)) {
-      if (st && st.boundDrawFbo) {
-        const fm = st.fboMeta.get(st.boundDrawFbo);
-        if (fm && fm.colorAttachments.size > 0) {
-          let unscaledImmut = false;
-          fm.colorAttachments.forEach(function(att) {
-            if (att.kind === 'tex' && !att.meta.mutable
-              && att.meta.origW === origW && att.meta.origH === origH
-              && att.meta.actualW === origW && att.meta.actualH === origH) {
-              unscaledImmut = true;
-            }
-          });
-          if (unscaledImmut) return { w: origW, h: origH, shadowClamped: false, auxScaled: false };
+    // Rule 3 (before Rule 2): screen-proportional RTs matching the WebGL canvas backing store (scaled AND unscaled boots).
+    // Evaluated BEFORE Rule 2 (`>= 2048`) so screen-sized FBOs on 2560x1440+ canvases track `df.actualW/H` & DRS cleanly,
+    // and matching actualW/H & bootActualW/H (`screenProp: 1`) BEFORE half-res (`screenProp: 2`) prevents Frame-1 double-shrink.
+    const df = st && st.defaultFbo;
+    if (policy.active && df && df.origW > 0 && df.origH > 0) {
+      const matchActual = Math.abs(origW - df.actualW) <= 4 && Math.abs(origH - df.actualH) <= 4;
+      const matchBoot = df.bootActualW > 0 && df.bootActualH > 0
+        && Math.abs(origW - df.bootActualW) <= 4 && Math.abs(origH - df.bootActualH) <= 4;
+      const matchOrig = Math.abs(origW - df.origW) <= 4 && Math.abs(origH - df.origH) <= 4;
+      if (matchActual || matchBoot || matchOrig) {
+        const shrunk = df.actualW < origW || df.actualH < origH;
+        return { w: df.actualW, h: df.actualH, shadowClamped: false, auxScaled: shrunk, screenProp: 1 };
+      }
+      const ahw = Math.max(128, df.actualW >> 1), ahh = Math.max(128, df.actualH >> 1);
+      const bhw = df.bootActualW > 0 ? (df.bootActualW >> 1) : 0;
+      const bhh = df.bootActualH > 0 ? (df.bootActualH >> 1) : 0;
+      const hw = df.origW >> 1, hh = df.origH >> 1;
+      const matchHalfActual = origW >= 128 && Math.abs(origW - (df.actualW >> 1)) <= 4 && Math.abs(origH - (df.actualH >> 1)) <= 4;
+      const matchHalfBoot = bhw >= 128 && Math.abs(origW - bhw) <= 4 && Math.abs(origH - bhh) <= 4;
+      const matchHalfOrig = origW >= 256 && Math.abs(origW - hw) <= 4 && Math.abs(origH - hh) <= 4;
+      if (matchHalfActual || matchHalfBoot || matchHalfOrig) {
+        const shrunk = ahw < origW || ahh < origH;
+        return { w: ahw, h: ahh, shadowClamped: false, auxScaled: shrunk, screenProp: 2 };
+      }
+    }
+    // Rule 2: non-screen power-of-two oversized 2D RTs >= 2048 in either dimension (e.g. 4096x2048 env/G-buffer RTs);
+    // require power-of-two dimensions >= 256 so thin 1D-packed strips (2048x40) and NPOT tiled GPGPU texelFetch
+    // atlases (e.g. 4048x1760 = 23*176 x rows*176) are never shrunk or desynced, and clamp each axis <= origW/origH.
+    if (policy.active && origW >= 256 && origH >= 256
+      && (origW & (origW - 1)) === 0 && (origH & (origH - 1)) === 0
+      && (origW >= 2048 || origH >= 2048) && Math.max(origW, origH) > policy.maxRtDim) {
+      if (!hasUnscaledImmutableColor(st, origW, origH)) {
+        const s = policy.maxRtDim / Math.max(origW, origH);
+        const sw = Math.min(origW, Math.max(256, Math.round(origW * s) & ~1));
+        const sh = Math.min(origH, Math.max(256, Math.round(origH * s) & ~1));
+        if (sw < origW || sh < origH) {
+          return { w: sw, h: sh, shadowClamped: false, auxScaled: true, screenProp: 0 };
         }
       }
-      const sw = Math.max(256, Math.round(origW * 0.5));
-      const sh = Math.max(256, Math.round(origH * 0.5));
+    }
+    // Rule 4: auxiliary offscreen FBOs in extreme (0.5x), turbo (0.65x), and heavy auto (score >= 80, 0.75x)
+    let baseW = origW, baseH = origH, auxRule4 = false;
+    if ((isDepth || allowAuxColor) && isAuxOffscreenRtSize(gl, st, origW, origH)) {
+      if (hasUnscaledImmutableColor(st, origW, origH)) {
+        return { w: origW, h: origH, shadowClamped: false, auxScaled: false, screenProp: 0 };
+      }
+      const scale = mode === 'extreme' ? 0.5 : (mode === 'turbo' ? 0.65 : 0.75);
+      const sw = mode === 'extreme' ? Math.max(256, Math.round(origW * scale)) : Math.max(256, Math.round(origW * scale) & ~1);
+      const sh = mode === 'extreme' ? Math.max(256, Math.round(origH * scale)) : Math.max(256, Math.round(origH * scale) & ~1);
       if (sw < origW || sh < origH) {
-        return { w: sw, h: sh, shadowClamped: false, auxScaled: true };
+        baseW = sw; baseH = sh; auxRule4 = true;
       }
     }
-    return { w: origW, h: origH, shadowClamped: false, auxScaled: false };
+    // Rule 5 (screenProp: 3): mutable non-square screen-aspect offscreen FBOs track drsScale cleanly.
+    if (policy.active && df && df.origW > 0 && df.origH > 0
+      && (isDepth || allowAuxColor) && !hasUnscaledImmutableColor(st, origW, origH)
+      && origW >= 256 && origH >= 144 && Math.abs(origW - origH) > 4) {
+      const dfAsp = df.origW / df.origH;
+      if (Math.abs((origW / origH) - dfAsp) / dfAsp <= 0.08) {
+        let tw = baseW, th = baseH;
+        if (drsScale < 0.995) {
+          tw = Math.min(baseW, Math.max(128, Math.round(baseW * drsScale) & ~1));
+          th = Math.min(baseH, Math.max(72, Math.round(baseH * drsScale) & ~1));
+        }
+        return {
+          w: tw, h: th, shadowClamped: false,
+          auxScaled: auxRule4 || tw < origW || th < origH,
+          screenProp: 3, bootBaseW: baseW, bootBaseH: baseH
+        };
+      }
+    }
+    if (auxRule4) {
+      return { w: baseW, h: baseH, shadowClamped: false, auxScaled: true, screenProp: 0 };
+    }
+    return { w: origW, h: origH, shadowClamped: false, auxScaled: false, screenProp: 0 };
   }
 
   function evaluateCanvasUploadCoalesce(st, tex, src) {
@@ -272,12 +466,38 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
   function getOrCreateFboMeta(st, fbo) {
     let fm = st.fboMeta.get(fbo);
     if (!fm) {
-      fm = { colorAttachments: new Map(), depthAttachment: null, origW: 0, origH: 0, actualW: 0, actualH: 0 };
+      fm = {
+        colorAttachments: new Map(), depthAttachment: null,
+        origW: 0, origH: 0, actualW: 0, actualH: 0,
+        isShadowFbo: false, isCubeFaceFbo: false, building: true,
+        renderedCount: 0, lastRenderedFrame: -999, lastFlushEpoch: 0
+      };
       st.fboMeta.set(fbo, fm);
+      st.trackedFbos.add(fbo);
     }
     return fm;
   }
   function recomputeFboMeta(st, fm) {
+    let anyCube = false, allSingleRed = fm.colorAttachments.size > 0;
+    fm.colorAttachments.forEach(function(att) {
+      if (att.isCube) anyCube = true;
+      if (!isSingleChannelRedFormat(att.meta.internalFormat)) allSingleRed = false;
+    });
+    fm.isCubeFaceFbo = anyCube;
+    let isSquareRgba8Shadow = false;
+    if (!anyCube && fm.depthAttachment !== null && fm.colorAttachments.size === 1) {
+      const dm = fm.depthAttachment.meta;
+      const c0 = fm.colorAttachments.values().next().value;
+      const cm = c0 && c0.meta;
+      if (dm && cm && !dm.screenProp && !cm.screenProp
+        && dm.origW >= 512 && dm.origW === dm.origH && (dm.origW & (dm.origW - 1)) === 0
+        && cm.origW === dm.origW && cm.origH === dm.origH
+        && (cm.internalFormat === GL_RGBA8 || cm.internalFormat === GL_RGBA)) {
+        isSquareRgba8Shadow = true;
+      }
+    }
+    fm.isShadowFbo = !anyCube && fm.depthAttachment !== null
+      && (fm.colorAttachments.size === 0 || allSingleRed || !!fm.depthAttachment.meta.shadowClamped || isSquareRgba8Shadow);
     const ref = fm.depthAttachment || (fm.colorAttachments.size > 0 ? fm.colorAttachments.values().next().value : null);
     if (!ref) { fm.origW = fm.origH = fm.actualW = fm.actualH = 0; return; }
     fm.origW = ref.meta.origW; fm.origH = ref.meta.origH;
@@ -286,469 +506,151 @@ pub(super) const WEBGL_GOVERNOR_SCRIPT_BODY: &str = r#"<script>
       st.hasScaledFbo = true;
     }
   }
+  function shouldThrottleFboPass(fm) {
+    if (!fm || (!fm.isShadowFbo && !fm.isCubeFaceFbo)) return false;
+    if (fm.lastFlushEpoch !== shadowFlushEpoch) return false;
+    const base = fm.isCubeFaceFbo ? policy.cubeCadence : policy.shadowCadence;
+    const maxC = fm.isCubeFaceFbo ? 8 : 4;
+    const eff = ((emaFrameMs !== null && emaFrameMs > 24) || drsStepIdx > 0) ? Math.min(maxC, base * 2) : base;
+    if (eff <= 1) return false;
+    if (resumeGraceFrames > 0 && fm.renderedCount >= 1) return true;
+    if (fm.renderedCount < 2) return false;
+    const age = frameSeq - fm.lastRenderedFrame;
+    return age > 0 && age < eff;
+  }
   function getFboDims(st, fbo) {
     if (!fbo || !st.hasScaledFbo) return null;
     const fm = st.fboMeta.get(fbo);
     return (fm && fm.origW > 0 && fm.origH > 0 && (fm.actualW !== fm.origW || fm.actualH !== fm.origH)) ? fm : null;
   }
+  function getActiveTargetDims(st, fbo) {
+    if (fbo) return getFboDims(st, fbo);
+    return (st.defaultFbo && st.defaultFbo.scaled) ? st.defaultFbo : null;
+  }
+  function writeRect4(arr, x, y, w, h) {
+    if (!arr) return [x, y, w, h];
+    arr[0] = x; arr[1] = y; arr[2] = w; arr[3] = h;
+    return arr;
+  }
+  function normalizeDefaultRect(x, y, w, h, df) {
+    if (df && df.origW > 0 && df.origH > 0 && x === 0 && y === 0) {
+      if ((Math.abs(w - df.actualW) <= 2 && Math.abs(h - df.actualH) <= 2)
+        || (df.bootActualW > 0 && df.bootActualH > 0 && Math.abs(w - df.bootActualW) <= 2 && Math.abs(h - df.bootActualH) <= 2)) {
+        return [0, 0, df.origW, df.origH];
+      }
+    }
+    return [x, y, w, h];
+  }
   function remapRect(x, y, w, h, dims) {
-    if (!dims) return null;
-    if (x === 0 && y === 0 && w === dims.actualW && h === dims.actualH) return null;
-    if (x === 0 && y === 0 && w === dims.origW && h === dims.origH) return [0, 0, dims.actualW, dims.actualH];
+    if (!dims || dims.origW <= 0 || dims.origH <= 0) return null;
+    if (x === 0 && y === 0) {
+      if (Math.abs(w - dims.actualW) <= 2 && Math.abs(h - dims.actualH) <= 2) {
+        return (w === dims.actualW && h === dims.actualH) ? null : [0, 0, dims.actualW, dims.actualH];
+      }
+      if (dims.bootActualW > 0 && dims.bootActualH > 0
+        && Math.abs(w - dims.bootActualW) <= 2 && Math.abs(h - dims.bootActualH) <= 2) {
+        return [0, 0, dims.actualW, dims.actualH];
+      }
+      if (Math.abs(w - dims.origW) <= 2 && Math.abs(h - dims.origH) <= 2) {
+        return [0, 0, dims.actualW, dims.actualH];
+      }
+    }
     const sx = dims.actualW / dims.origW, sy = dims.actualH / dims.origH;
     return [Math.round(x * sx), Math.round(y * sy), Math.max(1, Math.round(w * sx)), Math.max(1, Math.round(h * sy))];
   }
-
-  function extractLoopBodyAndTail(src, afterHeaderIdx) {
-    const len = src.length;
-    let i = afterHeaderIdx;
-    while (i < len && /\s/.test(src.charAt(i))) i += 1;
-    if (i >= len) return { body: '', tail: '' };
-    if (src.charAt(i) === '{') {
-      let depth = 1, j = i + 1;
-      const limit = Math.min(len, i + 2400);
-      while (j < limit && depth > 0) {
-        const ch = src.charAt(j);
-        if (ch === '{') depth += 1;
-        else if (ch === '}') depth -= 1;
-        j += 1;
-      }
-      return { body: src.slice(i, j), tail: src.slice(j, Math.min(len, j + 96)) };
-    }
-    const semi = src.indexOf(';', i);
-    const end = (semi !== -1 && semi < i + 400) ? (semi + 1) : Math.min(len, i + 240);
-    return { body: src.slice(i, end), tail: src.slice(end, Math.min(len, end + 96)) };
+  function remapBlitCoords(x0, y0, x1, y1, dims) {
+    const flipX = x1 < x0, flipY = y1 < y0;
+    const minX = flipX ? x1 : x0, minY = flipY ? y1 : y0;
+    const w = Math.abs(x1 - x0), h = Math.abs(y1 - y0);
+    const r = remapRect(minX, minY, w, h, dims);
+    if (!r) return [x0, y0, x1, y1];
+    const rx0 = r[0], ry0 = r[1], rx1 = r[0] + r[2], ry1 = r[1] + r[3];
+    return [flipX ? rx1 : rx0, flipY ? ry1 : ry0, flipX ? rx0 : rx1, flipY ? ry0 : ry1];
   }
-
-  // Conservative fragment shader loop governor v3 for integer literal `0..<N` and `1..<=N` loops.
-  // Never queries COMPILE_STATUS inside compileShader so parallel compilation stays 100% async.
-  function optimizeFragmentGlsl(src) {
-    if (!policy.shaderOpt || typeof src !== 'string' || src.length < 64) return src;
-    if (/\btexelFetch\s*\(\s*uH\b/.test(src)) return src;
-    const isAo = /\b(tDepth|uTexel|viewPosAt|ssao|gtao|hbao|occlusion)\b/i.test(src) || /\bocc\b/.test(src);
-    const isRaymarch = /\b(raymarch|traceViewRay|cloudDeck|cloudH|cloud|volumetric|SSR|ssrSteps|uSteps|uSSRSteps|uVolSteps|uContactSteps|phaseHG|uScene|viewDist|reflect\s*\(|uMaxCoC|uFog|sunVis|ro\s*\+\s*rd|origin\s*\+\s*R|vW\s*\+\s*R|tEnd|tMax|maxD)\b/.test(src);
-    if (!isAo && !isRaymarch) return src;
-    let out = src;
-    if (isAo) {
-      out = out.replace(/\bconst\s+int\s+(S|NS|SAMPLES|AO_SAMPLES)\s*=\s*(\d+)\s*;/g, function(full, name, numStr) {
-        const n = parseInt(numStr, 10);
-        if (n < 10 || n <= policy.aoCap || new RegExp('\\[\\s*' + name + '\\s*\\]').test(out)) return full;
-        return 'const int ' + name + ' = ' + policy.aoCap + ';';
-      });
-    }
-    if (isRaymarch) {
-      out = out.replace(/\bconst\s+int\s+(STEPS|N|MAX_STEPS|MARCH_STEPS|RAY_STEPS)\s*=\s*(\d+)\s*;/g, function(full, name, numStr) {
-        const n = parseInt(numStr, 10);
-        const cap = n >= 28 ? policy.raymarchCap : policy.ssrCap;
-        if (n < 12 || n <= cap || new RegExp('\\[\\s*' + name + '\\s*\\]').test(out)) return full;
-        return 'const int ' + name + ' = ' + cap + ';';
-      });
-    }
-    out = out.replace(
-      /\bfor\s*\(\s*int\s+([A-Za-z_]\w*)\s*=\s*(0|1)\s*;\s*\1\s*(<|<=)\s*(\d+)\s*;\s*(\+\+\1|\1\+\+|\1\s*\+=\s*1)\s*\)/g,
-      function(full, v, initStr, op, numStr, inc, offset) {
-        if (!((initStr === '0' && op === '<') || (initStr === '1' && op === '<='))) return full;
-        const n = parseInt(numStr, 10);
-        if (n < 12) return full;
-        const span = extractLoopBodyAndTail(out, offset + full.length);
-        // Never truncate uniform array / light array indexing loops!
-        if (/\b(u[A-Z_]\w*|\w*[Ll]ights?\w*)\s*\[/.test(span.body)) return full;
-        // Never truncate uncompensated loops that divide by the exact loop bound literal (e.g. `/15.` or `/12.`)!
-        const divBoundRe = new RegExp('/\\s*=?\\s*(?:float\\s*\\(\\s*' + n + '\\s*\\)|' + n + '(?:\\.0*(?![0-9])|(?![0-9.])))');
-        if (divBoundRe.test(span.body) || divBoundRe.test(span.tail)) return full;
-        const loopIsAo = (isAo && !isRaymarch) || /\b(occ|ssao|gtao|hbao|occlusion)\b/i.test(span.body);
-        const cap = loopIsAo ? policy.aoCap : (n >= 28 ? policy.raymarchCap : policy.ssrCap);
-        return n > cap ? ('for (int ' + v + ' = ' + initStr + '; ' + v + ' ' + op + ' ' + cap + '; ' + inc + ')') : full;
-      }
-    );
-    return out;
-  }
-
-  function patchWebGlPrototype(proto) {
-    if (!proto || proto.__fabushiWebGlGovPatched) return;
-    proto.__fabushiWebGlGovPatched = true;
-    const nActiveTex = proto.activeTexture, nBindTex = proto.bindTexture, nDelTex = proto.deleteTexture;
-    const nBindRb = proto.bindRenderbuffer, nDelRb = proto.deleteRenderbuffer;
-    const nBindFbo = proto.bindFramebuffer, nDelFbo = proto.deleteFramebuffer;
-    const nTexImg2D = proto.texImage2D, nTexSubImg2D = proto.texSubImage2D, nTexStor2D = proto.texStorage2D;
-    const nGenMipmap = proto.generateMipmap;
-    const nRbStor = proto.renderbufferStorage, nRbStorMs = proto.renderbufferStorageMultisample;
-    const nFboTex2D = proto.framebufferTexture2D, nFboRb = proto.framebufferRenderbuffer;
-    const nViewport = proto.viewport, nScissor = proto.scissor;
-    const nFinish = proto.finish, nFlush = proto.flush;
-    const nCreateSh = proto.createShader, nShSrc = proto.shaderSource, nCompileSh = proto.compileShader;
-    const nGetShParam = proto.getShaderParameter;
-    const nAttachSh = proto.attachShader, nDetachSh = proto.detachShader;
-    const nLinkProg = proto.linkProgram, nGetProgParam = proto.getProgramParameter, nDelProg = proto.deleteProgram;
-
-    function resizeMutableTex(gl, st, tex, meta, targetW, targetH) {
-      if (!nTexImg2D || !nBindTex || !meta.mutable || (meta.actualW === targetW && meta.actualH === targetH)) return;
-      const prevTex = st.boundTex2D[st.activeUnit] || null;
-      try {
-        nBindTex.call(gl, GL_TEXTURE_2D, tex);
-        nTexImg2D.call(gl, GL_TEXTURE_2D, 0, meta.internalFormat, targetW, targetH, meta.border || 0, meta.format, meta.type, null);
-        meta.actualW = targetW; meta.actualH = targetH;
-      } catch (_) {} finally { try { nBindTex.call(gl, GL_TEXTURE_2D, prevTex); } catch (_) {} }
-    }
-    function resizeRenderbuffer(gl, st, rb, meta, targetW, targetH) {
-      if (!nBindRb || !nRbStor || (meta.actualW === targetW && meta.actualH === targetH)) return;
-      const prevRb = st.boundRb || null;
-      try {
-        nBindRb.call(gl, GL_RENDERBUFFER, rb);
-        if (meta.samples > 0 && nRbStorMs) nRbStorMs.call(gl, GL_RENDERBUFFER, meta.samples, meta.internalFormat, targetW, targetH);
-        else nRbStor.call(gl, GL_RENDERBUFFER, meta.internalFormat, targetW, targetH);
-        meta.actualW = targetW; meta.actualH = targetH;
-      } catch (_) {} finally { try { nBindRb.call(gl, GL_RENDERBUFFER, prevRb); } catch (_) {} }
-    }
-    function syncClampedShadowFbo(gl, st, fm) {
-      const dm = fm.depthAttachment ? fm.depthAttachment.meta : null;
-      let refMeta = null;
-      if (fm.depthAttachment && fm.depthAttachment.kind === 'tex' && !dm.mutable) {
-        refMeta = dm;
-      }
-      if (!refMeta) {
-        fm.colorAttachments.forEach(function(att) {
-          if (!refMeta && att.kind === 'tex' && !att.meta.mutable) refMeta = att.meta;
-        });
-      }
-      if (!refMeta && dm && dm.actualW > 0 && (dm.actualW !== dm.origW || dm.actualH !== dm.origH)) {
-        refMeta = dm;
-      }
-      if (!refMeta) {
-        fm.colorAttachments.forEach(function(att) {
-          if (!refMeta && att.meta.actualW > 0 && (att.meta.actualW !== att.meta.origW || att.meta.actualH !== att.meta.origH)) {
-            refMeta = att.meta;
-          }
-        });
-      }
-      if (!refMeta || refMeta.actualW <= 0) return;
-      const ow = refMeta.origW, oh = refMeta.origH, tw = refMeta.actualW, th = refMeta.actualH;
-      if (fm.depthAttachment && dm.origW === ow && dm.origH === oh && (dm.actualW !== tw || dm.actualH !== th)) {
-        if (fm.depthAttachment.kind === 'tex') resizeMutableTex(gl, st, fm.depthAttachment.obj, dm, tw, th);
-        else if (fm.depthAttachment.kind === 'rb') resizeRenderbuffer(gl, st, fm.depthAttachment.obj, dm, tw, th);
-      }
-      fm.colorAttachments.forEach(function(att) {
-        if (att.meta.origW === ow && att.meta.origH === oh
-          && (att.meta.actualW !== tw || att.meta.actualH !== th)) {
-          if (att.kind === 'tex') resizeMutableTex(gl, st, att.obj, att.meta, tw, th);
-          else if (att.kind === 'rb') resizeRenderbuffer(gl, st, att.obj, att.meta, tw, th);
-        }
-      });
-    }
-    function revertShaderToOriginal(gl, st, shader) {
-      const meta = shader ? st.shaders.get(shader) : null;
-      if (!meta || !meta.rewritten || typeof meta.originalSource !== 'string' || !nShSrc || !nCompileSh) return false;
-      meta.rewritten = false;
-      if (stats.shadersOptimized > 0) stats.shadersOptimized -= 1;
-      nShSrc.call(gl, shader, meta.originalSource);
-      nCompileSh.call(gl, shader);
-      return true;
-    }
-
-    if (nActiveTex) proto.activeTexture = function(u) { (this.__fabushiGlState || getCtxState(this)).activeUnit = Math.max(0, (u - GL_TEXTURE0) | 0); return nActiveTex.call(this, u); };
-    if (nBindTex) proto.bindTexture = function(t, tex) { if (t === GL_TEXTURE_2D) { const st = this.__fabushiGlState || getCtxState(this); st.boundTex2D[st.activeUnit] = tex || null; } return nBindTex.call(this, t, tex); };
-    if (nDelTex) proto.deleteTexture = function(tex) {
-      if (tex) {
-        const st = this.__fabushiGlState || getCtxState(this);
-        st.texMeta.delete(tex);
-        if (st.hasCoalescedCanvas) st.canvasTexState.delete(tex);
-      }
-      return nDelTex.call(this, tex);
-    };
-    if (nBindRb) proto.bindRenderbuffer = function(t, rb) { if (t === GL_RENDERBUFFER) (this.__fabushiGlState || getCtxState(this)).boundRb = rb || null; return nBindRb.call(this, t, rb); };
-    if (nDelRb) proto.deleteRenderbuffer = function(rb) { if (rb) (this.__fabushiGlState || getCtxState(this)).rbMeta.delete(rb); return nDelRb.call(this, rb); };
-    if (nBindFbo) proto.bindFramebuffer = function(t, fbo) {
-      const st = this.__fabushiGlState || getCtxState(this), val = fbo || null;
-      if (t === GL_FRAMEBUFFER) { st.boundDrawFbo = val; st.boundReadFbo = val; }
-      else if (t === GL_DRAW_FRAMEBUFFER) st.boundDrawFbo = val;
-      else if (t === GL_READ_FRAMEBUFFER) st.boundReadFbo = val;
-      return nBindFbo.call(this, t, fbo);
-    };
-    if (nDelFbo) proto.deleteFramebuffer = function(fbo) { if (fbo) (this.__fabushiGlState || getCtxState(this)).fboMeta.delete(fbo); return nDelFbo.call(this, fbo); };
-
-    if (nFinish && nFlush) {
-      proto.finish = function() {
-        if (policy.finishToFlush) {
-          stats.finishesFlushed += 1;
-          return nFlush.call(this);
-        }
-        return nFinish.call(this);
-      };
-    }
-
-    if (nTexImg2D) {
-      proto.texImage2D = function() {
-        const argc = arguments.length;
-        if (argc >= 6 && arguments[0] === GL_TEXTURE_2D) {
-          const st = this.__fabushiGlState || getCtxState(this);
-          const lvl = arguments[1] | 0;
-          const tex = st.boundTex2D[st.activeUnit];
-          if (lvl === 0 && (argc === 6 || (argc === 9 && arguments[8] != null))) {
-            const src = argc === 6 ? arguments[5] : arguments[8];
-            if (evaluateCanvasUploadCoalesce(st, tex, src)) return;
-          }
-          if (argc === 9 && arguments[8] == null) {
-            if (tex && st.hasCoalescedCanvas) { const cs = st.canvasTexState.get(tex); if (cs) cs.skipMipmap = false; }
-            let internalFmt = arguments[2], type = arguments[7];
-            const origW = arguments[3] | 0, origH = arguments[4] | 0, border = arguments[5] | 0, fmt = arguments[6];
-            const isDepth = isDepthFormat(internalFmt) || isDepthFormat(fmt);
-            let floatDowngraded = false;
-            if (lvl === 0) {
-              if (policy.downgradeFloatRt && !isDepth && (internalFmt === GL_RGBA32F || internalFmt === GL_RGB32F) && isDowngradableFloatColorRt(origW, origH)) {
-                internalFmt = (internalFmt === GL_RGBA32F) ? GL_RGBA16F : GL_RGB16F;
-                type = GL_HALF_FLOAT;
-                floatDowngraded = true;
-                stats.floatRtsDowngraded += 1;
-              }
-              const plan = planRtSize(this, st, origW, origH, isDepth, true);
-              if (plan.shadowClamped) stats.shadowMapsClamped += 1;
-              if (plan.auxScaled) stats.auxFbosScaled += 1;
-              if (tex) st.texMeta.set(tex, { origW: origW, origH: origH, actualW: plan.w, actualH: plan.h, isDepth: isDepth, mutable: true, floatDowngraded: floatDowngraded, internalFormat: internalFmt, format: fmt, type: type, border: border });
-              const nextArgs = Array.prototype.slice.call(arguments);
-              nextArgs[2] = internalFmt; nextArgs[3] = plan.w; nextArgs[4] = plan.h; nextArgs[7] = type;
-              return nTexImg2D.apply(this, nextArgs);
-            } else if (tex) {
-              const baseMeta = st.texMeta.get(tex);
-              if (baseMeta && baseMeta.floatDowngraded && (internalFmt === GL_RGBA32F || internalFmt === GL_RGB32F)) {
-                const nextArgs = Array.prototype.slice.call(arguments);
-                nextArgs[2] = (internalFmt === GL_RGBA32F) ? GL_RGBA16F : GL_RGB16F;
-                nextArgs[7] = GL_HALF_FLOAT;
-                return nTexImg2D.apply(this, nextArgs);
-              }
-            }
-          }
-        }
-        return nTexImg2D.apply(this, arguments);
-      };
-    }
-    if (nTexSubImg2D) {
-      proto.texSubImage2D = function() {
-        const argc = arguments.length;
-        if ((argc === 7 || argc === 9) && arguments[0] === GL_TEXTURE_2D && (arguments[1] | 0) === 0) {
-          const st = this.__fabushiGlState || getCtxState(this);
-          const tex = st.boundTex2D[st.activeUnit];
-          const src = argc === 7 ? arguments[6] : arguments[8];
-          if (evaluateCanvasUploadCoalesce(st, tex, src)) return;
-        }
-        return nTexSubImg2D.apply(this, arguments);
-      };
-    }
-    if (nGenMipmap) {
-      proto.generateMipmap = function(target) {
-        if (policy.active && target === GL_TEXTURE_2D) {
-          const st = this.__fabushiGlState || getCtxState(this);
-          if (st.hasCoalescedCanvas) {
-            const tex = st.boundTex2D[st.activeUnit];
-            const cs = tex ? st.canvasTexState.get(tex) : null;
-            if (cs && cs.skipMipmap) return;
-          }
-        }
-        return nGenMipmap.call(this, target);
-      };
-    }
-    if (nTexStor2D) {
-      proto.texStorage2D = function(target, levels, internalFmt, width, height) {
-        if (target === GL_TEXTURE_2D) {
-          const st = this.__fabushiGlState || getCtxState(this), origW = width | 0, origH = height | 0, isDepth = isDepthFormat(internalFmt);
-          let effFmt = internalFmt;
-          if (policy.downgradeFloatRt && !isDepth && (effFmt === GL_RGBA32F || effFmt === GL_RGB32F) && isDowngradableFloatColorRt(origW, origH)) {
-            effFmt = (effFmt === GL_RGBA32F) ? GL_RGBA16F : GL_RGB16F;
-            stats.floatRtsDowngraded += 1;
-          }
-          const fmBound = st.boundDrawFbo ? st.fboMeta.get(st.boundDrawFbo) : null;
-          const allowAuxColor = !!(st.boundDrawFbo && (!fmBound || (fmBound.colorAttachments.size === 0 && !fmBound.depthAttachment)));
-          const plan = planRtSize(this, st, origW, origH, isDepth, allowAuxColor);
-          if (plan.shadowClamped) stats.shadowMapsClamped += 1;
-          if (plan.auxScaled) stats.auxFbosScaled += 1;
-          const maxLvls = Math.floor(Math.log2(Math.max(1, plan.w, plan.h))) + 1;
-          const effLevels = Math.max(1, Math.min(levels | 0, maxLvls));
-          const tex = st.boundTex2D[st.activeUnit];
-          if (tex) st.texMeta.set(tex, { origW: origW, origH: origH, actualW: plan.w, actualH: plan.h, isDepth: isDepth, mutable: false, internalFormat: effFmt, format: effFmt, type: 0, border: 0 });
-          return nTexStor2D.call(this, target, effLevels, effFmt, plan.w, plan.h);
-        }
-        return nTexStor2D.call(this, target, levels, internalFmt, width, height);
-      };
-    }
-    function allocRb(gl, target, samples, internalFmt, width, height, multisample) {
-      const st = gl.__fabushiGlState || getCtxState(gl), origW = width | 0, origH = height | 0, isDepth = isDepthFormat(internalFmt);
-      let effFmt = internalFmt;
-      if (policy.downgradeFloatRt && !isDepth && (effFmt === GL_RGBA32F || effFmt === GL_RGB32F) && isDowngradableFloatColorRt(origW, origH)) {
-        effFmt = (effFmt === GL_RGBA32F) ? GL_RGBA16F : GL_RGB16F;
-        stats.floatRtsDowngraded += 1;
-      }
-      const plan = planRtSize(gl, st, origW, origH, isDepth, true);
-      if (plan.shadowClamped) stats.shadowMapsClamped += 1;
-      if (plan.auxScaled) stats.auxFbosScaled += 1;
-      let effSamples = multisample ? (samples | 0) : 0;
-      if (multisample && policy.active && effSamples > policy.maxMsaa) {
-        effSamples = policy.maxMsaa;
-        stats.msaaDowngraded += 1;
-      }
-      if (st.boundRb) st.rbMeta.set(st.boundRb, { origW: origW, origH: origH, actualW: plan.w, actualH: plan.h, isDepth: isDepth, internalFormat: effFmt, format: effFmt, samples: effSamples });
-      if (!multisample || (effSamples === 0 && nRbStor)) return nRbStor.call(gl, target, effFmt, plan.w, plan.h);
-      return nRbStorMs.call(gl, target, effSamples, effFmt, plan.w, plan.h);
-    }
-    if (nRbStor) proto.renderbufferStorage = function(t, fmt, w, h) { return allocRb(this, t, 0, fmt, w, h, false); };
-    if (nRbStorMs) proto.renderbufferStorageMultisample = function(t, s, fmt, w, h) { return allocRb(this, t, s, fmt, w, h, true); };
-
-    function attachToFbo(gl, target, attachment, kind, obj) {
-      const st = gl.__fabushiGlState || getCtxState(gl), fbo = (target === GL_READ_FRAMEBUFFER) ? st.boundReadFbo : st.boundDrawFbo;
-      if (!fbo) return;
-      const fm = getOrCreateFboMeta(st, fbo);
-      const meta = obj ? (kind === 'tex' ? st.texMeta.get(obj) : st.rbMeta.get(obj)) : null;
-      if (isColorAttachment(attachment)) {
-        if (meta) fm.colorAttachments.set(attachment, { kind: kind, obj: obj, meta: meta });
-        else fm.colorAttachments.delete(attachment);
-      } else if (isDepthAttachment(attachment)) {
-        fm.depthAttachment = meta ? { kind: kind, obj: obj, meta: meta } : null;
-      }
-      syncClampedShadowFbo(gl, st, fm);
-      recomputeFboMeta(st, fm);
-    }
-    if (nFboTex2D) proto.framebufferTexture2D = function(t, a, tt, tex, lvl) { const r = nFboTex2D.call(this, t, a, tt, tex, lvl); attachToFbo(this, t, a, 'tex', tex); return r; };
-    if (nFboRb) proto.framebufferRenderbuffer = function(t, a, rbt, rb) { const r = nFboRb.call(this, t, a, rbt, rb); attachToFbo(this, t, a, 'rb', rb); return r; };
-
-    if (nViewport) proto.viewport = function(x, y, w, h) {
-      const st = this.__fabushiGlState || getCtxState(this);
-      if (!st.hasScaledFbo || !st.boundDrawFbo) return nViewport.call(this, x, y, w, h);
-      const m = remapRect(x, y, w, h, getFboDims(st, st.boundDrawFbo));
-      return m ? nViewport.call(this, m[0], m[1], m[2], m[3]) : nViewport.call(this, x, y, w, h);
-    };
-    if (nScissor) proto.scissor = function(x, y, w, h) {
-      const st = this.__fabushiGlState || getCtxState(this);
-      if (!st.hasScaledFbo || !st.boundDrawFbo) return nScissor.call(this, x, y, w, h);
-      const m = remapRect(x, y, w, h, getFboDims(st, st.boundDrawFbo));
-      return m ? nScissor.call(this, m[0], m[1], m[2], m[3]) : nScissor.call(this, x, y, w, h);
-    };
-
-    if (nCreateSh) proto.createShader = function(type) { const sh = nCreateSh.call(this, type); if (sh) getCtxState(this).shaders.set(sh, { type: type, originalSource: null, rewritten: false }); return sh; };
-    if (nShSrc) proto.shaderSource = function(shader, source) {
-      const meta = shader ? getCtxState(this).shaders.get(shader) : null;
-      if (meta && meta.type === GL_FRAGMENT_SHADER && typeof source === 'string' && policy.shaderOpt) {
-        meta.originalSource = source;
-        const opt = optimizeFragmentGlsl(source);
-        if (opt !== source) { meta.rewritten = true; stats.shadersOptimized += 1; return nShSrc.call(this, shader, opt); }
-        meta.rewritten = false;
-      }
-      return nShSrc.call(this, shader, source);
-    };
-    // Lazy self-heal only when the scene itself checks COMPILE_STATUS or LINK_STATUS (zero sync stall in compileShader!).
-    if (nGetShParam) proto.getShaderParameter = function(shader, pname) {
-      const res = nGetShParam.call(this, shader, pname);
-      if (pname === GL_COMPILE_STATUS && !res) {
-        const st = getCtxState(this);
-        if (revertShaderToOriginal(this, st, shader)) {
-          return nGetShParam.call(this, shader, pname);
-        }
-      }
-      return res;
-    };
-    if (nAttachSh) proto.attachShader = function(program, shader) {
-      if (program && shader) {
-        const st = getCtxState(this);
-        let set = st.programShaders.get(program);
-        if (!set) { set = new Set(); st.programShaders.set(program, set); }
-        set.add(shader);
-      }
-      return nAttachSh.call(this, program, shader);
-    };
-    if (nDetachSh) proto.detachShader = function(program, shader) {
-      if (program && shader) {
-        const set = getCtxState(this).programShaders.get(program);
-        if (set) set.delete(shader);
-      }
-      return nDetachSh.call(this, program, shader);
-    };
-    if (nDelProg) proto.deleteProgram = function(program) {
-      if (program) getCtxState(this).programShaders.delete(program);
-      return nDelProg.call(this, program);
-    };
-    if (nGetProgParam && nLinkProg) proto.getProgramParameter = function(program, pname) {
-      const res = nGetProgParam.call(this, program, pname);
-      if (pname === GL_LINK_STATUS && !res && program) {
-        const st = getCtxState(this);
-        const attached = st.programShaders.get(program);
-        if (attached && attached.size > 0) {
-          let reverted = false;
-          attached.forEach((sh) => { if (revertShaderToOriginal(this, st, sh)) reverted = true; });
-          if (reverted) {
-            nLinkProg.call(this, program);
-            return nGetProgParam.call(this, program, pname);
+  function resampleReadPixels(tmp, dst, dstOff, sw, sh, rw, rh, ch, tmpStride, dstStride, isFloat, isU8) {
+    const scX = sw / rw, scY = sh / rh, maxX = sw - 1, maxY = sh - 1;
+    if (isFloat || isU8) {
+      for (let dy = 0; dy < rh; dy++) {
+        let v = (dy + 0.5) * scY - 0.5;
+        if (v < 0) v = 0; else if (v > maxY) v = maxY;
+        const y0 = v | 0, y1 = y0 < maxY ? y0 + 1 : maxY, wy1 = v - y0, wy0 = 1 - wy1;
+        const r0 = y0 * tmpStride, r1 = y1 * tmpStride, dRow = dstOff + dy * dstStride;
+        for (let dx = 0; dx < rw; dx++) {
+          let u = (dx + 0.5) * scX - 0.5;
+          if (u < 0) u = 0; else if (u > maxX) u = maxX;
+          const x0 = u | 0, x1 = x0 < maxX ? x0 + 1 : maxX, wx1 = u - x0, wx0 = 1 - wx1;
+          const i00 = r0 + x0 * ch, i10 = r0 + x1 * ch, i01 = r1 + x0 * ch, i11 = r1 + x1 * ch, di = dRow + dx * ch;
+          for (let c = 0; c < ch; c++) {
+            const val = (tmp[i00 + c] * wx0 + tmp[i10 + c] * wx1) * wy0 + (tmp[i01 + c] * wx0 + tmp[i11 + c] * wx1) * wy1;
+            dst[di + c] = isU8 ? ((val + 0.5) | 0) : val;
           }
         }
       }
-      return res;
-    };
-  }
-
-  if (typeof WebGL2RenderingContext === 'function') patchWebGlPrototype(WebGL2RenderingContext.prototype);
-  if (typeof WebGLRenderingContext === 'function') patchWebGlPrototype(WebGLRenderingContext.prototype);
-
-  // Zero-flicker canvas getContext hardening: always preserves compositor vsync double-buffering.
-  if (canvasProto && typeof canvasProto.getContext === 'function') {
-    const nativeGetContext = canvasProto.getContext;
-    canvasProto.getContext = function(type, attrs) {
-      const kind = String(type || '').toLowerCase();
-      if (kind === 'webgl2' || kind === 'webgl' || kind === 'experimental-webgl') {
-        const opts = Object.assign({}, attrs || {});
-        if (opts.preserveDrawingBuffer === true) stats.preserveDbDisabled += 1;
-        opts.preserveDrawingBuffer = false;
-        opts.powerPreference = 'high-performance';
-        if (opts.desynchronized) opts.desynchronized = false;
-        if (policy.disableAa) opts.antialias = false;
-        const ctx = nativeGetContext.call(this, type, opts);
-        if (ctx) patchWebGlPrototype(Object.getPrototypeOf(ctx));
-        return ctx;
+    } else {
+      for (let dy = 0; dy < rh; dy++) {
+        const sRow = Math.min(maxY, Math.floor((dy + 0.5) * scY)) * tmpStride, dRow = dstOff + dy * dstStride;
+        for (let dx = 0; dx < rw; dx++) {
+          const si = sRow + Math.min(maxX, Math.floor((dx + 0.5) * scX)) * ch, di = dRow + dx * ch;
+          for (let c = 0; c < ch; c++) dst[di + c] = tmp[si + c];
+        }
       }
-      return nativeGetContext.apply(this, arguments);
-    };
-  }
-
-  // Telemetry-only frame timing recorder (NEVER mutates canvas.width or canvas.height!).
-  function recordFrame(frameMs) {
-    if (typeof frameMs !== 'number' || !isFinite(frameMs) || frameMs <= 0 || frameMs > 250) return;
-    lastFrameMs = frameMs;
-    emaFrameMs = emaFrameMs === null ? frameMs : (emaFrameMs * 0.85 + frameMs * 0.15);
-  }
-  function resetTiming() { emaFrameMs = null; lastFrameMs = null; }
-  function flushShadows() {}
-
-  function setMode(nextMode) {
-    mode = normalizeMode(nextMode);
-    policy = getPolicy(mode, mode === initialMode);
-    resetTiming();
-  }
-
-  window.__FABUSHI_WEBGL_GOVERNOR__ = {
-    version: GOV_VERSION,
-    setMode: setMode,
-    getMode: function() { return mode; },
-    isActive: function() { return policy.active; },
-    getStaticDprCap: function() { return policy.staticDprCap; },
-    recordFrame: recordFrame,
-    resetTiming: resetTiming,
-    flushShadows: flushShadows,
-    optimizeFragmentGlsl: optimizeFragmentGlsl,
-    getStats: function() {
-      return {
-        version: GOV_VERSION,
-        mode: mode,
-        active: policy.active,
-        drsScale: 1.0,
-        staticDprCap: policy.staticDprCap,
-        gpuLoadScore: policy.gpuLoadScore,
-        frameMs: emaFrameMs !== null ? Math.round(emaFrameMs * 10) / 10 : (lastFrameMs !== null ? Math.round(lastFrameMs * 10) / 10 : null),
-        shadowMapsClamped: stats.shadowMapsClamped,
-        auxFbosScaled: stats.auxFbosScaled,
-        floatRtsDowngraded: stats.floatRtsDowngraded,
-        msaaDowngraded: stats.msaaDowngraded,
-        shadersOptimized: stats.shadersOptimized,
-        shadowPassesSkipped: 0,
-        finishesFlushed: stats.finishesFlushed,
-        preserveDbDisabled: stats.preserveDbDisabled,
-        canvasUploadsCoalesced: stats.canvasUploadsCoalesced
-      };
     }
-  };
-})();
-</script>"#;
+  }
+  function getUniformTargetDims(st) {
+    if (!st) return null;
+    const df = (st.defaultFbo && st.defaultFbo.scaled) ? st.defaultFbo : null;
+    if (st.boundDrawFbo) {
+      const fd = getFboDims(st, st.boundDrawFbo);
+      if (fd) {
+        if (df && fd.origW === df.origW && fd.origH === df.origH && fd.actualW === df.actualW && fd.actualH === df.actualH) {
+          return df;
+        }
+        return fd;
+      }
+    }
+    return df;
+  }
+  function remapResPair(dims, tag, x, y) {
+    if (!dims || dims.origW <= 0 || dims.origH <= 0 || dims.actualW <= 0 || dims.actualH <= 0) return null;
+    if (!tag.isInv) {
+      if (Math.abs(x - dims.actualW) <= 2 && Math.abs(y - dims.actualH) <= 2) return [dims.actualW, dims.actualH];
+      if (dims.bootActualW > 0 && dims.bootActualH > 0
+        && Math.abs(x - dims.bootActualW) <= 2 && Math.abs(y - dims.bootActualH) <= 2) {
+        return [dims.actualW, dims.actualH];
+      }
+      if (Math.abs(x - dims.origW) <= 2 && Math.abs(y - dims.origH) <= 2) return [dims.actualW, dims.actualH];
+      if (dims.bootActualW > 0 && dims.bootActualH > 0) {
+        const bhw = dims.bootActualW >> 1, bhh = dims.bootActualH >> 1;
+        if (bhw >= 128 && Math.abs(x - bhw) <= 2 && Math.abs(y - bhh) <= 2) {
+          return [Math.max(1, dims.actualW >> 1), Math.max(1, dims.actualH >> 1)];
+        }
+      }
+      const hw = dims.origW >> 1, hh = dims.origH >> 1;
+      if (hw >= 128 && Math.abs(x - hw) <= 2 && Math.abs(y - hh) <= 2) {
+        return [Math.max(1, dims.actualW >> 1), Math.max(1, dims.actualH >> 1)];
+      }
+    } else if (x > 0 && y > 0) {
+      const iaw = 1 / dims.actualW, iah = 1 / dims.actualH;
+      if (Math.abs(x - iaw) / iaw < 0.005 && Math.abs(y - iah) / iah < 0.005) return [iaw, iah];
+      if (dims.bootActualW > 0 && dims.bootActualH > 0) {
+        const ibw = 1 / dims.bootActualW, ibh = 1 / dims.bootActualH;
+        if (Math.abs(x - ibw) / ibw < 0.005 && Math.abs(y - ibh) / ibh < 0.005) return [iaw, iah];
+      }
+      const iw = 1 / dims.origW, ih = 1 / dims.origH;
+      if (Math.abs(x - iw) / iw < 0.005 && Math.abs(y - ih) / ih < 0.005) return [iaw, iah];
+      if (dims.bootActualW > 0 && dims.bootActualH > 0) {
+        const bhw = Math.max(1, dims.bootActualW >> 1), bhh = Math.max(1, dims.bootActualH >> 1);
+        const ibhw = 1 / bhw, ibhh = 1 / bhh;
+        if (Math.abs(x - ibhw) / ibhw < 0.005 && Math.abs(y - ibhh) / ibhh < 0.005) {
+          return [1 / Math.max(1, dims.actualW >> 1), 1 / Math.max(1, dims.actualH >> 1)];
+        }
+      }
+      const hw = Math.max(1, dims.origW >> 1), hh = Math.max(1, dims.origH >> 1);
+      const ihw = 1 / hw, ihh = 1 / hh;
+      if (Math.abs(x - ihw) / ihw < 0.005 && Math.abs(y - ihh) / ihh < 0.005) {
+        return [1 / Math.max(1, dims.actualW >> 1), 1 / Math.max(1, dims.actualH >> 1)];
+      }
+    }
+    return null;
+  }
+"#;

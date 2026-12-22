@@ -42,6 +42,7 @@ pub mod manifest;
 mod manifest_validation;
 pub mod mobile_ffi;
 pub mod package;
+mod package_cover;
 mod package_verify;
 pub mod preflight;
 mod preflight_scan;
@@ -201,11 +202,14 @@ pub use mobile_ffi::{FabushiMobileAppCore, MobileAssetPayload, MobileCoreError};
 pub use package::{
     FappPackageBuilder, FappVerificationPolicy, INTEGRITY_PATH, MANIFEST_PATH,
     MAX_FAPP_COMPRESSED_BYTES, MAX_FAPP_COMPRESSION_RATIO, MAX_FAPP_FILES,
-    MAX_FAPP_SINGLE_FILE_BYTES, MAX_FAPP_UNCOMPRESSED_BYTES, PackageError, PackageSecurityFinding,
-    PackageSecurityReport, SIGNATURE_PATH, VerifiedFappPackage, build_integrity_manifest,
-    generate_ed25519_keypair, inspect_and_verify_fapp, is_excluded_package_entry,
+    MAX_FAPP_SINGLE_FILE_BYTES, MAX_FAPP_UNCOMPRESSED_BYTES, MAX_FAST_COVER_BYTES,
+    MAX_FAST_COVER_META_BYTES, PackageError, PackageSecurityFinding, PackageSecurityReport,
+    PreHashedFappBytes, SIGNATURE_PATH, VerifiedFappPackage, build_integrity_manifest,
+    extract_fapp_cover_fast, extract_verified_fapp_cover_fast, generate_ed25519_keypair,
+    inspect_and_verify_fapp, inspect_and_verify_fapp_prehashed, is_excluded_package_entry,
     is_host_allowed_by_policy, sha256_hex, sign_integrity_bytes, signing_key_from_hex,
-    verify_bytes_sha256_ct, verifying_key_from_hex,
+    unpack_trusted_cached_fapp, unpack_trusted_cached_fapp_preverified, verify_bytes_sha256_ct,
+    verifying_key_from_hex,
 };
 pub use preflight::{
     MAX_FAPP_REVIEW_EXCERPT_BYTES, MAX_HOSTED_REVIEW_EXCERPT_BYTES, PreflightAnalysis,

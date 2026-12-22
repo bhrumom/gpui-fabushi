@@ -8,6 +8,7 @@
 //! 240px progress bar + MB readout, verifying/paused, plain-language failure + Retry, and
 //! unsupported fallback).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -864,6 +865,9 @@ pub struct CefEngineSurface {
     last_pointer_down_pos: Option<Point<Pixels>>,
     last_plain_key_mods: u8,
     direct_game_input: bool,
+    swipe_browse_passthrough: bool,
+    last_color_scheme_dark: Option<bool>,
+    tab_last_sent_viewport: HashMap<u64, (u32, u32, u32)>,
 }
 
 static NEXT_CEF_SURFACE_WAKER_SLOT: std::sync::atomic::AtomicU64 =
@@ -950,6 +954,9 @@ impl CefEngineSurface {
             last_pointer_down_pos: None,
             last_plain_key_mods: 0,
             direct_game_input: false,
+            swipe_browse_passthrough: false,
+            last_color_scheme_dark: None,
+            tab_last_sent_viewport: HashMap::new(),
         };
         this.attach_host_waker(cx);
         this.sync_latest_frame(cx);
@@ -1312,6 +1319,8 @@ impl CefEngineSurface {
         self.recycle_pending_frame();
         self.pending_vsync_notify_at = None;
         self.last_requested_host_fps = None;
+        self.last_color_scheme_dark = None;
+        self.tab_last_sent_viewport.clear();
         self.host.unregister_waker(self.waker_slot_id);
         self.host = host;
         self.last_host_state_generation = self.host.state_generation();
@@ -1323,6 +1332,16 @@ impl CefEngineSurface {
         // share the same numeric tab ID (e.g. `tab_id == 1`).
         self.tab_id = u64::MAX;
         self.set_tab_id(tab_id, cx);
+    }
+
+    fn record_tab_sent_viewport(&mut self, tab_id: u64, viewport: (u32, u32, u32)) {
+        if self.tab_last_sent_viewport.len() >= 32 && !self.tab_last_sent_viewport.contains_key(&tab_id)
+        {
+            if let Some(evict) = self.tab_last_sent_viewport.keys().next().copied() {
+                self.tab_last_sent_viewport.remove(&evict);
+            }
+        }
+        self.tab_last_sent_viewport.insert(tab_id, viewport);
     }
 
     pub fn set_tab_id(&mut self, tab_id: u64, cx: &mut Context<Self>) {
@@ -1376,7 +1395,8 @@ impl CefEngineSurface {
         // layout view transition is already pending (in which case `viewport_bounds` belongs to
         // the previous layout and we wait for the upcoming `canvas` paint to measure the new box).
         let proactive_target = if !self.force_next_resize {
-            (*self.viewport_bounds.lock()).and_then(|bounds| {
+            let current_bounds = *self.viewport_bounds.lock();
+            current_bounds.and_then(|bounds| {
                 let raw_w = f32::from(bounds.size.width);
                 let raw_h = f32::from(bounds.size.height);
                 if raw_w.is_finite() && raw_h.is_finite() && raw_w >= 120.0 && raw_h >= 120.0 {
@@ -1384,10 +1404,23 @@ impl CefEngineSurface {
                     let h = raw_h.round().max(120.0) as u32;
                     let scale = self.last_scale_factor.clamp(1.0, 4.0);
                     let scale_q = (scale * 100.0).round() as u32;
-                    self.last_sent_viewport = (w, h, scale_q);
-                    self.host
-                        .resize_from_ui(tab_id, w as f32, h as f32, scale, false);
-                    Some((bounds, (w, h, scale_q)))
+                    let target_vp = (w, h, scale_q);
+                    let host_matches = self.host.tab(tab_id).is_some_and(|t| {
+                        let t_scale_q = (t.scale.clamp(1.0, 4.0) * 100.0).round() as u32;
+                        (t.viewport_pt.0 - w as f32).abs() <= 1.0
+                            && (t.viewport_pt.1 - h as f32).abs() <= 1.0
+                            && t_scale_q.abs_diff(scale_q) <= 1
+                    });
+                    let cached_matches =
+                        self.tab_last_sent_viewport.get(&tab_id).copied() == Some(target_vp);
+                    let tab_viewport_matches = host_matches || cached_matches;
+                    self.last_sent_viewport = target_vp;
+                    if !tab_viewport_matches {
+                        self.record_tab_sent_viewport(tab_id, target_vp);
+                        self.host
+                            .resize_from_ui(tab_id, w as f32, h as f32, scale, false);
+                    }
+                    Some((bounds, target_vp))
                 } else {
                     None
                 }
@@ -1481,17 +1514,38 @@ impl CefEngineSurface {
         self.rendered_generation = 0;
     }
 
+    pub fn is_swipe_browse_passthrough(&self) -> bool {
+        self.swipe_browse_passthrough
+    }
+
+    /// When enabled (Swipe Feed `Browse` / `passive_cinema` mode), vertical wheel events bypass
+    /// the 5-hop `GPUI -> CEF IPC -> WebGL JS -> Loopback HTTP -> GPUI` round-trip and bubble
+    /// straight to `ScenesWorkspace::render`'s `SwipeWheelController` at 0ms latency.
+    pub fn set_swipe_browse_passthrough(&mut self, enabled: bool) {
+        self.swipe_browse_passthrough = enabled;
+    }
+
     pub fn set_palette(
         &mut self,
         palette: TdesktopThemePalette,
         language_id: String,
         cx: &mut Context<Self>,
     ) {
+        let is_dark = palette.openbot_palette().scheme.is_dark();
+        let palette_changed = self.palette != palette || self.language_id != language_id;
+        let color_scheme_changed = self.last_color_scheme_dark != Some(is_dark);
+        if !palette_changed && !color_scheme_changed {
+            return;
+        }
         self.palette = palette;
         self.language_id = language_id;
-        self.host
-            .set_color_scheme(palette.openbot_palette().scheme.is_dark());
-        cx.notify();
+        if color_scheme_changed {
+            self.last_color_scheme_dark = Some(is_dark);
+            self.host.set_color_scheme(is_dark);
+        }
+        if palette_changed {
+            cx.notify();
+        }
     }
 
     pub fn rendered_image(&self) -> Option<&Arc<RenderImage>> {
@@ -1841,6 +1895,7 @@ impl CefEngineSurface {
         if forced || (w, h, scale_q) != self.last_sent_viewport {
             let (prev_w, prev_h, _) = self.last_sent_viewport;
             self.last_sent_viewport = (w, h, scale_q);
+            self.record_tab_sent_viewport(self.tab_id, (w, h, scale_q));
             self.last_aspect_repair_at = None;
             self.host
                 .resize_from_ui(self.tab_id, w as f32, h as f32, clamped_scale, forced);
@@ -5299,6 +5354,19 @@ impl Render for CefEngineSurface {
                 if !this.interactive_enabled {
                     return;
                 }
+                let (dx, dy) = match ev.delta {
+                    ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+                    ScrollDelta::Lines(l) => (l.x * 40.0, l.y * 40.0),
+                };
+                // Swipe Feed Browse mode: let vertical wheel events bubble directly to
+                // `ScenesWorkspace::render`'s `SwipeWheelController` with 0 IPC hops.
+                if this.swipe_browse_passthrough
+                    && !ev.modifiers.control
+                    && !ev.modifiers.platform
+                    && dy.abs() >= dx.abs() * 0.75
+                {
+                    return;
+                }
                 this.last_user_input_at = Instant::now();
                 let Some(bounds) = *this.viewport_bounds.lock() else {
                     return;
@@ -5310,10 +5378,6 @@ impl Render for CefEngineSurface {
                     this.frame_pixel_size,
                     tab_viewport_pt,
                 );
-                let (dx, dy) = match ev.delta {
-                    ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
-                    ScrollDelta::Lines(l) => (l.x * 40.0, l.y * 40.0),
-                };
                 if ev.modifiers.control || ev.modifiers.platform {
                     if dy > 0.0 {
                         this.host.zoom_in(this.tab_id);

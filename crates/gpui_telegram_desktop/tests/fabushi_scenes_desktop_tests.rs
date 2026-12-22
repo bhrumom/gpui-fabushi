@@ -895,7 +895,7 @@ fn staggered_prewarm_cancellation_contract_b_js_and_cross_platform_presentation(
         NextSlotPrewarmStatus, PREWARM_STABILIZE_DELAY_MS,
     };
 
-    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 550);
+    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 1200);
     assert_eq!(NextSlotPrewarmStatus::default(), NextSlotPrewarmStatus::Idle);
     assert_ne!(SceneSlotPresentation::Active, SceneSlotPresentation::Prewarming);
     assert_ne!(SceneSlotPresentation::Prewarming, SceneSlotPresentation::Parked);
@@ -986,24 +986,25 @@ fn fast_250ms_prewarm_eliminates_fps_deadlock_while_respecting_active_readiness_
         is_fps_gated_prewarm_eligible,
     };
 
-    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 550);
-    assert_eq!(PREWARM_FPS_HEALTH_THRESHOLD, 0);
-    assert_eq!(PREWARM_MAX_DEFER_FALLBACK_MS, 550);
+    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 1200);
+    assert_eq!(PREWARM_FPS_HEALTH_THRESHOLD, 35);
+    assert_eq!(PREWARM_MAX_DEFER_FALLBACK_MS, 1200);
 
-    // Never eligible before 550ms settle window.
+    // Never eligible before 1200ms settle window.
     assert!(!is_fps_gated_prewarm_eligible(true, false, 0, Some(60)));
-    assert!(!is_fps_gated_prewarm_eligible(true, false, 250, Some(60)));
-    assert!(!is_fps_gated_prewarm_eligible(true, false, 549, Some(60)));
+    assert!(!is_fps_gated_prewarm_eligible(true, false, 550, Some(60)));
+    assert!(!is_fps_gated_prewarm_eligible(true, false, 1199, Some(60)));
 
-    // Never eligible when active slide is cold or occluded, even well past 550ms.
+    // Never eligible when active slide is cold or occluded, even well past 1200ms.
     assert!(!is_fps_gated_prewarm_eligible(false, false, 5000, Some(60)));
     assert!(!is_fps_gated_prewarm_eligible(true, true, 5000, Some(60)));
 
-    // At >= 550ms: immediately eligible regardless of active FPS (no 42 FPS / 2500ms stall!),
-    // because prewarmed neighbors render Frame 1 and immediately halt `rAF` at 0% GPU.
-    assert!(is_fps_gated_prewarm_eligible(true, false, 550, Some(60)));
-    assert!(is_fps_gated_prewarm_eligible(true, false, 550, Some(28)));
-    assert!(is_fps_gated_prewarm_eligible(true, false, 550, None));
+    // At >= 1200ms: gated on active FPS >= 35 FPS (or unknown `None`), preventing background
+    // WebGL shader compilation from starving an already-heavy scene (`SP-F09`).
+    assert!(is_fps_gated_prewarm_eligible(true, false, 1200, Some(60)));
+    assert!(is_fps_gated_prewarm_eligible(true, false, 1200, Some(35)));
+    assert!(!is_fps_gated_prewarm_eligible(true, false, 1200, Some(28)));
+    assert!(is_fps_gated_prewarm_eligible(true, false, 1200, None));
 }
 
 #[test]
@@ -1217,25 +1218,25 @@ fn four_slot_directional_lookahead_40ms_warm_promotion_cascade_outgoing_freeze_a
         extract_verified_fapp_cover_bytes, is_fast_prewarm_eligible,
     };
 
-    // 1. Constants & 220ms post-spring warm-promotion vs 550ms cold-boot prewarm gating.
+    // 1. Constants & 1200ms post-settle prewarm gating (`SP-F09`).
     assert_eq!(MAX_LIVE_POOL_SLOTS, 4);
-    assert_eq!(PREWARM_WARM_PROMOTION_DELAY_MS, 220);
-    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 550);
+    assert_eq!(PREWARM_WARM_PROMOTION_DELAY_MS, 1200);
+    assert_eq!(PREWARM_STABILIZE_DELAY_MS, 1200);
     assert_eq!(MACOS_SWIPE_SPRING_DURATION_MS, 195);
-    assert_eq!(effective_prewarm_delay_ms(true), 220);
-    assert_eq!(effective_prewarm_delay_ms(false), 550);
+    assert_eq!(effective_prewarm_delay_ms(true), 1200);
+    assert_eq!(effective_prewarm_delay_ms(false), 1200);
 
-    // Warm-promoted slide N unlocks directional neighbor prewarm at 220ms (strictly after 195ms spring).
+    // Warm-promoted slide N unlocks directional neighbor prewarm strictly at >= 1200ms.
     assert!(!is_fast_prewarm_eligible(true, false, true, 0));
-    assert!(!is_fast_prewarm_eligible(true, false, true, 219));
-    assert!(is_fast_prewarm_eligible(true, false, true, 220));
-    assert!(!is_fast_prewarm_eligible(true, true, true, 600));
-    assert!(!is_fast_prewarm_eligible(false, false, true, 600));
+    assert!(!is_fast_prewarm_eligible(true, false, true, 1199));
+    assert!(is_fast_prewarm_eligible(true, false, true, 1200));
+    assert!(!is_fast_prewarm_eligible(true, true, true, 2000));
+    assert!(!is_fast_prewarm_eligible(false, false, true, 2000));
 
-    // Cold-booted slide N holds off until 550ms.
-    assert!(!is_fast_prewarm_eligible(true, false, false, 220));
-    assert!(!is_fast_prewarm_eligible(true, false, false, 549));
-    assert!(is_fast_prewarm_eligible(true, false, false, 550));
+    // Cold-booted slide N holds off until 1200ms.
+    assert!(!is_fast_prewarm_eligible(true, false, false, 550));
+    assert!(!is_fast_prewarm_eligible(true, false, false, 1199));
+    assert!(is_fast_prewarm_eligible(true, false, false, 1200));
 
     // 2. 60-item feed: verify 4-slot directional window `[N, N + dir, N + 2*dir, N - dir]`
     //    and 2-slide forward lookahead `[N + dir, N + 2*dir]` in both +1 and -1 swipe directions.

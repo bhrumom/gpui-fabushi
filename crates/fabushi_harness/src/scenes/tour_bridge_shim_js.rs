@@ -18,19 +18,18 @@
 
 use std::sync::OnceLock;
 
-use super::webgl_governor_js::WEBGL_GOVERNOR_SCRIPT_BODY;
+use super::webgl_governor_js::build_webgl_governor_script;
 
 /// Returns the combined `<head>` preload shim + WebGL2/Three.js Governor script payload.
 pub(super) fn runtime_preload_shim_with_governor() -> &'static str {
     static COMBINED: OnceLock<String> = OnceLock::new();
     COMBINED
         .get_or_init(|| {
-            let mut out = String::with_capacity(
-                RUNTIME_PRELOAD_SHIM_BODY.len() + WEBGL_GOVERNOR_SCRIPT_BODY.len() + 2,
-            );
+            let gov = build_webgl_governor_script();
+            let mut out = String::with_capacity(RUNTIME_PRELOAD_SHIM_BODY.len() + gov.len() + 2);
             out.push_str(RUNTIME_PRELOAD_SHIM_BODY);
             out.push('\n');
-            out.push_str(WEBGL_GOVERNOR_SCRIPT_BODY);
+            out.push_str(gov);
             out
         })
         .as_str()
@@ -58,7 +57,8 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
   let visualReadyMarked = false;
   let rafFrozen = false, rafFrozenAt = 0, rafFrozenOffset = 0, rafCount = 0;
   let pendingRafs = [], nextShimId = 1000001, paintedFrames = 0, postReadyFrames = 0;
-  let lastFrameTs = -1;
+  let lastFrameTs = -1, inRafDispatch = false, fencePollTimer = null;
+  let postRafQueued = [], fenceDeferredRafs = [];
   const idMap = new Map();
   const frameWaiters = [];
 
@@ -194,7 +194,8 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
       nativeClearTimeout(ctx.__fabushiSuspendTimer);
       ctx.__fabushiSuspendTimer = null;
     }
-    if (ctx.state === 'running') ctx.__fabushiWantsResume = true;
+    if (ctx.state !== 'running') return;
+    ctx.__fabushiWantsResume = true;
     rampGain(ctx, 0.0001, 0.02);
     ctx.__fabushiSuspendTimer = nativeSetTimeout(function() {
       ctx.__fabushiSuspendTimer = null;
@@ -378,19 +379,25 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
     else if (typeof fn === 'string') { try { (0, eval)(fn); } catch (_) {} }
   }
   function scheduleWrappedTimeout(handle, fn, delay, args) {
+    const fireAt = nativePerfNow() + delay;
+    const entry = { id: handle, fn: fn, delay: delay, remaining: delay, fireAt: fireAt, args: args, nativeId: 0, queued: false };
+    timeoutEntries.set(handle, entry);
     const nativeId = nativeSetTimeout(function() {
-      const entry = timeoutEntries.get(handle);
-      if (!entry) return;
+      const cur = timeoutEntries.get(handle);
+      if (!cur || cur.nativeId !== nativeId) return;
       if (timersFrozen) {
-        entry.nativeId = 0;
-        entry.queued = true;
-        deferredTimeouts.push(entry);
+        cur.nativeId = 0;
+        if (!cur.queued) {
+          cur.remaining = 0;
+          cur.queued = true;
+          deferredTimeouts.push(cur);
+        }
         return;
       }
       timeoutEntries.delete(handle);
-      invokeTimerTarget(entry.fn, entry.args);
+      invokeTimerTarget(cur.fn, cur.args);
     }, delay);
-    timeoutEntries.set(handle, { id: handle, fn: fn, delay: delay, args: args, nativeId: nativeId, queued: false });
+    entry.nativeId = nativeId;
   }
   function startWrappedInterval(entry) {
     entry.nativeId = nativeSetInterval(function() {
@@ -418,7 +425,7 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
     const ms = Math.max(0, Number(delay) || 0);
     const handle = nextTimerHandle++;
     if (timersFrozen) {
-      const entry = { id: handle, fn: fn, delay: ms, args: args, nativeId: 0, queued: true };
+      const entry = { id: handle, fn: fn, delay: ms, remaining: ms, fireAt: 0, args: args, nativeId: 0, queued: true };
       timeoutEntries.set(handle, entry);
       deferredTimeouts.push(entry);
       return handle;
@@ -442,6 +449,16 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
     if (next === timersFrozen) return;
     timersFrozen = next;
     if (timersFrozen) {
+      const now = nativePerfNow();
+      timeoutEntries.forEach(function(entry) {
+        if (!entry.queued && entry.nativeId) {
+          nativeClearTimeout(entry.nativeId);
+          entry.nativeId = 0;
+          entry.remaining = Math.max(0, (entry.fireAt || now) - now);
+          entry.queued = true;
+          deferredTimeouts.push(entry);
+        }
+      });
       intervalEntries.forEach(function(entry) {
         if (entry.nativeId) {
           nativeClearInterval(entry.nativeId);
@@ -452,8 +469,10 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
       const due = deferredTimeouts.splice(0, deferredTimeouts.length);
       for (let i = 0; i < due.length; i++) {
         const entry = due[i];
-        if (timeoutEntries.has(entry.id)) {
-          scheduleWrappedTimeout(entry.id, entry.fn, Math.min(entry.delay, 50), entry.args);
+        if (timeoutEntries.has(entry.id) && entry.queued) {
+          entry.queued = false;
+          const rem = typeof entry.remaining === 'number' ? entry.remaining : entry.delay;
+          scheduleWrappedTimeout(entry.id, entry.fn, Math.min(rem, 50), entry.args);
         }
       }
       intervalEntries.forEach(function(entry) {
@@ -496,26 +515,84 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
     }
   }
 
+  function queueRafEntry(list, shimId, cb, queued) {
+    list.push({ id: shimId, cb: cb });
+    idMap.set(shimId, { queued: !!queued, deferred: !queued, nativeId: 0, cb: cb });
+    return shimId;
+  }
+  function dispatchRafBatch(batch, toPending) {
+    for (let i = 0; i < batch.length; i++) {
+      if (!idMap.has(batch[i].id)) continue;
+      if (toPending) queueRafEntry(pendingRafs, batch[i].id, batch[i].cb, true);
+      else if (nativeRaf) scheduleShimRaf(batch[i].id, batch[i].cb);
+    }
+  }
+  function clearFenceTimer() { if (fencePollTimer !== null) { nativeClearTimeout(fencePollTimer); fencePollTimer = null; } }
+  function isGovFencePending() {
+    const g = window.__FABUSHI_WEBGL_GOVERNOR__;
+    if (g && typeof g.isGpuFencePending === 'function') { try { return !!g.isGpuFencePending(); } catch (_) {} }
+    return false;
+  }
+  function drainFenceDeferredRafs() {
+    clearFenceTimer();
+    dispatchRafBatch(fenceDeferredRafs.splice(0, fenceDeferredRafs.length), rafFrozen);
+  }
+  function startFencePoll(attempt) {
+    if (fencePollTimer !== null || rafFrozen || fenceDeferredRafs.length === 0) return;
+    const step = attempt || 0;
+    fencePollTimer = nativeSetTimeout(function() {
+      fencePollTimer = null;
+      if (rafFrozen || fenceDeferredRafs.length === 0) { if (rafFrozen) drainFenceDeferredRafs(); return; }
+      if (isGovFencePending()) startFencePoll(step + 1); else drainFenceDeferredRafs();
+    }, step < 2 ? 4 : 16);
+  }
+  function cancelFenceDeferral(moveToPending) {
+    clearFenceTimer();
+    const g = window.__FABUSHI_WEBGL_GOVERNOR__;
+    if (g && typeof g.clearGpuFence === 'function') { try { g.clearGpuFence(); } catch (_) {} }
+    dispatchRafBatch(fenceDeferredRafs.splice(0, fenceDeferredRafs.length).concat(postRafQueued.splice(0, postRafQueued.length)), moveToPending);
+  }
+  function flushPostRafQueue() {
+    const batch = postRafQueued.splice(0, postRafQueued.length);
+    if (rafFrozen) { dispatchRafBatch(batch, true); return; }
+    const g = window.__FABUSHI_WEBGL_GOVERNOR__;
+    let armed = false;
+    if (g && typeof g.armGpuFenceAfterDraw === 'function') { try { armed = !!g.armGpuFenceAfterDraw(); } catch (_) {} }
+    if (armed && isGovFencePending()) {
+      for (let i = 0; i < batch.length; i++) { if (idMap.has(batch[i].id)) fenceDeferredRafs.push(batch[i]); }
+      if (fenceDeferredRafs.length > 0) startFencePoll(0);
+      return;
+    }
+    if (fenceDeferredRafs.length > 0) drainFenceDeferredRafs();
+    dispatchRafBatch(batch, false);
+  }
+
   function scheduleShimRaf(shimId, cb) {
+    const entry = { queued: false, deferred: false, nativeId: 0, cb: cb };
+    idMap.set(shimId, entry);
     const nativeId = nativeRaf(function(ts) {
+      const cur = idMap.get(shimId);
+      if (!cur || cur.nativeId !== nativeId) return;
       idMap.delete(shimId);
-      if (rafFrozen) {
-        pendingRafs.push({ id: shimId, cb: cb });
-        idMap.set(shimId, { queued: true, nativeId: 0 });
-        return;
-      }
+      if (rafFrozen) { queueRafEntry(pendingRafs, shimId, cb, true); return; }
+      const gov = window.__FABUSHI_WEBGL_GOVERNOR__;
+      if (gov && typeof gov.applyPendingDrsBeforeDraw === 'function') { try { gov.applyPendingDrsBeforeDraw(); } catch (_) {} }
+      const prevDispatch = inRafDispatch;
+      inRafDispatch = true;
       try { cb(Math.max(0, ts - rafFrozenOffset)); }
-      finally { notifyFramePainted(ts); }
+      finally { inRafDispatch = prevDispatch; notifyFramePainted(ts); if (!inRafDispatch) flushPostRafQueue(); }
     });
-    idMap.set(shimId, { queued: false, nativeId: nativeId });
+    entry.nativeId = nativeId;
   }
   if (nativeRaf && nativeCancelRaf) {
     window.requestAnimationFrame = function(cb) {
       rafCount += 1;
       const shimId = nextShimId++;
-      if (rafFrozen) {
-        pendingRafs.push({ id: shimId, cb: cb });
-        idMap.set(shimId, { queued: true, nativeId: 0 });
+      if (rafFrozen) return queueRafEntry(pendingRafs, shimId, cb, true);
+      if (inRafDispatch) return queueRafEntry(postRafQueued, shimId, cb, false);
+      if (fencePollTimer !== null || isGovFencePending()) {
+        queueRafEntry(fenceDeferredRafs, shimId, cb, false);
+        startFencePoll(0);
         return shimId;
       }
       scheduleShimRaf(shimId, cb);
@@ -523,13 +600,14 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
     };
     window.cancelAnimationFrame = function(id) {
       const entry = idMap.get(id);
-      if (!entry) {
-        if (typeof id === 'number' && id > 0 && id < SHIM_HANDLE_BASE) nativeCancelRaf(id);
-        return;
-      }
+      if (!entry) { if (typeof id === 'number' && id > 0 && id < SHIM_HANDLE_BASE) nativeCancelRaf(id); return; }
       idMap.delete(id);
       if (entry.queued) pendingRafs = pendingRafs.filter(function(item) { return item.id !== id; });
-      else nativeCancelRaf(entry.nativeId);
+      else if (entry.deferred) {
+        postRafQueued = postRafQueued.filter(function(item) { return item.id !== id; });
+        fenceDeferredRafs = fenceDeferredRafs.filter(function(item) { return item.id !== id; });
+        if (fenceDeferredRafs.length === 0) clearFenceTimer();
+      } else if (entry.nativeId) nativeCancelRaf(entry.nativeId);
     };
   }
 
@@ -540,25 +618,24 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
     const gov = window.__FABUSHI_WEBGL_GOVERNOR__;
     if (gov && typeof gov.resetTiming === 'function') { try { gov.resetTiming(); } catch (_) {} }
     if (next) {
-      rafFrozen = true;
-      rafFrozenAt = nativePerfNow();
-      rollingFps = null;
-      fpsWindowFrames = 0;
+      rafFrozen = true; rafFrozenAt = nativePerfNow(); rollingFps = null; fpsWindowFrames = 0;
+      cancelFenceDeferral(true);
+      idMap.forEach(function(entry, shimId) {
+        if (!entry.queued && !entry.deferred && entry.nativeId) {
+          if (nativeCancelRaf) nativeCancelRaf(entry.nativeId);
+          entry.queued = true; entry.nativeId = 0;
+          pendingRafs.push({ id: shimId, cb: entry.cb });
+        }
+      });
     } else {
       rafFrozenOffset += Math.max(0, nativePerfNow() - rafFrozenAt);
-      rafFrozen = false;
-      fpsWindowStart = nativePerfNow();
-      fpsWindowFrames = 0;
-      const batch = pendingRafs.splice(0, pendingRafs.length);
-      if (nativeRaf) {
-        for (let i = 0; i < batch.length; i++) {
-          if (idMap.has(batch[i].id)) scheduleShimRaf(batch[i].id, batch[i].cb);
-        }
-      }
+      rafFrozen = false; fpsWindowStart = nativePerfNow(); fpsWindowFrames = 0;
+      dispatchRafBatch(pendingRafs.splice(0, pendingRafs.length), false);
     }
   }
 
   function loseWebGlContexts() {
+    cancelFenceDeferral(rafFrozen);
     try {
       document.querySelectorAll('canvas').forEach(function(c) {
         const gl = c.getContext && (c.getContext('webgl2') || c.getContext('webgl'));
@@ -610,6 +687,7 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
       dprMode = normalizeDprMode(mode);
       const gov = window.__FABUSHI_WEBGL_GOVERNOR__;
       if (gov && typeof gov.setMode === 'function') { try { gov.setMode(dprMode); } catch (_) {} }
+      if (fencePollTimer !== null) cancelFenceDeferral(rafFrozen);
       applyDprOverride(true, prevMode !== dprMode);
     },
     getDprMode: function() { return dprMode; },
@@ -667,6 +745,11 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
       resumeView: earlyResume,
       resume_view: earlyResume,
       suspend: earlySuspend,
+      suspendView: earlySuspend,
+      clearPreloadFlag: function() { hostResumedFromPreload = true; enqueue('clearPreloadFlag', []); },
+      setHostScrollOwnership: function(owned) { enqueue('setHostScrollOwnership', [!!owned]); },
+      setSwipeLockUntil: function(ms) { enqueue('setSwipeLockUntil', [ms]); },
+      setEvicting: function(flag) { enqueue('setEvicting', [!!flag]); },
       setMuted: function(m) { setMuted(!!m); enqueue('setMuted', [!!m]); },
       setDprMode: function(mode) { window.__FABUSHI_RUNTIME_SHIM__.setDprMode(mode); enqueue('setDprMode', [mode]); },
       replayTour: function() { enqueue('replayTour', []); },
@@ -692,6 +775,7 @@ pub(super) const RUNTIME_PRELOAD_SHIM_BODY: &str = r#"<script>
         };
       }
     };
+    window.__fabushiSceneBridge = window.__FABUSHI_SCENE_HOST__;
   }
 })();
 </script>"#;

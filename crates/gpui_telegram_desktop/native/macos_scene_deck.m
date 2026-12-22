@@ -26,6 +26,7 @@
 static const int32_t kFabushiSlotActive = 0;
 static const int32_t kFabushiSlotPrewarming = 1;
 static const int32_t kFabushiSlotParked = 2;
+static const int32_t kFabushiSlotWarmStandby = 3;
 
 static NSString *const kFabushiSwipeAnimKey = @"fabushiSwipe";
 static NSString *const kFabushiCoverFadeAnimKey = @"fabushiCoverFade";
@@ -114,6 +115,19 @@ static void fabushi_apply_slot_role_locked(NSView *view, NSRect deckBounds, int3
         }
         view.alphaValue = 1.0;
         fabushi_apply_layer_props(view, -10.0, YES, NO);
+    } else if (role == kFabushiSlotWarmStandby) {
+        // Keep warm N+dir slot's GPU IOSurface resident behind opaque Active (`hidden = NO`,
+        // `z = -10.0`) while JS rAF is frozen at 0% GPU and WebKit uses throttled scheduling
+        // rather than `Suspend` (which evicts the composited IOSurface).
+        fabushi_set_inactive_policy(view, 1); // WKInactiveSchedulingPolicyThrottle
+        if (!NSEqualRects(view.frame, deckBounds)) {
+            view.frame = deckBounds;
+        }
+        if (view.isHidden) {
+            view.hidden = NO;
+        }
+        view.alphaValue = 1.0;
+        fabushi_apply_layer_props(view, -10.0, YES, NO);
     } else {
         view.hidden = YES;
         view.alphaValue = 0.0;
@@ -122,19 +136,31 @@ static void fabushi_apply_slot_role_locked(NSView *view, NSRect deckBounds, int3
     }
 }
 
-static CGImageRef fabushi_decode_cgimage_from_bytes(const uint8_t *bytes, size_t len) {
+static NSString *fabushi_poster_cache_key(const uint8_t *bytes, size_t len) {
     if (bytes == NULL || len == 0) {
-        return NULL;
+        return nil;
     }
-    NSData *data = [NSData dataWithBytes:bytes length:len];
-    if (!data) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        hash ^= (uint64_t)bytes[i];
+        hash *= 1099511628211ULL;
+    }
+    return [NSString stringWithFormat:@"%zu:%016llx", len, (unsigned long long)hash];
+}
+
+static CGImageRef fabushi_decode_cgimage_from_data(NSData *data) {
+    if (!data || data.length == 0) {
         return NULL;
     }
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (src == NULL) {
         return NULL;
     }
-    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    NSDictionary *opts = @{
+        (__bridge NSString *)kCGImageSourceShouldCacheImmediately: @YES,
+        (__bridge NSString *)kCGImageSourceShouldCache: @YES,
+    };
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
     CFRelease(src);
     return img;
 }
@@ -145,7 +171,11 @@ static CGImageRef fabushi_decode_cgimage_from_bytes(const uint8_t *bytes, size_t
 @property (nonatomic, strong) CATextLayer *subtitleLayer;
 @property (nonatomic, strong) CALayer *progressTrackLayer;
 @property (nonatomic, strong) CALayer *progressBarLayer;
+@property (nonatomic, strong) NSCache<NSString *, id> *posterImageCache;
+@property (nonatomic, copy) NSString *lastCoverKey;
+@property (nonatomic, assign) BOOL lastCoverVisible;
 @property (nonatomic, weak) NSView *animatingOutgoingView;
+@property (nonatomic, weak) NSView *animatingIncomingView;
 @property (nonatomic, assign) uint64_t coverGeneration;
 @property (nonatomic, assign) uint64_t swipeGeneration;
 @property (nonatomic, assign) BOOL hasLastRect;
@@ -225,6 +255,11 @@ static CGImageRef fabushi_decode_cgimage_from_bytes(const uint8_t *bytes, size_t
         _subtitleLayer = subtitle;
         _progressTrackLayer = track;
         _progressBarLayer = bar;
+        _posterImageCache = [[NSCache alloc] init];
+        _posterImageCache.countLimit = 32;
+        _posterImageCache.totalCostLimit = 64 * 1024 * 1024;
+        _lastCoverKey = nil;
+        _lastCoverVisible = NO;
         _coverGeneration = 0;
         _swipeGeneration = 0;
         _hasLastRect = NO;
@@ -391,36 +426,70 @@ static CGImageRef fabushi_decode_cgimage_from_bytes(const uint8_t *bytes, size_t
         self.coverLayer.contents = nil;
         self.coverLayer.hidden = YES;
     }
+    [self.posterImageCache removeAllObjects];
+    self.lastCoverKey = nil;
+    self.lastCoverVisible = NO;
     for (NSView *sub in [self.subviews copy]) {
         if (sub.layer) {
             [sub.layer removeAnimationForKey:kFabushiSwipeAnimKey];
+            sub.layer.transform = CATransform3DIdentity;
         }
     }
     self.animatingOutgoingView = nil;
+    self.animatingIncomingView = nil;
     [self removeFromSuperview];
 }
 
 @end
 
-static CASpringAnimation *fabushi_make_swipe_spring(CGFloat fromY, CGFloat toY, uint32_t duration_ms) {
+static CASpringAnimation *fabushi_make_swipe_spring(
+    CGFloat fromY,
+    CGFloat toY,
+    CGFloat initialVelocity,
+    uint32_t minDurationMs
+) {
     CASpringAnimation *spring = [CASpringAnimation animationWithKeyPath:@"position.y"];
-    spring.stiffness = 460.0;
-    spring.damping = 40.0;
+    spring.stiffness = 420.0;
+    spring.damping = 38.0;
     spring.mass = 1.0;
-    spring.initialVelocity = 0.0;
+    CGFloat clampedVel = isfinite((double)initialVelocity)
+        ? fmax(-18.0, fmin(18.0, initialVelocity))
+        : 0.0;
+    spring.initialVelocity = clampedVel;
     spring.fromValue = @(fromY);
     spring.toValue = @(toY);
-    CFTimeInterval dur = (duration_ms > 0)
-        ? ((CFTimeInterval)duration_ms / 1000.0)
-        : ((CFTimeInterval)kFabushiDefaultSwipeDurationMs / 1000.0);
-    if (dur < 0.14) {
-        dur = 0.14;
-    } else if (dur > 0.45) {
-        dur = 0.45;
+    CFTimeInterval settling = spring.settlingDuration;
+    CFTimeInterval minDur = (minDurationMs > 0)
+        ? fmin(0.24, (CFTimeInterval)minDurationMs / 1000.0)
+        : 0.18;
+    if (!isfinite(settling) || settling < minDur) {
+        settling = minDur;
+    } else if (settling > 0.50) {
+        settling = 0.50;
     }
-    spring.duration = dur;
+    spring.duration = settling;
     fabushi_opt_in_120hz_promotion(spring);
     return spring;
+}
+
+static void fabushi_show_cover_loading_card_locked(
+    FabushiSceneDeckView *deck,
+    const char *title_utf8,
+    const char *subtitle_utf8
+) {
+    deck.coverLayer.contents = nil;
+    deck.coverHasPosterImage = NO;
+    NSString *title = (title_utf8 && title_utf8[0] != '\0')
+        ? [NSString stringWithUTF8String:title_utf8]
+        : @"";
+    NSString *subtitle = (subtitle_utf8 && subtitle_utf8[0] != '\0')
+        ? [NSString stringWithUTF8String:subtitle_utf8]
+        : @"";
+    deck.titleLayer.string = title ?: @"";
+    deck.subtitleLayer.string = subtitle ?: @"";
+    deck.titleLayer.hidden = (title.length == 0);
+    deck.subtitleLayer.hidden = (subtitle.length == 0);
+    deck.progressTrackLayer.hidden = NO;
 }
 
 static void fabushi_populate_cover_locked(
@@ -430,30 +499,74 @@ static void fabushi_populate_cover_locked(
     const char *title_utf8,
     const char *subtitle_utf8
 ) {
-    CGImageRef cgImg = fabushi_decode_cgimage_from_bytes(poster_bytes, poster_len);
-    if (cgImg != NULL) {
-        deck.coverLayer.contents = (__bridge id)cgImg;
-        CGImageRelease(cgImg);
-        deck.coverHasPosterImage = YES;
-        deck.titleLayer.hidden = YES;
-        deck.subtitleLayer.hidden = YES;
-        deck.progressTrackLayer.hidden = YES;
-        [deck stopCoverShimmer];
-    } else {
-        deck.coverLayer.contents = nil;
-        deck.coverHasPosterImage = NO;
-        NSString *title = (title_utf8 && title_utf8[0] != '\0')
-            ? [NSString stringWithUTF8String:title_utf8]
-            : @"";
-        NSString *subtitle = (subtitle_utf8 && subtitle_utf8[0] != '\0')
-            ? [NSString stringWithUTF8String:subtitle_utf8]
-            : @"";
-        deck.titleLayer.string = title ?: @"";
-        deck.subtitleLayer.string = subtitle ?: @"";
-        deck.titleLayer.hidden = (title.length == 0);
-        deck.subtitleLayer.hidden = (subtitle.length == 0);
-        deck.progressTrackLayer.hidden = NO;
+    if (poster_bytes != NULL && poster_len > 0) {
+        NSString *coverKey = fabushi_poster_cache_key(poster_bytes, poster_len);
+        if (coverKey != nil
+            && deck.coverHasPosterImage
+            && deck.lastCoverKey != nil
+            && [deck.lastCoverKey isEqualToString:coverKey]
+            && deck.coverLayer.contents != nil) {
+            [deck layoutCoverSublayers];
+            return;
+        }
+        deck.lastCoverKey = coverKey;
+        id cachedImg = coverKey ? [deck.posterImageCache objectForKey:coverKey] : nil;
+        if (cachedImg != nil) {
+            deck.coverLayer.contents = cachedImg;
+            deck.coverHasPosterImage = YES;
+            deck.titleLayer.hidden = YES;
+            deck.subtitleLayer.hidden = YES;
+            deck.progressTrackLayer.hidden = YES;
+            [deck stopCoverShimmer];
+            [deck layoutCoverSublayers];
+            return;
+        }
+        // Cache miss: NEVER run synchronous JPEG/PNG decoding on the main thread during swipe.
+        // Display the crisp loading card immediately and decode `CGImageRef` on a background queue.
+        fabushi_show_cover_loading_card_locked(deck, title_utf8, subtitle_utf8);
+        [deck layoutCoverSublayers];
+
+        NSData *dataCopy = [NSData dataWithBytes:poster_bytes length:poster_len];
+        if (dataCopy != nil && coverKey != nil) {
+            uint64_t expectedGen = deck.coverGeneration;
+            NSCache<NSString *, id> *cache = deck.posterImageCache;
+            __weak FabushiSceneDeckView *weakDeck = deck;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool {
+                    CGImageRef decoded = fabushi_decode_cgimage_from_data(dataCopy);
+                    if (decoded == NULL) {
+                        return;
+                    }
+                    NSUInteger byteCost = (NSUInteger)(CGImageGetBytesPerRow(decoded) * CGImageGetHeight(decoded));
+                    id bridgedImg = (__bridge_transfer id)decoded;
+                    [cache setObject:bridgedImg forKey:coverKey cost:byteCost];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        FabushiSceneDeckView *strongDeck = weakDeck;
+                        if (!strongDeck || strongDeck.coverGeneration != expectedGen) {
+                            return;
+                        }
+                        if (!strongDeck.lastCoverKey
+                            || ![strongDeck.lastCoverKey isEqualToString:coverKey]) {
+                            return;
+                        }
+                        [CATransaction begin];
+                        [CATransaction setDisableActions:YES];
+                        strongDeck.coverLayer.contents = bridgedImg;
+                        strongDeck.coverHasPosterImage = YES;
+                        strongDeck.titleLayer.hidden = YES;
+                        strongDeck.subtitleLayer.hidden = YES;
+                        strongDeck.progressTrackLayer.hidden = YES;
+                        [strongDeck stopCoverShimmer];
+                        [CATransaction commit];
+                    });
+                }
+            });
+        }
+        return;
     }
+
+    deck.lastCoverKey = nil;
+    fabushi_show_cover_loading_card_locked(deck, title_utf8, subtitle_utf8);
     [deck layoutCoverSublayers];
 }
 
@@ -634,7 +747,84 @@ void fabushi_scene_deck_set_slot_presentation(
         if (deck.animatingOutgoingView == wv) {
             deck.animatingOutgoingView = nil;
         }
+        if (deck.animatingIncomingView == wv) {
+            deck.animatingIncomingView = nil;
+        }
         fabushi_apply_slot_role_locked(wv, deck.bounds, role);
+        [CATransaction commit];
+    }
+}
+
+void fabushi_scene_deck_predecode_poster(
+    void *deck_ptr,
+    const uint8_t *poster_bytes,
+    size_t poster_len
+) {
+    if (deck_ptr == NULL || poster_bytes == NULL || poster_len == 0) {
+        return;
+    }
+    @autoreleasepool {
+        FabushiSceneDeckView *deck = (__bridge FabushiSceneDeckView *)deck_ptr;
+        NSString *coverKey = fabushi_poster_cache_key(poster_bytes, poster_len);
+        if (!coverKey || [deck.posterImageCache objectForKey:coverKey] != nil) {
+            return;
+        }
+        NSData *dataCopy = [NSData dataWithBytes:poster_bytes length:poster_len];
+        if (!dataCopy) {
+            return;
+        }
+        NSCache<NSString *, id> *cache = deck.posterImageCache;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                CGImageRef decoded = fabushi_decode_cgimage_from_data(dataCopy);
+                if (decoded != NULL) {
+                    NSUInteger byteCost = (NSUInteger)(CGImageGetBytesPerRow(decoded) * CGImageGetHeight(decoded));
+                    id bridgedImg = (__bridge_transfer id)decoded;
+                    [cache setObject:bridgedImg forKey:coverKey cost:byteCost];
+                }
+            }
+        });
+    }
+}
+
+void fabushi_scene_deck_set_interactive_drag(
+    void *deck_ptr,
+    void *active_webview_ptr,
+    double offset_y
+) {
+    if (deck_ptr == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        FabushiSceneDeckView *deck = (__bridge FabushiSceneDeckView *)deck_ptr;
+        NSView *active = active_webview_ptr ? (__bridge NSView *)active_webview_ptr : nil;
+        if (active && ![active isKindOfClass:[NSView class]]) {
+            active = nil;
+        }
+        CALayer *targetLayer = nil;
+        if (active && !active.isHidden && active.layer) {
+            targetLayer = active.layer;
+        } else if (deck.coverLayer && !deck.coverLayer.hidden) {
+            targetLayer = deck.coverLayer;
+        }
+        if (!targetLayer) {
+            return;
+        }
+        CGFloat maxDrag = fmax(64.0, deck.bounds.size.height * 0.35);
+        CGFloat clamped = isfinite(offset_y)
+            ? (CGFloat)fmax(-(double)maxDrag, fmin((double)maxDrag, offset_y))
+            : 0.0;
+        // Rubber-band damping for responsive 1:1 finger follow without revealing raw void.
+        CGFloat damped = clamped * 0.65;
+        CGFloat yAxisSign = (deck.layer && deck.layer.geometryFlipped) ? 1.0 : -1.0;
+        CGFloat txY = -yAxisSign * damped;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (fabs((double)txY) < 0.1) {
+            targetLayer.transform = CATransform3DIdentity;
+        } else {
+            targetLayer.transform = CATransform3DMakeTranslation(0.0, txY, 0.0);
+        }
         [CATransaction commit];
     }
 }
@@ -659,6 +849,20 @@ void fabushi_scene_deck_set_cover_state(
             && [deck.coverLayer animationForKey:kFabushiCoverFadeAnimKey] != nil) {
             return;
         }
+        // O(1) dedup: avoid re-decoding or churning CALayer when showing or decoding the exact same cover.
+        if (visible != 0
+            && poster_bytes != NULL
+            && poster_len > 0
+            && deck.lastCoverVisible
+            && deck.coverLayer != nil
+            && !deck.coverLayer.hidden
+            && [deck.coverLayer animationForKey:kFabushiCoverFadeAnimKey] == nil
+            && deck.lastCoverKey != nil) {
+            NSString *incomingKey = fabushi_poster_cache_key(poster_bytes, poster_len);
+            if (incomingKey != nil && [deck.lastCoverKey isEqualToString:incomingKey]) {
+                return;
+            }
+        }
         BOOL swipeInFlightOnCover = (deck.coverLayer != nil)
             && ([deck.coverLayer animationForKey:kFabushiSwipeAnimKey] != nil);
         deck.coverGeneration += 1;
@@ -667,8 +871,10 @@ void fabushi_scene_deck_set_cover_state(
         [deck.coverLayer removeAnimationForKey:kFabushiCoverFadeAnimKey];
         if (visible == 0 || !swipeInFlightOnCover) {
             [deck.coverLayer removeAnimationForKey:kFabushiSwipeAnimKey];
+            deck.coverLayer.transform = CATransform3DIdentity;
         }
         if (visible != 0) {
+            deck.lastCoverVisible = YES;
             fabushi_populate_cover_locked(deck, poster_bytes, poster_len, title_utf8, subtitle_utf8);
             deck.coverLayer.zPosition = 10.0;
             deck.coverLayer.opacity = 1.0f;
@@ -679,6 +885,8 @@ void fabushi_scene_deck_set_cover_state(
             deck.coverLayer.opacity = 0.0f;
             deck.coverLayer.contents = nil;
             deck.coverHasPosterImage = NO;
+            deck.lastCoverKey = nil;
+            deck.lastCoverVisible = NO;
             [deck stopCoverShimmer];
         }
         [CATransaction commit];
@@ -720,6 +928,8 @@ void fabushi_scene_deck_reveal_active_crossfade(
             strongDeck.coverLayer.opacity = 0.0f;
             strongDeck.coverLayer.contents = nil;
             strongDeck.coverHasPosterImage = NO;
+            strongDeck.lastCoverKey = nil;
+            strongDeck.lastCoverVisible = NO;
             [strongDeck stopCoverShimmer];
             [CATransaction commit];
         }];
@@ -744,7 +954,7 @@ void fabushi_scene_deck_reveal_active_crossfade(
     }
 }
 
-void fabushi_scene_deck_animate_swipe(
+uint32_t fabushi_scene_deck_animate_swipe_with_velocity(
     void *deck_ptr,
     void *outgoing_webview_ptr,
     void *incoming_webview_ptr,
@@ -753,10 +963,12 @@ void fabushi_scene_deck_animate_swipe(
     size_t incoming_poster_len,
     const char *fallback_title_utf8,
     const char *fallback_subtitle_utf8,
-    uint32_t duration_ms
+    uint32_t duration_ms,
+    double initial_velocity_pt_per_s,
+    double start_drag_offset_y
 ) {
     if (deck_ptr == NULL) {
-        return;
+        return 0;
     }
     @autoreleasepool {
         FabushiSceneDeckView *deck = (__bridge FabushiSceneDeckView *)deck_ptr;
@@ -784,23 +996,31 @@ void fabushi_scene_deck_animate_swipe(
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             [deck finalizePendingOutgoingIfDifferentFrom:outgoing andView:incoming];
+            deck.animatingIncomingView = nil;
             if (outgoing) {
                 if (outgoing.layer) {
                     [outgoing.layer removeAnimationForKey:kFabushiSwipeAnimKey];
+                    outgoing.layer.transform = CATransform3DIdentity;
                 }
                 fabushi_apply_slot_role_locked(outgoing, b, kFabushiSlotParked);
             }
             if (incoming) {
                 if (incoming.layer) {
                     [incoming.layer removeAnimationForKey:kFabushiSwipeAnimKey];
+                    incoming.layer.transform = CATransform3DIdentity;
                 }
                 fabushi_apply_slot_role_locked(incoming, b, kFabushiSlotActive);
                 deck.coverGeneration += 1;
                 deck.coverLayer.hidden = YES;
                 deck.coverLayer.opacity = 0.0f;
+                deck.coverLayer.transform = CATransform3DIdentity;
+                deck.lastCoverKey = nil;
+                deck.lastCoverVisible = NO;
                 [deck stopCoverShimmer];
             } else {
                 deck.coverGeneration += 1;
+                deck.lastCoverVisible = YES;
+                deck.coverLayer.transform = CATransform3DIdentity;
                 fabushi_populate_cover_locked(
                     deck,
                     incoming_poster_bytes,
@@ -814,12 +1034,20 @@ void fabushi_scene_deck_animate_swipe(
                 [deck startCoverShimmerIfNeeded];
             }
             [CATransaction commit];
-            return;
+            return 0;
         }
 
         // Determine CoreAnimation Y axis orientation (`geometryFlipped == YES` => +Y is downward).
         CGFloat yAxisSign = (deck.layer && deck.layer.geometryFlipped) ? 1.0 : -1.0;
         CGFloat travelY = (CGFloat)dirSign * yAxisSign * H;
+        CGFloat clampedDrag = isfinite(start_drag_offset_y)
+            ? (CGFloat)fmax(-(double)(H * 0.45), fmin((double)(H * 0.45), start_drag_offset_y))
+            : 0.0;
+        CGFloat startDragDeltaY = -yAxisSign * (clampedDrag * 0.65);
+        // CoreAnimation `initialVelocity` is normalized in units of total animation distance/sec.
+        CGFloat normalizedVel = (fabs((double)travelY) > 1.0 && isfinite(initial_velocity_pt_per_s))
+            ? (CGFloat)(fabs(initial_velocity_pt_per_s) / fabs((double)travelY))
+            : 0.0;
 
         CALayer *incomingLayer = nil;
         CALayer *outgoingLayer = nil;
@@ -842,6 +1070,7 @@ void fabushi_scene_deck_animate_swipe(
             outgoingLayer = outgoing.layer;
             if (outgoingLayer) {
                 [outgoingLayer removeAnimationForKey:kFabushiSwipeAnimKey];
+                outgoingLayer.transform = CATransform3DIdentity;
             }
             outgoing.frame = b;
             outgoing.hidden = NO;
@@ -855,10 +1084,13 @@ void fabushi_scene_deck_animate_swipe(
             deck.coverGeneration += 1;
             [deck.coverLayer removeAnimationForKey:kFabushiCoverFadeAnimKey];
             [deck.coverLayer removeAnimationForKey:kFabushiSwipeAnimKey];
+            deck.coverLayer.transform = CATransform3DIdentity;
             deck.coverLayer.hidden = YES;
             deck.coverLayer.opacity = 0.0f;
             deck.coverLayer.contents = nil;
             deck.coverHasPosterImage = NO;
+            deck.lastCoverKey = nil;
+            deck.lastCoverVisible = NO;
             [deck stopCoverShimmer];
 
             if (incoming.superview != deck) {
@@ -872,15 +1104,20 @@ void fabushi_scene_deck_animate_swipe(
             incomingLayer = incoming.layer;
             if (incomingLayer) {
                 [incomingLayer removeAnimationForKey:kFabushiSwipeAnimKey];
+                incomingLayer.transform = CATransform3DIdentity;
             }
             fabushi_apply_slot_role_locked(incoming, b, kFabushiSlotActive);
             // Keep incoming strictly above outgoing during the glide.
             fabushi_apply_layer_props(incoming, 1.0, YES, NO);
+            deck.animatingIncomingView = incoming;
         } else {
             // Cold incoming slide: glide crisp hardware poster or dark loading card into view.
+            deck.animatingIncomingView = nil;
             deck.coverGeneration += 1;
+            deck.lastCoverVisible = YES;
             [deck.coverLayer removeAnimationForKey:kFabushiCoverFadeAnimKey];
             [deck.coverLayer removeAnimationForKey:kFabushiSwipeAnimKey];
+            deck.coverLayer.transform = CATransform3DIdentity;
             fabushi_populate_cover_locked(
                 deck,
                 incoming_poster_bytes,
@@ -900,6 +1137,8 @@ void fabushi_scene_deck_animate_swipe(
         __weak NSView *weakOutgoing = outgoing;
         __weak NSView *weakIncoming = incoming;
 
+        CFTimeInterval maxSettling = 0.0;
+
         [CATransaction begin];
         [CATransaction setCompletionBlock:^{
             FabushiSceneDeckView *strongDeck = weakDeck;
@@ -910,40 +1149,84 @@ void fabushi_scene_deck_animate_swipe(
             NSView *strongIn = weakIncoming;
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            if (strongOut) {
+            if (strongOut && strongDeck.animatingOutgoingView == strongOut) {
                 if (strongOut.layer) {
                     [strongOut.layer removeAnimationForKey:kFabushiSwipeAnimKey];
+                    strongOut.layer.transform = CATransform3DIdentity;
                 }
                 fabushi_apply_slot_role_locked(strongOut, strongDeck.bounds, kFabushiSlotParked);
-                if (strongDeck.animatingOutgoingView == strongOut) {
-                    strongDeck.animatingOutgoingView = nil;
-                }
+                strongDeck.animatingOutgoingView = nil;
             }
-            if (strongIn) {
+            if (strongIn && strongDeck.animatingIncomingView == strongIn) {
                 if (strongIn.layer) {
                     [strongIn.layer removeAnimationForKey:kFabushiSwipeAnimKey];
+                    strongIn.layer.transform = CATransform3DIdentity;
                 }
                 strongIn.frame = strongDeck.bounds;
                 fabushi_apply_layer_props(strongIn, 0.0, YES, NO);
+                strongDeck.animatingIncomingView = nil;
             }
             [CATransaction commit];
         }];
 
         if (outgoingLayer) {
             CGFloat baseY = outgoingLayer.position.y;
-            CASpringAnimation *outAnim = fabushi_make_swipe_spring(baseY, baseY - travelY, duration_ms);
+            CASpringAnimation *outAnim = fabushi_make_swipe_spring(
+                baseY + startDragDeltaY,
+                baseY - travelY,
+                normalizedVel,
+                duration_ms
+            );
+            if (outAnim.duration > maxSettling) {
+                maxSettling = outAnim.duration;
+            }
             outAnim.fillMode = kCAFillModeForwards;
             outAnim.removedOnCompletion = NO;
             [outgoingLayer addAnimation:outAnim forKey:kFabushiSwipeAnimKey];
         }
         if (incomingLayer) {
             CGFloat baseY = incomingLayer.position.y;
-            CASpringAnimation *inAnim = fabushi_make_swipe_spring(baseY + travelY, baseY, duration_ms);
+            CASpringAnimation *inAnim = fabushi_make_swipe_spring(
+                baseY + travelY + startDragDeltaY,
+                baseY,
+                normalizedVel,
+                duration_ms
+            );
+            if (inAnim.duration > maxSettling) {
+                maxSettling = inAnim.duration;
+            }
             inAnim.fillMode = kCAFillModeBackwards;
             inAnim.removedOnCompletion = YES;
             [incomingLayer addAnimation:inAnim forKey:kFabushiSwipeAnimKey];
         }
 
         [CATransaction commit];
+        return (uint32_t)llround(maxSettling * 1000.0);
     }
+}
+
+void fabushi_scene_deck_animate_swipe(
+    void *deck_ptr,
+    void *outgoing_webview_ptr,
+    void *incoming_webview_ptr,
+    int32_t direction,
+    const uint8_t *incoming_poster_bytes,
+    size_t incoming_poster_len,
+    const char *fallback_title_utf8,
+    const char *fallback_subtitle_utf8,
+    uint32_t duration_ms
+) {
+    (void)fabushi_scene_deck_animate_swipe_with_velocity(
+        deck_ptr,
+        outgoing_webview_ptr,
+        incoming_webview_ptr,
+        direction,
+        incoming_poster_bytes,
+        incoming_poster_len,
+        fallback_title_utf8,
+        fallback_subtitle_utf8,
+        duration_ms,
+        0.0,
+        0.0
+    );
 }

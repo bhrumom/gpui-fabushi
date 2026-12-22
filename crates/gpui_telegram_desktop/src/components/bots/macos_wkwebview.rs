@@ -116,6 +116,16 @@ unsafe extern "C" {
         webview_ptr: *mut c_void,
         role: i32,
     );
+    fn fabushi_scene_deck_predecode_poster(
+        deck_ptr: *mut c_void,
+        poster_bytes: *const u8,
+        poster_len: usize,
+    );
+    fn fabushi_scene_deck_set_interactive_drag(
+        deck_ptr: *mut c_void,
+        active_webview_ptr: *mut c_void,
+        offset_y: f64,
+    );
     fn fabushi_scene_deck_set_cover_state(
         deck_ptr: *mut c_void,
         poster_bytes: *const u8,
@@ -125,7 +135,7 @@ unsafe extern "C" {
         visible: i32,
     );
     fn fabushi_scene_deck_reveal_active_crossfade(deck_ptr: *mut c_void, duration_ms: u32);
-    fn fabushi_scene_deck_animate_swipe(
+    fn fabushi_scene_deck_animate_swipe_with_velocity(
         deck_ptr: *mut c_void,
         outgoing_webview_ptr: *mut c_void,
         incoming_webview_ptr: *mut c_void,
@@ -135,7 +145,9 @@ unsafe extern "C" {
         fallback_title_utf8: *const c_char,
         fallback_subtitle_utf8: *const c_char,
         duration_ms: u32,
-    );
+        initial_velocity_pt_per_s: f64,
+        start_drag_offset_y: f64,
+    ) -> u32;
 }
 
 #[repr(C)]
@@ -582,8 +594,12 @@ pub enum SceneSlotPresentation {
     /// and `firstResponder` strictly disabled and media left suspended.
     Prewarming,
     /// Hidden (`isHidden = YES`), zero alpha, far-back z-order (`zPosition = -20.0`),
-    /// non-interactive, and explicitly media-suspended (`force_set_media_suspended(true)`).
+    /// non-interactive, and media-suspended (`set_media_suspended(true)`).
     Parked,
+    /// Resident warm neighbor (`N + dir`) occluded behind opaque `Active` (`isHidden = NO`,
+    /// `alphaValue = 1.0`, `zPosition = -10.0`, `WKInactiveSchedulingPolicyThrottle`) so its
+    /// composited Metal `IOSurface` stays resident in GPU VRAM while JS `rAF` is frozen at 0% GPU.
+    WarmStandby,
 }
 
 /// Configuration for attaching an [`EmbeddedWkWebView`].
@@ -883,6 +899,20 @@ pub enum WkWebViewEvent {
     RecordedDomAction(RecordedDomEvent),
     PasskeyRefused(WkPasskeyRefusedEvent),
     BecameFirstResponder,
+}
+
+/// Zero-allocation native scroll/swipe gesture events emitted from `GPUIWKWebView::scrollWheel:`
+/// when browse-mode host scroll ownership is active (`SP-F07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSceneScrollEvent {
+    /// Live 1:1 finger-drag offset (hundredths of a logical point).
+    Drag { offset_y_x100: i32 },
+    /// Committed vertical swipe with gesture velocity (`pt/s * 100`) and starting drag offset (`pt * 100`).
+    SwipeCommit {
+        direction: i8,
+        velocity_x100: i32,
+        drag_offset_y_x100: i32,
+    },
 }
 
 fn normalize_sensitivity_text(raw: &str) -> (String, String) {
@@ -1393,12 +1423,44 @@ pub struct FappFastPathBinding {
     pub session_gen: u64,
 }
 
+static LAST_NATIVE_SCENE_SWIPE_COMMIT_AT: LazyLock<Mutex<Option<Instant>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn record_native_scene_swipe_commit(now: Instant) {
+    if let Ok(mut guard) = LAST_NATIVE_SCENE_SWIPE_COMMIT_AT.lock() {
+        *guard = Some(now);
+    }
+}
+
+fn is_within_native_scene_swipe_cooldown(now: Instant, cooldown_ms: u128) -> bool {
+    LAST_NATIVE_SCENE_SWIPE_COMMIT_AT
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .is_some_and(|last_commit| {
+            now.saturating_duration_since(last_commit).as_millis() < cooldown_ms
+        })
+}
+
+#[derive(Debug, Default)]
+pub struct NativeScrollGestureState {
+    pub accum_dy: f64,
+    pub last_event_at: Option<Instant>,
+    pub last_velocity_pt_per_s: f64,
+    pub ignore_momentum_tail: bool,
+    pub active_drag: bool,
+    pub last_drag_emitted_x100: i32,
+}
+
 pub struct SharedWebViewState {
     pub id: u64,
     pub alive: AtomicBool,
     pub is_miniapp_surface: bool,
     pub is_scene_slot: bool,
     pub scene_interactive: AtomicBool,
+    pub host_scroll_swipe_enabled: AtomicBool,
+    pub native_scroll_state: Mutex<NativeScrollGestureState>,
+    pub native_scroll_events: Mutex<VecDeque<NativeSceneScrollEvent>>,
     pub desired_media_suspended: AtomicBool,
     pub media_suspended_applied: AtomicBool,
     pub ai_controlling: AtomicBool,
@@ -1460,6 +1522,9 @@ impl SharedWebViewState {
             is_miniapp_surface,
             is_scene_slot: config.is_scene_slot,
             scene_interactive: AtomicBool::new(!config.is_scene_slot),
+            host_scroll_swipe_enabled: AtomicBool::new(false),
+            native_scroll_state: Mutex::new(NativeScrollGestureState::default()),
+            native_scroll_events: Mutex::new(VecDeque::new()),
             desired_media_suspended: AtomicBool::new(false),
             media_suspended_applied: AtomicBool::new(false),
             ai_controlling: AtomicBool::new(false),
@@ -1574,6 +1639,30 @@ impl SharedWebViewState {
                 self.wakeup_pending.store(false, Ordering::Release);
                 Vec::new()
             }
+        }
+    }
+
+    fn push_native_scroll_event(&self, ev: NativeSceneScrollEvent) {
+        let should_wake = if let Ok(mut q) = self.native_scroll_events.lock() {
+            if matches!(ev, NativeSceneScrollEvent::Drag { .. })
+                && matches!(q.back(), Some(NativeSceneScrollEvent::Drag { .. }))
+            {
+                let _ = q.pop_back();
+            }
+            q.push_back(ev);
+            !self.wakeup_pending.swap(true, Ordering::AcqRel)
+        } else {
+            !self.wakeup_pending.swap(true, Ordering::AcqRel)
+        };
+        if should_wake {
+            let _ = self.wakeup_tx.send(());
+        }
+    }
+
+    pub fn drain_native_scroll_events(&self) -> Vec<NativeSceneScrollEvent> {
+        match self.native_scroll_events.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
         }
     }
 
@@ -3077,6 +3166,194 @@ extern "C" fn gpui_wkwebview_perform_key_equivalent(
     }
 }
 
+extern "C" fn gpui_wkwebview_scroll_wheel(this: &Object, _cmd: Sel, event: *mut Object) {
+    unsafe {
+        if event.is_null() {
+            return;
+        }
+        let shared = get_shared_from_ivar(this);
+        let flags: usize = msg_send![event, modifierFlags];
+        let has_zoom_modifier = (flags & ((1usize << 20) | (1usize << 18))) != 0;
+        // Gate native swipe interception strictly on Browse mode (host_scroll_swipe_enabled).
+        // Explore mode, playable games, third-party hosted URLs, and Cmd/Ctrl zoom forward straight
+        // to super WKWebView::scrollWheel: so native wheel zoom & page scrolling stay 100% intact.
+        let intercept_browse_scroll = is_scene_interactive_ivar(this)
+            && !has_zoom_modifier
+            && shared.is_some_and(|s| {
+                s.alive.load(Ordering::Acquire)
+                    && s.is_scene_slot
+                    && s.scene_interactive.load(Ordering::Acquire)
+                    && s.host_scroll_swipe_enabled.load(Ordering::Acquire)
+                    && !s.popover_passthrough.load(Ordering::Acquire)
+            });
+        if !intercept_browse_scroll {
+            if let Some(wk_cls) = Class::get("WKWebView") {
+                let _: () = msg_send![super(this, wk_cls), scrollWheel: event];
+            }
+            return;
+        }
+        let Some(shared) = shared else {
+            return;
+        };
+
+        let phase: usize = msg_send![event, phase];
+        let momentum_phase: usize = msg_send![event, momentumPhase];
+        let has_precise: BOOL = msg_send![event, hasPreciseScrollingDeltas];
+        let raw_dy: f64 = msg_send![event, scrollingDeltaY];
+        let raw_dx: f64 = msg_send![event, scrollingDeltaX];
+        let now = Instant::now();
+
+        let Ok(mut st) = shared.native_scroll_state.lock() else {
+            return;
+        };
+
+        // Hardware NSEvent.momentumPhase filter: absorb all decaying macOS inertia tail events
+        // after a swipe commit so one flick NEVER double-jumps 2-4 slides.
+        if momentum_phase != 0 {
+            if momentum_phase == 8 || momentum_phase == 16 {
+                st.ignore_momentum_tail = false;
+                st.active_drag = false;
+                st.accum_dy = 0.0;
+            }
+            return;
+        }
+
+        // Trackpad touch phases: Began(1) | Stationary(2) | Changed(4) | Ended(8) | Cancelled(16) | MayBegin(32)
+        if phase == 1 || phase == 32 {
+            st.ignore_momentum_tail = false;
+            st.accum_dy = 0.0;
+            st.last_velocity_pt_per_s = 0.0;
+            st.active_drag = true;
+            st.last_drag_emitted_x100 = 0;
+            st.last_event_at = Some(now);
+            return;
+        }
+
+        if phase == 4 {
+            if !st.active_drag || st.ignore_momentum_tail {
+                return;
+            }
+            if !raw_dy.is_finite() || !raw_dx.is_finite() {
+                return;
+            }
+            if raw_dx.abs() > raw_dy.abs() * 1.25 && st.accum_dy.abs() < 12.0 {
+                return;
+            }
+            let dy = -raw_dy;
+            if let Some(prev) = st.last_event_at {
+                let dt = now.saturating_duration_since(prev).as_secs_f64().clamp(0.004, 0.1);
+                let inst_vel = dy / dt;
+                st.last_velocity_pt_per_s = st.last_velocity_pt_per_s * 0.45 + inst_vel * 0.55;
+            }
+            st.last_event_at = Some(now);
+            st.accum_dy += dy;
+
+            if st.accum_dy.abs() >= 48.0 {
+                let dir: i8 = if st.accum_dy > 0.0 { 1 } else { -1 };
+                let vel_x100 = (st.last_velocity_pt_per_s.clamp(-6000.0, 6000.0) * 100.0).round() as i32;
+                let drag_x100 = (st.accum_dy.clamp(-400.0, 400.0) * 100.0).round() as i32;
+                st.ignore_momentum_tail = true;
+                st.active_drag = false;
+                st.accum_dy = 0.0;
+                st.last_drag_emitted_x100 = 0;
+                drop(st);
+                record_native_scene_swipe_commit(now);
+                shared.push_native_scroll_event(NativeSceneScrollEvent::SwipeCommit {
+                    direction: dir,
+                    velocity_x100: vel_x100,
+                    drag_offset_y_x100: drag_x100,
+                });
+                return;
+            }
+
+            let drag_x100 = (st.accum_dy.clamp(-160.0, 160.0) * 100.0).round() as i32;
+            if (drag_x100 - st.last_drag_emitted_x100).abs() >= 150 {
+                st.last_drag_emitted_x100 = drag_x100;
+                drop(st);
+                shared.push_native_scroll_event(NativeSceneScrollEvent::Drag {
+                    offset_y_x100: drag_x100,
+                });
+            }
+            return;
+        }
+
+        if phase == 8 || phase == 16 {
+            let was_active = st.active_drag;
+            let accum = st.accum_dy;
+            let vel = st.last_velocity_pt_per_s;
+            let ignored = st.ignore_momentum_tail;
+            st.active_drag = false;
+            st.accum_dy = 0.0;
+            st.last_drag_emitted_x100 = 0;
+            if was_active
+                && phase == 8
+                && !ignored
+                && (accum.abs() >= 32.0 || (accum.abs() >= 14.0 && vel.abs() >= 420.0))
+            {
+                let dir: i8 = if accum > 0.0 || (accum == 0.0 && vel > 0.0) {
+                    1
+                } else {
+                    -1
+                };
+                let vel_x100 = (vel.clamp(-6000.0, 6000.0) * 100.0).round() as i32;
+                let drag_x100 = (accum.clamp(-400.0, 400.0) * 100.0).round() as i32;
+                st.ignore_momentum_tail = true;
+                drop(st);
+                record_native_scene_swipe_commit(now);
+                shared.push_native_scroll_event(NativeSceneScrollEvent::SwipeCommit {
+                    direction: dir,
+                    velocity_x100: vel_x100,
+                    drag_offset_y_x100: drag_x100,
+                });
+            } else if was_active {
+                drop(st);
+                shared.push_native_scroll_event(NativeSceneScrollEvent::Drag { offset_y_x100: 0 });
+            }
+            return;
+        }
+
+        // Discrete mouse wheel (`phase == 0 && momentum_phase == 0`):
+        if phase == 0 {
+            if !raw_dy.is_finite() || raw_dy.abs() < 0.05 {
+                return;
+            }
+            if raw_dx.is_finite() && raw_dx.abs() > raw_dy.abs() * 1.25 {
+                return;
+            }
+            let dy = if has_precise != NO {
+                -raw_dy
+            } else {
+                -raw_dy * 42.0
+            };
+            if let Some(prev) = st.last_event_at
+                && now.saturating_duration_since(prev).as_millis() >= 150
+            {
+                st.accum_dy = 0.0;
+            }
+            st.last_event_at = Some(now);
+            if is_within_native_scene_swipe_cooldown(now, 220) {
+                return;
+            }
+            if st.accum_dy != 0.0 && st.accum_dy.signum() != dy.signum() {
+                st.accum_dy = 0.0;
+            }
+            st.accum_dy += dy;
+            if st.accum_dy.abs() >= 40.0 {
+                let dir: i8 = if st.accum_dy > 0.0 { 1 } else { -1 };
+                let vel_x100 = i32::from(dir) * 90_000;
+                st.accum_dy = 0.0;
+                drop(st);
+                record_native_scene_swipe_commit(now);
+                shared.push_native_scroll_event(NativeSceneScrollEvent::SwipeCommit {
+                    direction: dir,
+                    velocity_x100: vel_x100,
+                    drag_offset_y_x100: 0,
+                });
+            }
+        }
+    }
+}
+
 extern "C" fn gpui_wkwebview_dealloc(this: &mut Object, _cmd: Sel) {
     unsafe {
         let ptr: *mut c_void = *this.get_ivar(SHARED_IVAR_NAME);
@@ -3133,6 +3410,10 @@ fn get_or_register_wkwebview_class() -> Option<&'static Class> {
                 sel!(performKeyEquivalent:),
                 gpui_wkwebview_perform_key_equivalent
                     as extern "C" fn(&Object, Sel, *mut Object) -> BOOL,
+            );
+            decl.add_method(
+                sel!(scrollWheel:),
+                gpui_wkwebview_scroll_wheel as extern "C" fn(&Object, Sel, *mut Object),
             );
             decl.add_method(
                 sel!(dealloc),
@@ -8241,6 +8522,23 @@ impl EmbeddedWkWebView {
         }
     }
 
+    /// Toggles native `GPUIWKWebView::scrollWheel:` browse-mode swipe interception.
+    /// Enabled ONLY for active non-hosted, non-game scenes in `Browse` / `passive_cinema` mode.
+    pub fn set_host_scroll_swipe_enabled(&self, enabled: bool) {
+        let prev = self
+            .shared
+            .host_scroll_swipe_enabled
+            .swap(enabled, Ordering::AcqRel);
+        if prev != enabled && !enabled {
+            if let Ok(mut st) = self.shared.native_scroll_state.lock() {
+                st.accum_dy = 0.0;
+                st.active_drag = false;
+                st.ignore_momentum_tail = false;
+                st.last_drag_emitted_x100 = 0;
+            }
+        }
+    }
+
     /// Synchronizes Rust-side interactivity, responder, media, and cached layer state when a
     /// [`MacSceneDeck`] transitions this slot's presentation on the Objective-C layer tree.
     fn sync_rust_state_for_deck_role(
@@ -8251,6 +8549,8 @@ impl EmbeddedWkWebView {
         if let Some((w, h)) = deck_size {
             self.last_frame.set(Some((0.0, 0.0, w, h)));
         }
+        let was_active_or_fr = self.last_scene_presentation.get() == Some(SceneSlotPresentation::Active)
+            || self.shared.allow_first_responder.load(Ordering::Acquire);
         match presentation {
             SceneSlotPresentation::Active => {
                 self.set_scene_interactive_flag(true);
@@ -8273,7 +8573,9 @@ impl EmbeddedWkWebView {
                     .keyboard_focus_granted
                     .store(false, Ordering::Release);
                 self.clear_became_first_responder();
-                self.restore_parent_first_responder();
+                if was_active_or_fr {
+                    self.restore_parent_first_responder();
+                }
                 self.is_hidden.set(true);
                 self.appkit_hidden.set(false);
                 self.last_alpha.set(Some(1.0));
@@ -8281,6 +8583,28 @@ impl EmbeddedWkWebView {
                 self.last_layer_opaque.set(Some(true));
                 self.last_draws_async.set(Some(false));
                 self.last_inactive_policy.set(Some(2));
+            }
+            SceneSlotPresentation::WarmStandby => {
+                self.set_scene_interactive_flag(false);
+                self.shared.ignore_hit_test.store(true, Ordering::Release);
+                self.shared
+                    .allow_first_responder
+                    .store(false, Ordering::Release);
+                self.shared
+                    .keyboard_focus_granted
+                    .store(false, Ordering::Release);
+                self.clear_became_first_responder();
+                if was_active_or_fr {
+                    self.restore_parent_first_responder();
+                }
+                self.is_hidden.set(true);
+                self.appkit_hidden.set(false);
+                self.last_alpha.set(Some(1.0));
+                self.last_z_position.set(Some(-10.0));
+                self.last_layer_opaque.set(Some(true));
+                self.last_draws_async.set(Some(false));
+                self.last_inactive_policy.set(Some(1));
+                self.set_media_suspended(true);
             }
             SceneSlotPresentation::Parked => {
                 self.set_scene_interactive_flag(false);
@@ -8292,7 +8616,9 @@ impl EmbeddedWkWebView {
                     .keyboard_focus_granted
                     .store(false, Ordering::Release);
                 self.clear_became_first_responder();
-                self.restore_parent_first_responder();
+                if was_active_or_fr {
+                    self.restore_parent_first_responder();
+                }
                 self.is_hidden.set(true);
                 self.appkit_hidden.set(true);
                 self.last_alpha.set(Some(0.0));
@@ -8300,7 +8626,7 @@ impl EmbeddedWkWebView {
                 self.last_layer_opaque.set(Some(false));
                 self.last_draws_async.set(Some(false));
                 self.last_inactive_policy.set(Some(0));
-                self.force_set_media_suspended(true);
+                self.set_media_suspended(true);
             }
         }
         self.last_scene_presentation.set(Some(presentation));
@@ -8310,6 +8636,8 @@ impl EmbeddedWkWebView {
     /// visibility / interactivity updates (zero `addSubview:` / `removeFromSuperview` churn).
     /// Caller MUST invoke inside [`with_disabled_ca_actions`] with non-null `self.webview`.
     fn apply_scene_presentation_inner(&self, presentation: SceneSlotPresentation) {
+        let was_active_or_fr = self.last_scene_presentation.get() == Some(SceneSlotPresentation::Active)
+            || self.shared.allow_first_responder.load(Ordering::Acquire);
         match presentation {
             SceneSlotPresentation::Active => {
                 self.apply_inactive_scheduling_policy(2);
@@ -8329,7 +8657,7 @@ impl EmbeddedWkWebView {
                     }
                 }
                 // zPosition 0.0 + opaque = YES + drawsAsynchronously = NO orders Active strictly
-                // above Prewarming (-10.0) and Parked (-20.0) with WindowServer occlusion culling.
+                // above Prewarming/WarmStandby (-10.0) and Parked (-20.0) with occlusion culling.
                 self.apply_scene_layer_properties(0.0, true, false);
             }
             SceneSlotPresentation::Prewarming => {
@@ -8343,7 +8671,9 @@ impl EmbeddedWkWebView {
                     .keyboard_focus_granted
                     .store(false, Ordering::Release);
                 self.clear_became_first_responder();
-                self.restore_parent_first_responder();
+                if was_active_or_fr {
+                    self.restore_parent_first_responder();
+                }
                 self.is_hidden.set(true);
                 unsafe {
                     // Keep AppKit `isHidden == NO` so macOS `DisplayRefreshMonitor` continues
@@ -8363,6 +8693,36 @@ impl EmbeddedWkWebView {
                 self.apply_scene_layer_properties(-10.0, self.in_scene_deck.get(), false);
                 // Intentionally do NOT unsuspend media during Prewarming.
             }
+            SceneSlotPresentation::WarmStandby => {
+                self.set_scene_interactive_flag(false);
+                self.shared.ignore_hit_test.store(true, Ordering::Release);
+                self.shared
+                    .allow_first_responder
+                    .store(false, Ordering::Release);
+                self.shared
+                    .keyboard_focus_granted
+                    .store(false, Ordering::Release);
+                self.clear_became_first_responder();
+                if was_active_or_fr {
+                    self.restore_parent_first_responder();
+                }
+                self.is_hidden.set(true);
+                unsafe {
+                    if self.appkit_hidden.get() {
+                        let flag: BOOL = NO;
+                        let _: () = msg_send![self.webview, setHidden: flag];
+                        self.appkit_hidden.set(false);
+                    }
+                    let alpha: f64 = if self.in_scene_deck.get() { 1.0 } else { 0.001 };
+                    if self.last_alpha.get() != Some(alpha) {
+                        let _: () = msg_send![self.webview, setAlphaValue: alpha];
+                        self.last_alpha.set(Some(alpha));
+                    }
+                }
+                self.apply_scene_layer_properties(-10.0, self.in_scene_deck.get(), false);
+                self.apply_inactive_scheduling_policy(1);
+                self.set_media_suspended(true);
+            }
             SceneSlotPresentation::Parked => {
                 self.set_scene_interactive_flag(false);
                 self.shared.ignore_hit_test.store(true, Ordering::Release);
@@ -8373,7 +8733,9 @@ impl EmbeddedWkWebView {
                     .keyboard_focus_granted
                     .store(false, Ordering::Release);
                 self.clear_became_first_responder();
-                self.restore_parent_first_responder();
+                if was_active_or_fr {
+                    self.restore_parent_first_responder();
+                }
                 self.is_hidden.set(true);
                 unsafe {
                     if !self.appkit_hidden.get() {
@@ -8389,7 +8751,7 @@ impl EmbeddedWkWebView {
                 }
                 self.apply_scene_layer_properties(-20.0, false, false);
                 self.apply_inactive_scheduling_policy(0);
-                self.force_set_media_suspended(true);
+                self.set_media_suspended(true);
             }
         }
         self.last_scene_presentation.set(Some(presentation));
@@ -8896,6 +9258,10 @@ impl EmbeddedWkWebView {
         self.shared.drain_queued_events()
     }
 
+    pub fn drain_native_scroll_events(&self) -> Vec<NativeSceneScrollEvent> {
+        self.shared.drain_native_scroll_events()
+    }
+
     pub fn set_session_sandbox(&self, sandbox: Option<Arc<SessionSandbox>>) {
         *self.shared.session_sandbox.write() = sandbox;
     }
@@ -9118,6 +9484,7 @@ const fn scene_slot_presentation_role_code(pres: SceneSlotPresentation) -> i32 {
         SceneSlotPresentation::Active => 0,
         SceneSlotPresentation::Prewarming => 1,
         SceneSlotPresentation::Parked => 2,
+        SceneSlotPresentation::WarmStandby => 3,
     }
 }
 
@@ -9125,9 +9492,10 @@ const fn scene_slot_presentation_role_code(pres: SceneSlotPresentation) -> i32 {
 /// (`FabushiSceneDeckView` in `native/macos_scene_deck.m`).
 ///
 /// Hosts pooled Swipe Feed `WKWebView` slots inside a single opaque `masksToBounds = YES`
-/// container so prewarming slots stay occluded without `alpha = 0.001` translucency over
-/// GPUI's `CAMetalLayer`, cold-boot covers crossfade in hardware, and slide switches glide
-/// at locked 120Hz via WindowServer `CASpringAnimation` with zero GPUI `cx.notify()` churn.
+/// container so prewarming/warm-standby slots stay occluded without `alpha = 0.001` translucency
+/// over GPUI's `CAMetalLayer`, cold-boot covers crossfade in hardware using off-thread pre-decoded
+/// `CGImageRef`s, and slide switches glide at locked 120Hz via WindowServer `CASpringAnimation`
+/// with zero GPUI `cx.notify()` churn.
 pub struct MacSceneDeck {
     deck_ptr: *mut c_void,
     parent_ns_view: *mut Object,
@@ -9135,7 +9503,7 @@ pub struct MacSceneDeck {
 }
 
 impl MacSceneDeck {
-    /// Tuned 120Hz ProMotion TikTok vertical swipe spring duration (`195 ms`, `stiffness = 460`, `damping = 40`).
+    /// Tuned 120Hz ProMotion TikTok vertical swipe spring minimum duration (`195 ms`).
     pub const DEFAULT_SWIPE_DURATION_MS: u32 = 195;
 
     /// Attaches a new hardware-clipped `FabushiSceneDeckView` below any `bot_dock_overlay`
@@ -9194,10 +9562,14 @@ impl MacSceneDeck {
         wv.sync_rust_state_for_deck_role(SceneSlotPresentation::Parked, self.deck_size.get());
     }
 
-    /// Transitions a pooled scene `WKWebView` between `Active`, `Prewarming`, and `Parked`
-    /// inside an atomic `CATransaction` while keeping Rust interactivity/snapshot state in sync.
+    /// Transitions a pooled scene `WKWebView` between `Active`, `Prewarming`, `WarmStandby`, and
+    /// `Parked` inside an atomic `CATransaction` while keeping Rust interactivity/snapshot state
+    /// in sync. Repeated calls with the identical presentation are an O(1) no-op (zero FFI/CATransaction).
     pub fn set_slot_presentation(&self, wv: &EmbeddedWkWebView, pres: SceneSlotPresentation) {
         if self.deck_ptr.is_null() || wv.webview.is_null() {
+            return;
+        }
+        if wv.in_scene_deck.get() && wv.last_scene_presentation.get() == Some(pres) {
             return;
         }
         unsafe {
@@ -9209,6 +9581,33 @@ impl MacSceneDeck {
         }
         wv.in_scene_deck.set(true);
         wv.sync_rust_state_for_deck_role(pres, self.deck_size.get());
+    }
+
+    /// Warms `FabushiSceneDeckView`'s off-thread `NSCache` of decoded `CGImageRef`s ahead of swipe.
+    pub fn predecode_poster(&self, poster_bytes: &[u8]) {
+        if self.deck_ptr.is_null() || poster_bytes.is_empty() {
+            return;
+        }
+        unsafe {
+            fabushi_scene_deck_predecode_poster(
+                self.deck_ptr,
+                poster_bytes.as_ptr(),
+                poster_bytes.len(),
+            );
+        }
+    }
+
+    /// Applies 1:1 rubber-banded interactive finger drag translation to the active deck layer.
+    pub fn set_interactive_drag(&self, active: Option<&EmbeddedWkWebView>, offset_y: f64) {
+        if self.deck_ptr.is_null() {
+            return;
+        }
+        let active_ptr = active
+            .filter(|w| !w.webview.is_null())
+            .map_or(ptr::null_mut(), |w| w.webview as *mut c_void);
+        unsafe {
+            fabushi_scene_deck_set_interactive_drag(self.deck_ptr, active_ptr, offset_y);
+        }
     }
 
     /// Configures the native opaque `coverLayer` (z = 10) for cold-boot poster or loading card
@@ -9254,10 +9653,10 @@ impl MacSceneDeck {
         }
     }
 
-    /// Executes a hardware 120Hz WindowServer `CASpringAnimation` vertical slide swap between
-    /// `outgoing` and `incoming` (live warm `WKWebView` or cold poster/loading `coverLayer`).
+    /// Executes a velocity-seeded hardware 120Hz WindowServer `CASpringAnimation` vertical slide
+    /// swap at true `settlingDuration`, returning the exact CoreAnimation settle time in ms.
     #[allow(clippy::too_many_arguments)]
-    pub fn animate_swipe(
+    pub fn animate_swipe_with_velocity(
         &self,
         outgoing: Option<&EmbeddedWkWebView>,
         incoming: Option<&EmbeddedWkWebView>,
@@ -9266,9 +9665,11 @@ impl MacSceneDeck {
         fallback_title: Option<&str>,
         fallback_subtitle: Option<&str>,
         duration_ms: u32,
-    ) {
+        initial_velocity_pt_per_s: f64,
+        start_drag_offset_y: f64,
+    ) -> u32 {
         if self.deck_ptr.is_null() {
-            return;
+            return 0;
         }
         let out_ptr = outgoing
             .filter(|w| !w.webview.is_null())
@@ -9282,9 +9683,13 @@ impl MacSceneDeck {
             // Immediately mute and disable hit-testing/focus on the outgoing view while
             // WindowServer glides its backing layer off-screen and parks it on completion.
             out_wv.sync_rust_state_for_deck_role(SceneSlotPresentation::Parked, deck_size);
+            // ObjC animates `out_wv` off-screen asynchronously; clear cached presentation so any
+            // mid-flight occlusion/recycle/reclaim NEVER skips `fabushi_scene_deck_set_slot_presentation`.
+            out_wv.last_scene_presentation.set(None);
         }
         if let Some(in_wv) = incoming.filter(|w| !w.webview.is_null()) {
             in_wv.sync_rust_state_for_deck_role(SceneSlotPresentation::Active, deck_size);
+            in_wv.last_scene_presentation.set(None);
         }
 
         let (poster_ptr, poster_len) = match incoming_poster_jpeg.filter(|b| !b.is_empty()) {
@@ -9302,7 +9707,7 @@ impl MacSceneDeck {
         };
 
         unsafe {
-            fabushi_scene_deck_animate_swipe(
+            fabushi_scene_deck_animate_swipe_with_velocity(
                 self.deck_ptr,
                 out_ptr,
                 in_ptr,
@@ -9312,8 +9717,36 @@ impl MacSceneDeck {
                 title_ptr,
                 subtitle_ptr,
                 effective_duration_ms,
-            );
+                initial_velocity_pt_per_s,
+                start_drag_offset_y,
+            )
         }
+    }
+
+    /// Executes a hardware 120Hz WindowServer `CASpringAnimation` vertical slide swap between
+    /// `outgoing` and `incoming` (live warm `WKWebView` or cold poster/loading `coverLayer`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn animate_swipe(
+        &self,
+        outgoing: Option<&EmbeddedWkWebView>,
+        incoming: Option<&EmbeddedWkWebView>,
+        direction: i8,
+        incoming_poster_jpeg: Option<&[u8]>,
+        fallback_title: Option<&str>,
+        fallback_subtitle: Option<&str>,
+        duration_ms: u32,
+    ) {
+        let _ = self.animate_swipe_with_velocity(
+            outgoing,
+            incoming,
+            direction,
+            incoming_poster_jpeg,
+            fallback_title,
+            fallback_subtitle,
+            duration_ms,
+            0.0,
+            0.0,
+        );
     }
 
     /// Detaches and releases the native `FabushiSceneDeckView` safely (idempotent).
@@ -13721,9 +14154,11 @@ mod tests {
 
         assert_ne!(SceneSlotPresentation::Active, SceneSlotPresentation::Prewarming);
         assert_ne!(SceneSlotPresentation::Prewarming, SceneSlotPresentation::Parked);
+        assert_ne!(SceneSlotPresentation::WarmStandby, SceneSlotPresentation::Parked);
         assert_eq!(scene_slot_presentation_role_code(SceneSlotPresentation::Active), 0);
         assert_eq!(scene_slot_presentation_role_code(SceneSlotPresentation::Prewarming), 1);
         assert_eq!(scene_slot_presentation_role_code(SceneSlotPresentation::Parked), 2);
+        assert_eq!(scene_slot_presentation_role_code(SceneSlotPresentation::WarmStandby), 3);
     }
 
     #[test]

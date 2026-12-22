@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::fapp_serve_helpers::SceneRuntimeCapability;
 use super::runtime_html::SceneInteractionMode;
-use super::tour_bridge_js::SCENE_HOST_BRIDGE_BODY;
+use super::tour_bridge_js::scene_host_bridge_body;
 use super::tour_bridge_shim_js::runtime_preload_shim_with_governor;
 
 /// Adaptive `window.devicePixelRatio` & WebGL2 Governor budget injected before WebGL/Canvas boot.
@@ -67,6 +67,37 @@ pub fn scene_set_muted_js(muted: bool) -> String {
     format!(
         "try{{var h=window.__FABUSHI_SCENE_HOST__;if(h&&typeof h.setMuted==='function'){{h.setMuted({muted_lit});}}else{{window.__FABUSHI_CMD_QUEUE__=window.__FABUSHI_CMD_QUEUE__||[];window.__FABUSHI_CMD_QUEUE__.push({{method:'setMuted',args:[{muted_lit}]}});}}}}catch(_){{}}"
     )
+}
+
+/// Queue-safe JS snippet clearing the preload flag so a mid-prewarm promoted slot never
+/// self-suspends upon emitting `FirstFrameReady` (`SP-F05`).
+pub fn scene_clear_preload_flag_js() -> &'static str {
+    "try{var h=window.__FABUSHI_SCENE_HOST__;if(h&&typeof h.clearPreloadFlag==='function'){h.clearPreloadFlag();}else{window.__FABUSHI_CMD_QUEUE__=window.__FABUSHI_CMD_QUEUE__||[];window.__FABUSHI_CMD_QUEUE__.push({method:'clearPreloadFlag',args:[]});}}catch(_){}"
+}
+
+/// Queue-safe JS snippet toggling host-owned scroll so wheel/touch gestures pass through cleanly.
+pub fn scene_set_host_scroll_ownership_js(owned: bool) -> &'static str {
+    if owned {
+        "try{var h=window.__FABUSHI_SCENE_HOST__;if(h&&typeof h.setHostScrollOwnership==='function'){h.setHostScrollOwnership(true);}else{window.__FABUSHI_CMD_QUEUE__=window.__FABUSHI_CMD_QUEUE__||[];window.__FABUSHI_CMD_QUEUE__.push({method:'setHostScrollOwnership',args:[true]});}}catch(_){}"
+    } else {
+        "try{var h=window.__FABUSHI_SCENE_HOST__;if(h&&typeof h.setHostScrollOwnership==='function'){h.setHostScrollOwnership(false);}else{window.__FABUSHI_CMD_QUEUE__=window.__FABUSHI_CMD_QUEUE__||[];window.__FABUSHI_CMD_QUEUE__.push({method:'setHostScrollOwnership',args:[false]});}}catch(_){}"
+    }
+}
+
+/// Queue-safe JS snippet arming a swipe-lock deadline (`ms`, relative or epoch) to prevent double swipes.
+pub fn scene_set_swipe_lock_until_js(ms: u64) -> String {
+    format!(
+        "try{{var h=window.__FABUSHI_SCENE_HOST__;if(h&&typeof h.setSwipeLockUntil==='function'){{h.setSwipeLockUntil({ms});}}else{{window.__FABUSHI_CMD_QUEUE__=window.__FABUSHI_CMD_QUEUE__||[];window.__FABUSHI_CMD_QUEUE__.push({{method:'setSwipeLockUntil',args:[{ms}]}});}}}}catch(_){{}}"
+    )
+}
+
+/// Queue-safe JS snippet marking intentional WebView eviction so `webglcontextlost` suppresses error telemetry.
+pub fn scene_set_evicting_js(evicting: bool) -> &'static str {
+    if evicting {
+        "try{var h=window.__FABUSHI_SCENE_HOST__;if(h&&typeof h.setEvicting==='function'){h.setEvicting(true);}else{window.__FABUSHI_CMD_QUEUE__=window.__FABUSHI_CMD_QUEUE__||[];window.__FABUSHI_CMD_QUEUE__.push({method:'setEvicting',args:[true]});}}catch(_){}"
+    } else {
+        "try{var h=window.__FABUSHI_SCENE_HOST__;if(h&&typeof h.setEvicting==='function'){h.setEvicting(false);}else{window.__FABUSHI_CMD_QUEUE__=window.__FABUSHI_CMD_QUEUE__||[];window.__FABUSHI_CMD_QUEUE__.push({method:'setEvicting',args:[false]});}}catch(_){}"
+    }
 }
 
 /// Typed host-to-stage control commands dispatched to `window.__FABUSHI_SCENE_HOST__`.
@@ -194,18 +225,20 @@ pub fn build_runtime_preload_shim_script_with_aot(
     if !initial_muted && dpr_mode == SceneDprMode::Auto && !preload && aot.is_none() {
         return body.to_string();
     }
-    let cfg = match aot {
-        Some(aot_cfg) => json!({
-            "muted": initial_muted,
-            "dprMode": dpr_mode.as_str(),
-            "preload": preload,
-            "aot": aot_cfg,
-        }),
-        None => json!({
-            "muted": initial_muted,
-            "dprMode": dpr_mode.as_str(),
-            "preload": preload,
-        }),
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ShimCfg<'a> {
+        muted: bool,
+        dpr_mode: &'a str,
+        preload: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aot: Option<&'a super::scene_profiler::AotGovernorConfig>,
+    }
+    let cfg = ShimCfg {
+        muted: initial_muted,
+        dpr_mode: dpr_mode.as_str(),
+        preload,
+        aot,
     };
     let cfg_json = to_script_safe_json(&cfg, "{}");
     let mut out = String::with_capacity(body.len() + cfg_json.len() + 48);
@@ -232,11 +265,12 @@ pub fn build_scene_host_bridge_script(cfg: &SceneHostBridgeConfig<'_>) -> String
         "capability": cfg.capability.as_str(),
     });
     let cfg_json = to_script_safe_json(&payload, "{}");
-    let mut out = String::with_capacity(SCENE_HOST_BRIDGE_BODY.len() + cfg_json.len() + 52);
+    let body = scene_host_bridge_body();
+    let mut out = String::with_capacity(body.len() + cfg_json.len() + 52);
     out.push_str("<script>window.__FABUSHI_BRIDGE_CFG__=");
     out.push_str(&cfg_json);
     out.push_str(";</script>\n");
-    out.push_str(SCENE_HOST_BRIDGE_BODY);
+    out.push_str(body);
     out
 }
 

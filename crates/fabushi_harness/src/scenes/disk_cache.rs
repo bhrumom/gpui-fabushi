@@ -8,23 +8,22 @@
 //!   disk persistence completes in the background
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::Bytes;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 
 use crate::apps::package::sha256_hex;
 use crate::atomic_io::write_file_atomic;
 use crate::brand::BrandConfigPaths;
 
-use super::runtime_html::{is_patchable_session_token, patch_token_offsets_in_place};
+pub(super) use super::prepared_disk_cache::PreparedDiskCache;
+use super::prepared_disk_cache::{ring_sha256_hex, verify_ring_sha256_ct};
 
 /// Default hard total size cap for the persistent scene disk cache (`256 MiB`).
 pub const DEFAULT_SCENE_DISK_CACHE_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -184,6 +183,20 @@ impl SceneDiskCache {
             .map_err(|e| format!("scene disk cache lookup join error: {e}"))?
     }
 
+    /// Looks up the most recently accessed cached entry for `app_id` (matching optional `rel_path`)
+    /// without requiring a known version string (used by background neighbor pre-hydration).
+    pub async fn get_latest_by_app_id(
+        &self, app_id: String, rel_path: Option<String>,
+    ) -> Result<Option<SceneDiskCacheEntry>, String> {
+        if let Some(hit) = self.check_pending_latest_by_app_id(&app_id, rel_path.as_deref()) {
+            return Ok(Some(hit));
+        }
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.get_latest_by_app_id_sync(&app_id, rel_path.as_deref()))
+            .await
+            .map_err(|e| format!("scene disk cache latest lookup join error: {e}"))?
+    }
+
     pub async fn put(
         &self, key: SceneDiskCacheKey, bytes: Vec<u8>, etag: Option<String>,
         content_type: Option<String>, rel_path: Option<String>,
@@ -216,31 +229,86 @@ impl SceneDiskCache {
         {
             return;
         }
+        let sha256 = ring_sha256_hex(&bytes);
+        self.put_writeback_inner(
+            key,
+            Arc::new(bytes),
+            sha256,
+            etag,
+            content_type,
+            rel_path,
+            verified_policy_tag,
+        );
+    }
+
+    /// Zero-rehash, zero-buffer-clone variant of [`Self::put_writeback_verified`] accepting an
+    /// unforgeable [`crate::apps::package::PreHashedFappBytes`] proof.
+    pub fn put_writeback_prehashed(
+        &self,
+        key: SceneDiskCacheKey,
+        prehashed: &crate::apps::package::PreHashedFappBytes,
+        etag: Option<String>,
+        content_type: Option<String>,
+        rel_path: Option<String>,
+        verified_policy_tag: Option<String>,
+    ) {
+        self.put_writeback_inner(
+            key,
+            prehashed.shared_bytes(),
+            prehashed.sha256().to_string(),
+            etag,
+            content_type,
+            rel_path,
+            verified_policy_tag,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_writeback_inner(
+        &self, key: SceneDiskCacheKey, bytes: Arc<Vec<u8>>, verified_sha256: String,
+        etag: Option<String>, content_type: Option<String>, rel_path: Option<String>,
+        verified_policy_tag: Option<String>,
+    ) {
+        if key.app_id.trim().is_empty() || key.version.trim().is_empty()
+            || bytes.is_empty() || bytes.len() > MAX_SCENE_DISK_CACHE_ENTRY_BYTES
+            || bytes.len() as u64 > self.inner.max_bytes
+        {
+            return;
+        }
+        let clean_sha = verified_sha256.trim().to_ascii_lowercase();
+        let sha256 = if clean_sha.len() == 64 && clean_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            clean_sha
+        } else {
+            ring_sha256_hex(&bytes)
+        };
         let storage_hash = key.storage_hash();
         let access_ms = self.next_access_ms();
         let clean_tag = verified_policy_tag.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let meta = SceneDiskCacheMeta {
             app_id: key.app_id.clone(), version: key.version.clone(), validator: key.validator.clone(),
-            sha256: ring_sha256_hex(&bytes),
+            sha256: sha256.clone(),
             etag: etag.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             content_type: content_type.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             rel_path: rel_path.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             verified_policy_tag: clean_tag.clone(),
             size_bytes: bytes.len() as u64, last_accessed_ms: access_ms,
         };
-        let shared = Arc::new(bytes);
         self.inner.pending_writes.write().insert(
             storage_hash.clone(),
-            PendingWriteEntry { meta, bytes: Arc::clone(&shared) },
+            PendingWriteEntry { meta, bytes: Arc::clone(&bytes) },
         );
         let this = self.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                let _ = this.put_sync_inner(&key, &shared, etag, content_type, rel_path, clean_tag);
+                let _ = this.put_sync_inner_with_sha(
+                    &key, &bytes, Some(sha256), etag, content_type, rel_path, clean_tag,
+                );
                 this.clear_pending_if_matching(&storage_hash, access_ms);
             });
         } else {
-            let _ = this.put_sync_inner(&key, &shared, etag, content_type, rel_path, clean_tag);
+            let _ = this.put_sync_inner_with_sha(
+                &key, &bytes, Some(sha256), etag, content_type, rel_path, clean_tag,
+            );
             this.clear_pending_if_matching(&storage_hash, access_ms);
         }
     }
@@ -301,6 +369,16 @@ impl SceneDiskCache {
         if clean_app.is_empty() || clean_ver.is_empty() { return None; }
         self.inner.pending_writes.read().values()
             .filter(|e| e.meta.app_id.eq_ignore_ascii_case(&clean_app) && e.meta.version == clean_ver && e.meta.rel_path.as_deref() == clean_rel)
+            .max_by_key(|e| e.meta.last_accessed_ms)
+            .map(PendingWriteEntry::clone_entry)
+    }
+
+    fn check_pending_latest_by_app_id(&self, app_id: &str, rel_path: Option<&str>) -> Option<SceneDiskCacheEntry> {
+        let clean_app = app_id.trim().to_ascii_lowercase();
+        let clean_rel = rel_path.map(str::trim).filter(|s| !s.is_empty());
+        if clean_app.is_empty() { return None; }
+        self.inner.pending_writes.read().values()
+            .filter(|e| e.meta.app_id.eq_ignore_ascii_case(&clean_app) && e.meta.rel_path.as_deref() == clean_rel)
             .max_by_key(|e| e.meta.last_accessed_ms)
             .map(PendingWriteEntry::clone_entry)
     }
@@ -419,16 +497,35 @@ impl SceneDiskCache {
         self.read_verified_blob_zero_fsync(&hash, meta)
     }
 
+    fn get_latest_by_app_id_sync(
+        &self, app_id: &str, rel_path: Option<&str>,
+    ) -> Result<Option<SceneDiskCacheEntry>, String> {
+        let clean_app = app_id.trim().to_ascii_lowercase();
+        let clean_rel = rel_path.map(str::trim).filter(|s| !s.is_empty());
+        if clean_app.is_empty() { return Ok(None); }
+        if let Some(hit) = self.check_pending_latest_by_app_id(&clean_app, clean_rel) { return Ok(Some(hit)); }
+        self.ensure_index_loaded();
+        let best = self.inner.index_mem.read().as_ref().and_then(|idx| {
+            idx.entries.iter()
+                .filter(|(_, m)| m.app_id.eq_ignore_ascii_case(&clean_app) && m.rel_path.as_deref() == clean_rel)
+                .max_by_key(|(_, m)| m.last_accessed_ms)
+                .map(|(k, m)| (k.clone(), m.clone()))
+        });
+        let Some((hash, meta)) = best else { return Ok(None); };
+        self.read_verified_blob_zero_fsync(&hash, meta)
+    }
+
     fn put_sync(
         &self, key: &SceneDiskCacheKey, bytes: &[u8], etag: Option<String>,
         content_type: Option<String>, rel_path: Option<String>,
     ) -> Result<SceneDiskCacheMeta, String> {
-        self.put_sync_inner(key, bytes, etag, content_type, rel_path, None)
+        self.put_sync_inner_with_sha(key, bytes, None, etag, content_type, rel_path, None)
     }
 
-    fn put_sync_inner(
-        &self, key: &SceneDiskCacheKey, bytes: &[u8], etag: Option<String>,
-        content_type: Option<String>, rel_path: Option<String>,
+    #[allow(clippy::too_many_arguments)]
+    fn put_sync_inner_with_sha(
+        &self, key: &SceneDiskCacheKey, bytes: &[u8], precomputed_sha256: Option<String>,
+        etag: Option<String>, content_type: Option<String>, rel_path: Option<String>,
         verified_policy_tag: Option<String>,
     ) -> Result<SceneDiskCacheMeta, String> {
         if key.app_id.trim().is_empty() || key.version.trim().is_empty() {
@@ -442,7 +539,9 @@ impl SceneDiskCache {
             return Err(format!("scene disk cache payload ({size_bytes} bytes) exceeds cache budget ({} bytes)", self.inner.max_bytes));
         }
         let storage_hash = key.storage_hash();
-        let sha256 = ring_sha256_hex(bytes);
+        let sha256 = precomputed_sha256
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap_or_else(|| ring_sha256_hex(bytes));
         let _write_guard = self.inner.write_lock.lock();
         write_file_atomic(&self.blob_path(&storage_hash), bytes, false)
             .map_err(|e| format!("failed atomically writing scene cache blob: {e}"))?;
@@ -518,148 +617,7 @@ impl PendingWriteEntry {
     }
 }
 
-const FPREP_MAGIC: &[u8; 8] = b"FPREP01\0";
-const MAX_PREPARED_DISK_HEADER_BYTES: usize = 64 * 1024;
-const MAX_PREPARED_DISK_ENTRY_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct PreparedDiskHeader {
-    epoch: String, kind: String, source_sha256: String, etag: String, csp: String,
-    token_offsets: Vec<u32>, body_len: u32, body_sha256: String,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DiskEntryTrack { size_bytes: u64, last_touch: u64 }
-
-fn ring_sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
-}
-
-fn verify_ring_sha256_ct(bytes: &[u8], expected_hex: &str) -> bool {
-    let actual = ring_sha256_hex(bytes);
-    let (a, b) = (actual.as_bytes(), expected_hex.as_bytes());
-    a.len() == b.len() && bool::from(a.ct_eq(b))
-}
-
-/// Direct-addressed, bounded, atomic-write L2 disk cache under `~/.fabushi/cache/scenes_prepared/`.
-pub(super) struct PreparedDiskCache {
-    root_dir: PathBuf,
-    max_bytes: u64,
-    max_entries: usize,
-    write_lock: Mutex<()>,
-    entries_mem: Mutex<Option<HashMap<String, DiskEntryTrack>>>,
-    touch_clock: AtomicU64,
-}
-
-impl PreparedDiskCache {
-    pub(super) fn new(root_dir: PathBuf, max_bytes: u64, max_entries: usize) -> Self {
-        Self {
-            root_dir,
-            max_bytes: max_bytes.max(1024),
-            max_entries: max_entries.max(1),
-            write_lock: Mutex::new(()),
-            entries_mem: Mutex::new(None),
-            touch_clock: AtomicU64::new(1),
-        }
-    }
-
-    fn entry_path(&self, key_hash: &str) -> PathBuf { self.root_dir.join(format!("{key_hash}.fprep")) }
-    fn next_touch(&self) -> u64 { self.touch_clock.fetch_add(1, Ordering::Relaxed) }
-
-    pub(super) fn read_entry_sync(
-        &self, key_hash: &str, expected_epoch: &str, expected_kind: &str,
-        expected_source_sha256: &str, session_token: &str,
-    ) -> Option<(Bytes, String, String)> {
-        if !is_patchable_session_token(session_token) { return None; }
-        let path = self.entry_path(key_hash);
-        let meta = fs::symlink_metadata(&path).ok()?;
-        let max_file = (MAX_PREPARED_DISK_ENTRY_BYTES + MAX_PREPARED_DISK_HEADER_BYTES + 12) as u64;
-        let corrupt = || -> Option<(Bytes, String, String)> { let _ = fs::remove_file(&path); None };
-        if !meta.file_type().is_file() || meta.len() < 12 || meta.len() > max_file { return corrupt(); }
-        let mut file = File::open(&path).ok()?;
-        let mut prefix = [0u8; 12];
-        if file.read_exact(&mut prefix).is_err() || &prefix[..8] != FPREP_MAGIC { return corrupt(); }
-        let header_len = u32::from_le_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]) as usize;
-        if header_len == 0 || header_len > MAX_PREPARED_DISK_HEADER_BYTES { return corrupt(); }
-        let mut hdr_buf = vec![0u8; header_len];
-        if file.read_exact(&mut hdr_buf).is_err() { return corrupt(); }
-        let Ok(hdr) = serde_json::from_slice::<PreparedDiskHeader>(&hdr_buf) else { return corrupt(); };
-        if hdr.epoch != expected_epoch || hdr.kind != expected_kind
-            || hdr.source_sha256 != expected_source_sha256
-            || hdr.body_len as usize > MAX_PREPARED_DISK_ENTRY_BYTES
-        {
-            return None;
-        }
-        if meta.len() != 12u64 + header_len as u64 + hdr.body_len as u64 { return corrupt(); }
-        let mut body = vec![0u8; hdr.body_len as usize];
-        if file.read_exact(&mut body).is_err()
-            || !verify_ring_sha256_ct(&body, &hdr.body_sha256)
-            || !patch_token_offsets_in_place(&mut body, &hdr.token_offsets, session_token)
-        {
-            return corrupt();
-        }
-        if let Some(ref mut map) = *self.entries_mem.lock() && let Some(e) = map.get_mut(key_hash) {
-            e.last_touch = self.next_touch();
-        }
-        Some((Bytes::from(body), hdr.etag, hdr.csp))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn write_entry_sync(
-        &self, key_hash: &str, epoch: &str, kind: &str, source_sha256: &str,
-        etag: &str, csp: &str, template_body: &[u8], token_offsets: &[u32],
-    ) {
-        if template_body.is_empty() || template_body.len() > MAX_PREPARED_DISK_ENTRY_BYTES { return; }
-        let Ok(body_len) = u32::try_from(template_body.len()) else { return; };
-        let hdr = PreparedDiskHeader {
-            epoch: epoch.to_string(), kind: kind.to_string(), source_sha256: source_sha256.to_string(),
-            etag: etag.to_string(), csp: csp.to_string(), token_offsets: token_offsets.to_vec(),
-            body_len, body_sha256: ring_sha256_hex(template_body),
-        };
-        let Ok(hdr_bytes) = serde_json::to_vec(&hdr) else { return; };
-        if hdr_bytes.len() > MAX_PREPARED_DISK_HEADER_BYTES { return; }
-        let total_len = 12 + hdr_bytes.len() + template_body.len();
-        if total_len as u64 > self.max_bytes { return; }
-        let mut blob = Vec::with_capacity(total_len);
-        blob.extend_from_slice(FPREP_MAGIC);
-        blob.extend_from_slice(&(hdr_bytes.len() as u32).to_le_bytes());
-        blob.extend_from_slice(&hdr_bytes);
-        blob.extend_from_slice(template_body);
-
-        let _write_guard = self.write_lock.lock();
-        if write_file_atomic(&self.entry_path(key_hash), &blob, false).is_err() { return; }
-        let mut mem_opt = self.entries_mem.lock();
-        let map = mem_opt.get_or_insert_with(|| self.scan_existing_entries());
-        map.insert(key_hash.to_string(), DiskEntryTrack { size_bytes: blob.len() as u64, last_touch: self.next_touch() });
-        let mut total_bytes: u64 = map.values().map(|e| e.size_bytes).sum();
-        while map.len() > self.max_entries || total_bytes > self.max_bytes {
-            let Some(victim) = map.iter().filter(|(k, _)| k.as_str() != key_hash)
-                .min_by(|(ka, ea), (kb, eb)| ea.last_touch.cmp(&eb.last_touch).then_with(|| ka.cmp(kb)))
-                .map(|(k, _)| k.clone()) else { break; };
-            if let Some(removed) = map.remove(&victim) {
-                total_bytes = total_bytes.saturating_sub(removed.size_bytes);
-                let _ = fs::remove_file(self.entry_path(&victim));
-            }
-        }
-    }
-
-    fn scan_existing_entries(&self) -> HashMap<String, DiskEntryTrack> {
-        let mut entries = HashMap::new();
-        let Ok(read_dir) = fs::read_dir(&self.root_dir) else { return entries; };
-        let mut found: Vec<(String, u64, SystemTime)> = read_dir.flatten().filter_map(|item| {
-            let p = item.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("fprep") { return None; }
-            let stem = p.file_stem()?.to_str()?.to_string();
-            let meta = item.metadata().ok()?;
-            meta.is_file().then(|| (stem, meta.len(), meta.modified().unwrap_or(UNIX_EPOCH)))
-        }).collect();
-        found.sort_by_key(|(_, _, m)| *m);
-        for (stem, size_bytes, _) in found {
-            entries.insert(stem, DiskEntryTrack { size_bytes, last_touch: self.next_touch() });
-        }
-        entries
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -26,6 +26,7 @@ use crate::views::app_shell::provider_reauth::open_external_url_in_system_browse
 use crate::views::browser::workspace::resolve_browser_tokio_handle;
 use crate::views::nav_rail::NavDestination;
 use crate::views::scenes::state::MAX_CONCURRENT_CLOUD_PREFETCHES;
+#[cfg(not(target_os = "macos"))]
 use crate::views::scenes::workspace::decode_image_bytes_to_render_image;
 use crate::views::scenes::{
     ConnectedFederatedSiteSummary, ImmersiveAuthorInfo, ImmersiveFeedItem, ImmersiveItemPayload,
@@ -35,6 +36,17 @@ use crate::views::shell::{ActiveWorkspacePanel, AppShell};
 
 const MAX_REMOTE_COVER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REMOTE_FWORLD_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REMOTE_SCENE_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
+
+fn is_safe_scene_id_path_segment(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 
 /// Concurrency cap for background cloud `.fapp` lookahead prefetches (`N+1`, `N+2`, `N+3`).
 /// Active-slide downloads bypass this semaphore so the slide on screen always wins highest priority.
@@ -85,6 +97,155 @@ fn shared_scene_disk_cache() -> Option<fabushi_harness::scenes::SceneDiskCache> 
     CACHE
         .get_or_init(fabushi_harness::scenes::SceneDiskCache::open_default)
         .clone()
+}
+
+/// Strong ETag returned by `GET /api/v1/fabushi/apps/catalog` for conditional `304 Not Modified` sync.
+fn catalog_etag_store() -> &'static parking_lot::RwLock<Option<String>> {
+    static STORE: OnceLock<parking_lot::RwLock<Option<String>>> = OnceLock::new();
+    STORE.get_or_init(|| parking_lot::RwLock::new(None))
+}
+
+/// Fingerprint of the most recently pushed Swipe Feed snapshot to coalesce redundant startup rebuilds.
+fn last_feed_fingerprint_store() -> &'static parking_lot::RwLock<Option<u64>> {
+    static STORE: OnceLock<parking_lot::RwLock<Option<u64>>> = OnceLock::new();
+    STORE.get_or_init(|| parking_lot::RwLock::new(None))
+}
+
+/// Per-app expected archive SHA-256 table populated from the remote marketplace catalog so concurrent
+/// hydrations resolve per-app digests without racing on a single shared closure capture (`SP-F06`).
+fn catalog_expected_sha_map() -> &'static parking_lot::RwLock<HashMap<String, String>> {
+    static MAP: OnceLock<parking_lot::RwLock<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| parking_lot::RwLock::new(HashMap::new()))
+}
+
+fn record_expected_sha_for_app(app_id: &str, sha256: Option<&str>) {
+    let key = app_id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    if let Some(clean_sha) = sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        catalog_expected_sha_map().write().insert(key, clean_sha);
+    }
+}
+
+fn lookup_expected_sha_for_app(app_id: &str) -> Option<String> {
+    let key = app_id.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    catalog_expected_sha_map().read().get(&key).cloned()
+}
+
+/// Bounded in-memory `(ETag, html_bundle)` cache for `GET /api/v1/fabushi/scenes/{id}/bundle`
+/// enabling `If-None-Match` -> `304 Not Modified` bundle reuse (`SP-F11`).
+fn code_scene_cache_etag() -> &'static parking_lot::RwLock<HashMap<String, (String, String)>> {
+    static CACHE: OnceLock<parking_lot::RwLock<HashMap<String, (String, String)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()))
+}
+
+/// Builds the race-free 3-arg archive fetcher `(app_id, version, expected_sha256)` that resolves
+/// per-app digests dynamically via `lookup_expected_sha_for_app(&aid)` rather than capturing a
+/// single outer SHA-256 across concurrent hydrations (`SP-F06`).
+fn build_remote_fapp_archive_fetcher_with_sha(
+    client: Arc<gpui_telegram_client::TelegramClient>,
+    disk_cache: Option<fabushi_harness::scenes::SceneDiskCache>,
+) -> fabushi_harness::scenes::RemoteFappArchiveFetcherWithSha {
+    Arc::new(move |aid, ver, explicit_sha| {
+        let cli = Arc::clone(&client);
+        let cache_opt = disk_cache.clone();
+        Box::pin(async move {
+            let resolved_sha = explicit_sha
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .or_else(|| lookup_expected_sha_for_app(&aid));
+            let cached_entry = match &cache_opt {
+                Some(cache) => cache
+                    .get_by_app_version(aid.clone(), ver.clone(), None)
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|entry| {
+                        resolved_sha
+                            .as_deref()
+                            .is_none_or(|exp| entry.meta.sha256.eq_ignore_ascii_case(exp))
+                    }),
+                None => None,
+            };
+            let cached_etag = cached_entry.as_ref().and_then(|e| e.meta.etag.clone());
+            match cli
+                .download_fapp_package_for_single_rtt(&aid, &ver, cached_etag.as_deref())
+                .await
+            {
+                Ok(ConditionalFetch::Modified(pkg)) => Ok(Some(
+                    fabushi_harness::scenes::RamFetchedFappArchive {
+                        bytes: pkg.bytes,
+                        sha256: (!pkg.sha256.trim().is_empty()).then_some(pkg.sha256),
+                        etag: pkg.etag,
+                    },
+                )),
+                Ok(ConditionalFetch::NotModified { etag }) => {
+                    if let Some(entry) = cached_entry {
+                        Ok(Some(fabushi_harness::scenes::RamFetchedFappArchive {
+                            bytes: entry.bytes,
+                            sha256: (!entry.meta.sha256.trim().is_empty())
+                                .then_some(entry.meta.sha256),
+                            etag: etag.or(entry.meta.etag),
+                        }))
+                    } else {
+                        match cli
+                            .download_fapp_package_for_single_rtt(&aid, &ver, None)
+                            .await
+                        {
+                            Ok(ConditionalFetch::Modified(pkg)) => Ok(Some(
+                                fabushi_harness::scenes::RamFetchedFappArchive {
+                                    bytes: pkg.bytes,
+                                    sha256: (!pkg.sha256.trim().is_empty()).then_some(pkg.sha256),
+                                    etag: pkg.etag,
+                                },
+                            )),
+                            Ok(ConditionalFetch::NotModified { .. }) => Ok(None),
+                            Err(err) => Err(err.to_string()),
+                        }
+                    }
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        })
+    })
+}
+
+/// Builds the 2-arg `RemoteFappArchiveFetcher` delegating to per-app `lookup_expected_sha_for_app`.
+fn build_remote_fapp_archive_fetcher(
+    client: Arc<gpui_telegram_client::TelegramClient>,
+    disk_cache: Option<fabushi_harness::scenes::SceneDiskCache>,
+) -> fabushi_harness::scenes::RemoteFappArchiveFetcher {
+    let with_sha = build_remote_fapp_archive_fetcher_with_sha(client, disk_cache);
+    Arc::new(move |aid, ver| {
+        let per_app_sha = lookup_expected_sha_for_app(&aid);
+        (with_sha)(aid, ver, per_app_sha)
+    })
+}
+
+fn fnv1a_update_str(hash: &mut u64, s: &str) {
+    for &b in s.as_bytes() {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(1099511628211);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(1099511628211);
+}
+
+fn fnv1a_update_u64(hash: &mut u64, v: u64) {
+    for b in v.to_le_bytes() {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(1099511628211);
+    }
+    *hash ^= 0xfe;
+    *hash = hash.wrapping_mul(1099511628211);
 }
 
 fn installed_app_has_shell_contributions(rec: &fabushi_harness::apps::InstalledAppRecord) -> bool {
@@ -552,6 +713,40 @@ impl AppShell {
         items
     }
 
+    fn compute_swipe_feed_fingerprint(&self, workspace_entity_id: EntityId, cx: &App) -> u64 {
+        let mut h: u64 = 14695981039346656037;
+        fnv1a_update_u64(&mut h, workspace_entity_id.as_u64());
+        fnv1a_update_u64(&mut h, u64::from(self.is_authenticated));
+        fnv1a_update_u64(&mut h, self.session_sync.account_generation());
+        fnv1a_update_u64(&mut h, self.session_sync.user_id.unwrap_or(0));
+        fnv1a_update_u64(&mut h, u64::from(self.community_workspace.is_some()));
+        for rec in &self.miniapps.fapp_installed_records {
+            fnv1a_update_str(&mut h, &rec.app_id);
+            fnv1a_update_str(&mut h, &rec.version);
+            fnv1a_update_str(&mut h, &rec.package_sha256);
+        }
+        fnv1a_update_str(&mut h, "|cat|");
+        for cat in &self.content_hub.read(cx).remote_fapp_catalog {
+            fnv1a_update_str(&mut h, &cat.id);
+            fnv1a_update_str(&mut h, &cat.version);
+            fnv1a_update_str(&mut h, &cat.sha256);
+        }
+        h
+    }
+
+    fn push_scenes_feed_snapshot_coalesced(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(sw) = self.scenes_workspace.clone() else {
+            return;
+        };
+        let fp = self.compute_swipe_feed_fingerprint(sw.entity_id(), cx);
+        let has_items = !sw.read(cx).state.visible_items_arc().is_empty();
+        if !force && has_items && *last_feed_fingerprint_store().read() == Some(fp) {
+            return;
+        }
+        *last_feed_fingerprint_store().write() = Some(fp);
+        self.push_moments_items_to_scenes_workspace(cx);
+    }
+
     /// Opens the full-screen "刷一刷" Interactive UI Plugin & 3D World swipe feed directly from
     /// the dedicated left-rail `刷一刷` button.
     pub fn open_scenes_workspace(&mut self, cx: &mut Context<Self>) {
@@ -578,7 +773,7 @@ impl AppShell {
             sbx.notify();
         });
 
-        self.push_moments_items_to_scenes_workspace(cx);
+        self.push_scenes_feed_snapshot_coalesced(false, cx);
         let active_tab = sw.read(cx).state.active_tab;
         let is_authed = self.is_authenticated;
         let pal = self.theme_state.palette;
@@ -630,7 +825,7 @@ impl AppShell {
                     let _ = weak.update(app, |shell, cx| {
                         shell.sync_fapp_contributions(cx);
                         if shell.scenes_workspace.is_some() {
-                            shell.push_moments_items_to_scenes_workspace(cx);
+                            shell.push_scenes_feed_snapshot_coalesced(false, cx);
                         }
                         cx.notify();
                     });
@@ -640,27 +835,65 @@ impl AppShell {
         .detach();
     }
 
-    /// Refreshes the remote Plugin Market catalog in the background so newly published UI/3D/Game
-    /// plugins surface inside "刷一刷" even if the user hasn't opened the Plugin Market tab yet.
+    /// Refreshes the remote Plugin Market catalog with conditional `If-None-Match` (`304 Not Modified`)
+    /// so unchanged catalogs skip JSON reparsing and redundant feed rebuilds (`SP-F11`).
     fn refresh_remote_fapp_catalog_for_swipe_feed(&mut self, cx: &mut Context<Self>) {
         let client = Arc::clone(&self.client);
+        let cached_etag = if !self.content_hub.read(cx).remote_fapp_catalog.is_empty() {
+            catalog_etag_store().read().clone()
+        } else {
+            None
+        };
         let handle = resolve_browser_tokio_handle(None);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let query = gpui_telegram_client::net::FappCatalogQuery::default();
             let res = handle
-                .spawn(async move { client.list_fapp_catalog(&query).await })
+                .spawn(async move {
+                    client
+                        .list_fapp_catalog_if_modified(&query, None, cached_etag.as_deref())
+                        .await
+                })
                 .await;
-            if let Ok(Ok(catalog)) = res {
-                let _ = weak.update(app, |shell, cx| {
-                    shell.content_hub.update(cx, |h, hcx| {
-                        h.remote_fapp_catalog = catalog.items;
-                        hcx.notify();
-                    });
-                    if shell.scenes_workspace.is_some() {
-                        shell.push_moments_items_to_scenes_workspace(cx);
+            match res {
+                Ok(Ok(ConditionalFetch::NotModified { etag })) => {
+                    if etag.is_some() {
+                        *catalog_etag_store().write() = etag;
                     }
-                    cx.notify();
-                });
+                }
+                Ok(Ok(ConditionalFetch::Modified((catalog, etag)))) => {
+                    *catalog_etag_store().write() = etag;
+                    let mut hints: Vec<(String, String, Option<String>)> =
+                        Vec::with_capacity(catalog.items.len());
+                    let mut fresh_sha_map: HashMap<String, String> =
+                        HashMap::with_capacity(catalog.items.len());
+                    for item in &catalog.items {
+                        let clean_sha = (!item.sha256.trim().is_empty())
+                            .then(|| item.sha256.trim().to_ascii_lowercase());
+                        if let Some(ref s) = clean_sha {
+                            fresh_sha_map.insert(item.id.trim().to_ascii_lowercase(), s.clone());
+                        }
+                        hints.push((item.id.clone(), item.version.clone(), clean_sha));
+                    }
+                    *catalog_expected_sha_map().write() = fresh_sha_map;
+                    let _ = weak.update(app, |shell, cx| {
+                        if let Some(srv) = shell
+                            .scenes_workspace
+                            .as_ref()
+                            .and_then(|sw| sw.read(cx).runtime_server_arc())
+                        {
+                            srv.register_remote_fapp_hints(&hints);
+                        }
+                        shell.content_hub.update(cx, |h, hcx| {
+                            h.remote_fapp_catalog = catalog.items;
+                            hcx.notify();
+                        });
+                        if shell.scenes_workspace.is_some() {
+                            shell.push_scenes_feed_snapshot_coalesced(false, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+                _ => {}
             }
         })
         .detach();
@@ -873,93 +1106,22 @@ impl AppShell {
                             && let Some(srv) = runtime_server
                         {
                             let disk_cache = shared_scene_disk_cache();
+                            record_expected_sha_for_app(&aid_bg, expected_sha256.as_deref());
+                            srv.register_remote_fapp_hint(
+                                &aid_bg,
+                                &ver_bg,
+                                expected_sha256.as_deref(),
+                            );
 
-                            let archive_client = Arc::clone(&client);
-                            let archive_cache = disk_cache.clone();
-                            let archive_expected_sha = expected_sha256.clone();
-                            let archive_fetcher: fabushi_harness::scenes::RemoteFappArchiveFetcher =
-                                Arc::new(move |aid, ver| {
-                                    let cli = Arc::clone(&archive_client);
-                                    let cache_opt = archive_cache.clone();
-                                    let expected_sha = archive_expected_sha.clone();
-                                    Box::pin(async move {
-                                        let cached_entry = match &cache_opt {
-                                            Some(cache) => cache
-                                                .get_by_app_version(aid.clone(), ver.clone(), None)
-                                                .await
-                                                .ok()
-                                                .flatten()
-                                                .filter(|entry| {
-                                                    expected_sha.as_deref().is_none_or(|exp| {
-                                                        entry.meta.sha256.eq_ignore_ascii_case(exp)
-                                                    })
-                                                }),
-                                            None => None,
-                                        };
-                                        let cached_etag = cached_entry
-                                            .as_ref()
-                                            .and_then(|e| e.meta.etag.clone());
-                                        match cli
-                                            .download_fapp_package_for_single_rtt(
-                                                &aid,
-                                                &ver,
-                                                cached_etag.as_deref(),
-                                            )
-                                            .await
-                                        {
-                                            Ok(ConditionalFetch::Modified(pkg)) => Ok(Some(
-                                                fabushi_harness::scenes::RamFetchedFappArchive {
-                                                    bytes: pkg.bytes,
-                                                    sha256: (!pkg.sha256.trim().is_empty())
-                                                        .then_some(pkg.sha256),
-                                                    etag: pkg.etag,
-                                                },
-                                            )),
-                                            Ok(ConditionalFetch::NotModified { etag }) => {
-                                                if let Some(entry) = cached_entry {
-                                                    Ok(Some(
-                                                        fabushi_harness::scenes::RamFetchedFappArchive {
-                                                            bytes: entry.bytes,
-                                                            sha256: (!entry
-                                                                .meta
-                                                                .sha256
-                                                                .trim()
-                                                                .is_empty())
-                                                            .then_some(entry.meta.sha256),
-                                                            etag: etag.or(entry.meta.etag),
-                                                        },
-                                                    ))
-                                                } else {
-                                                    match cli
-                                                        .download_fapp_package_for_single_rtt(
-                                                            &aid, &ver, None,
-                                                        )
-                                                        .await
-                                                    {
-                                                        Ok(ConditionalFetch::Modified(pkg)) => {
-                                                            Ok(Some(
-                                                                fabushi_harness::scenes::RamFetchedFappArchive {
-                                                                    bytes: pkg.bytes,
-                                                                    sha256: (!pkg
-                                                                        .sha256
-                                                                        .trim()
-                                                                        .is_empty())
-                                                                    .then_some(pkg.sha256),
-                                                                    etag: pkg.etag,
-                                                                },
-                                                            ))
-                                                        }
-                                                        Ok(ConditionalFetch::NotModified {
-                                                            ..
-                                                        }) => Ok(None),
-                                                        Err(err) => Err(err.to_string()),
-                                                    }
-                                                }
-                                            }
-                                            Err(err) => Err(err.to_string()),
-                                        }
-                                    })
-                                });
+                            let archive_fetcher_with_sha =
+                                build_remote_fapp_archive_fetcher_with_sha(
+                                    Arc::clone(&client),
+                                    disk_cache.clone(),
+                                );
+                            let archive_fetcher = build_remote_fapp_archive_fetcher(
+                                Arc::clone(&client),
+                                disk_cache.clone(),
+                            );
 
                             let stream_client = Arc::clone(&client);
                             let stream_fetcher: fabushi_harness::scenes::RemoteStreamAssetFetcher =
@@ -991,7 +1153,10 @@ impl AppShell {
                                 });
 
                             srv.set_scene_disk_cache(disk_cache.clone());
-                            srv.set_remote_fapp_archive_fetcher(Some(Arc::clone(&archive_fetcher)));
+                            srv.set_remote_fapp_archive_fetcher_with_sha(Some(
+                                archive_fetcher_with_sha,
+                            ));
+                            srv.set_remote_fapp_archive_fetcher(Some(archive_fetcher));
                             srv.set_ram_verification_policy(verification_policy.clone());
 
                             let estimated_file_count = if archive_size_bytes.is_some() {
@@ -1015,7 +1180,7 @@ impl AppShell {
                                         interactive: catalog_interactive,
                                         category: catalog_category,
                                         verification_policy: verification_policy.clone(),
-                                        archive_fetcher: Some(archive_fetcher),
+                                        archive_fetcher: None,
                                         stream_fetcher: Some(stream_fetcher),
                                         disk_cache,
                                     },
@@ -1219,14 +1384,23 @@ impl AppShell {
                         return (None, None, true);
                     }
                     let raw_arc = Arc::new(bytes);
-                    let raw_for_decode = Arc::clone(&raw_arc);
-                    let decoded = tokio::task::spawn_blocking(move || {
-                        decode_image_bytes_to_render_image(&raw_for_decode)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    let raw_opt = decoded.is_some().then_some(raw_arc);
+                    #[cfg(not(target_os = "macos"))]
+                    let decoded = {
+                        let raw_for_decode = Arc::clone(&raw_arc);
+                        tokio::task::spawn_blocking(move || {
+                            decode_image_bytes_to_render_image(&raw_for_decode)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    };
+                    #[cfg(target_os = "macos")]
+                    let decoded: Option<Arc<RenderImage>> = None;
+                    let raw_opt = if cfg!(target_os = "macos") || decoded.is_some() {
+                        Some(raw_arc)
+                    } else {
+                        None
+                    };
                     (decoded, raw_opt, true)
                 })
                 .await;
@@ -2042,15 +2216,113 @@ impl AppShell {
     ) {
         let client = Arc::clone(&self.client);
         let token = self.client.token().filter(|t| !t.trim().is_empty());
+        let base_url = self
+            .client
+            .http_client
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
         let sid_req = scene_id.clone();
         let handle = resolve_browser_tokio_handle(None);
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let res = handle
+            let res: Result<Result<String, String>, tokio::task::JoinError> = handle
                 .spawn(async move {
+                    let sid_clean = sid_req.trim();
+                    if !is_safe_scene_id_path_segment(sid_clean) {
+                        return Err("invalid scene_id".to_string());
+                    }
+                    if !base_url.is_empty() {
+                        let cached = code_scene_cache_etag().read().get(sid_clean).cloned();
+                        let url = format!("{base_url}/api/v1/fabushi/scenes/{sid_clean}/bundle");
+                        let mut req = cloud_cover_http_client().get(&url);
+                        if let Some(ref tok) = token {
+                            req = req.bearer_auth(tok);
+                        }
+                        if let Some((ref etag, _)) = cached {
+                            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+                        }
+                        if let Ok(mut resp) = req.send().await {
+                            let status = resp.status();
+                            if status == reqwest::StatusCode::NOT_MODIFIED
+                                && let Some((_, cached_html)) = cached
+                            {
+                                return Ok(cached_html);
+                            }
+                            if status.is_success() {
+                                if resp
+                                    .content_length()
+                                    .is_some_and(|n| n > MAX_REMOTE_SCENE_BUNDLE_BYTES as u64)
+                                {
+                                    return Err("scene bundle exceeds 8 MiB limit".to_string());
+                                }
+                                let resp_etag = resp
+                                    .headers()
+                                    .get(reqwest::header::ETAG)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                                let mut bytes = Vec::with_capacity(
+                                    resp.content_length()
+                                        .and_then(|n| usize::try_from(n).ok())
+                                        .map(|n| {
+                                            n.min(MAX_REMOTE_SCENE_BUNDLE_BYTES).min(256 * 1024)
+                                        })
+                                        .unwrap_or(16 * 1024),
+                                );
+                                let mut stream_ok = true;
+                                loop {
+                                    match resp.chunk().await {
+                                        Ok(Some(chunk)) => {
+                                            if bytes.len().saturating_add(chunk.len())
+                                                > MAX_REMOTE_SCENE_BUNDLE_BYTES
+                                            {
+                                                return Err(
+                                                    "scene bundle exceeds 8 MiB limit".to_string()
+                                                );
+                                            }
+                                            bytes.extend_from_slice(&chunk);
+                                        }
+                                        Ok(None) => break,
+                                        Err(_) => {
+                                            stream_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if stream_ok {
+                                    match String::from_utf8(bytes) {
+                                        Ok(html) => {
+                                            if let Some(etag) = resp_etag {
+                                                let mut map = code_scene_cache_etag().write();
+                                                if map.len() >= 64 && !map.contains_key(sid_clean) {
+                                                    if let Some(evict) = map.keys().next().cloned()
+                                                    {
+                                                        map.remove(&evict);
+                                                    }
+                                                }
+                                                map.insert(
+                                                    sid_clean.to_string(),
+                                                    (etag, html.clone()),
+                                                );
+                                            }
+                                            return Ok(html);
+                                        }
+                                        Err(_) => {
+                                            return Err(
+                                                "scene bundle is not valid UTF-8".to_string()
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     client
                         .scenes()
-                        .get_scene_html_bundle(token.as_deref(), &sid_req)
+                        .get_scene_html_bundle(token.as_deref(), sid_clean)
                         .await
+                        .map_err(|e| e.to_string())
                 })
                 .await;
             let _ = weak.update(app, |shell, cx| {
@@ -2073,7 +2345,7 @@ impl AppShell {
                         }
                         Ok(Err(err)) => {
                             sw.update(cx, |w, wcx| {
-                                w.on_bundle_fetch_failed(&scene_id, err.to_string(), wcx);
+                                w.on_bundle_fetch_failed(&scene_id, err, wcx);
                             });
                         }
                         Err(err) => {

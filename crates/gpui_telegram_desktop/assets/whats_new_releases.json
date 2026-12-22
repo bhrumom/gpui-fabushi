@@ -1,5 +1,36 @@
 [
   {
+    "version": "2.72.0",
+    "date": "2026-12-22",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.72.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "全面重构「刷一刷」WebGL2 渲染治理引擎至 Adaptive 120Hz Governor v4（`crates/fabushi_harness/src/scenes/webgl_governor_*.rs`）：实现 100% 硬件无关的帧耗时驱动自适应 DRS（动态分辨率缩放）与非阻塞 `fenceSync` 单帧在途步调控制，彻底消除稳态期间 canvas 重分配（`2 -> 0`）、压低同步着色器信息查询（`getShaderInfoLog`/`getProgramInfoLog`）及 12 类逃逸 GLSL 循环开销，并升级多文件外部 JS AOT 负载分析与双向预水合。Retina 2x（1280×720@2x）实测 20 个重场景正常完成率由 `5/20` 提升至 `16/20`（`0` 挂死/`0` 错误），WebGL 中位帧耗时提速 **`5.16×`**（`16,057.6 ms -> 3,112.9 ms`），着色像素负载下降 **`16.52×`**（`13.665 -> 0.827 Mpix`），热恢复 p95 耗时缩短 **`3.74×`**（`5,811.9 ms -> 1,553.9 ms`）。",
+            "重构桌面端「刷一刷」切换与预热架构（`macos_scene_deck.m`、`macos_wkwebview.rs`、`views/scenes/*`、`engine_surface.rs`、`shell_scenes.rs`）：新增原生 macOS `scrollWheel:`/`momentumPhase` 物理手势防连跳、脏检查 `MacSceneDeck` 合成层与共享持久化 loopback 存储；为 Linux/Windows 落地 4 标签页 CEF 复用回收池与 1-deep 稳定预热，配合 ETag `304` 目录同步与单哈希流式解包，彻底根治切换白屏/卡顿与内存泄漏（6 场景切换循环 JS 堆增量从 `608.5 MiB` 降至 `0.66 MiB`，桌面端 60 次连刷压测 `p95 < 1.25 ms` 且零标签页重建）。",
+            "完成全量 106 个 `.fapp` 场景包批量性能优化与 Ed25519 重签（`scripts/optimize_swipe_fleet_v269.py`）：修复 `48 -> 6` 处 DPR 绕过、4 处严格 CSP 兼容问题及 2 处 Three.js r180 外置减重，消除 `prismhold-realms` / `galaxy-space-shooter-swarm` / `time-slices-xl` 等重场景启动期同步编译与阻塞烘焙（106/106 校验通过，438/438 JS 语法零错）。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "improved",
+          "items": [
+            "Upgraded the swipe-feed WebGL2 runtime governor to Adaptive 120Hz Governor v4 (`crates/fabushi_harness/src/scenes/webgl_governor_*.rs`): introduced 100% hardware-agnostic frame-time-driven DRS, non-blocking `fenceSync` 1-frame-in-flight pacing, sync shader/program info-log stall suppression, hardened GLSL loop clamping, multi-file external-JS AOT profiling, and single-hash bidirectional pre-hydration. In Retina 2x (1280x720@2x) Chrome 158 WebGL2 benchmarks across 20 heavy scenes, completion rose from `5/20` to `16/20` (`0` hangs/`0` errors), median WebGL frame time sped up **`5.16×`** (`16,057.6 ms -> 3,112.9 ms`), shaded pixels dropped **`16.52×`** (`13.665 -> 0.827 Mpix`), steady canvas reallocations dropped `2 -> 0`, and warm-resume p95 improved **`3.74×`** (`5,811.9 ms -> 1,553.9 ms`).",
+            "Overhauled desktop swipe-feed switching and pooling (`macos_scene_deck.m`, `macos_wkwebview.rs`, `views/scenes/*`, `engine_surface.rs`, `shell_scenes.rs`): added native macOS `scrollWheel:`/`momentumPhase` anti-double-jump gesture handling, dirty-checked `MacSceneDeck` compositing, shared persistent loopback storage, a Linux/Windows 4-tab CEF recycler pool, 1-deep stable prewarm, and ETag `304` catalog sync. Switch-cycle JS heap delta dropped from `608.5 MiB` to `0.66 MiB` (`vram_leak = 0`, `paused_raf = 0`, `paused_gl = 0`), with 60-swipe desktop bursts holding `p95 < 1.25 ms` and zero tab teardowns.",
+            "Optimized and Ed25519 re-signed the 106-bundle `.fapp` fleet (`scripts/optimize_swipe_fleet_v269.py`): cut DPR bypasses from `48` to `6/106`, fixed 4 strict-CSP issues, externalized Three.js r180 where duplicated, and removed blocking sync shader compiles and heavy boot bakes across top 3D worlds (`106/106` verified, `438/438` JS files syntax-clean)."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.71.0",
     "date": "2026-12-22",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.71.0",

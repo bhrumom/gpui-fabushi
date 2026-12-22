@@ -9,37 +9,48 @@ use std::time::Instant;
 /// neighbors (`N + dir` and `N + 2*dir`).
 pub const MAX_LIVE_POOL_SLOTS: usize = 4;
 
-/// Base stabilization window (ms) after a cold-booted active slide `N` reaches True Visual Ready
-/// before starting directional neighbor (`N + dir`) single-frame GPU prewarm (`550 ms` lets heavy
-/// Three.js scenes finish lazy second-frame shader/texture warmups before sharing the GPU process).
-pub const PREWARM_STABILIZE_DELAY_MS: u64 = 550;
+/// Base stabilization window (ms) after active slide `N` reaches True Visual Ready before
+/// starting 1-deep directional neighbor (`N + dir`) single-frame GPU prewarm (`1200 ms` keeps
+/// active slide `N` completely contention-free during rapid browsing and shader warmups).
+pub const PREWARM_STABILIZE_DELAY_MS: u64 = 1200;
 
-/// Fast stabilization window (ms) when active slide `N` entered via **warm promotion** (`220 ms`,
-/// strictly after the `195 ms` macOS `CASpringAnimation` swipe completes so background shader
-/// compilation never drops frames mid-swipe).
-pub const PREWARM_WARM_PROMOTION_DELAY_MS: u64 = 220;
+/// Stabilization window (ms) when active slide `N` entered via **warm promotion** (`1200 ms`,
+/// strictly after the hardware spring settles so rapid TikTok-style browsing never starts
+/// wasteful background WebGL shader compilations).
+pub const PREWARM_WARM_PROMOTION_DELAY_MS: u64 = 1200;
 
-/// Legacy compatibility constant (retained for API stability; prewarm no longer stalls behind a
-/// 42 FPS / 2500ms gate because prewarmed neighbors self-pause after Frame 1).
-pub const PREWARM_FPS_HEALTH_THRESHOLD: u32 = 0;
+/// Minimum active slide FPS required before launching background neighbor WebGL prewarming
+/// (`>= 35 FPS` ensures background shader compilation never starves an already-heavy scene).
+pub const PREWARM_FPS_HEALTH_THRESHOLD: u32 = 35;
 
-/// Maximum deferral window (ms) matching [`PREWARM_STABILIZE_DELAY_MS`] so heavy scenes never
-/// suffer 0% neighbor prewarm hit rates during normal browsing.
+/// Maximum deferral window (ms) matching [`PREWARM_STABILIZE_DELAY_MS`].
 pub const PREWARM_MAX_DEFER_FALLBACK_MS: u64 = PREWARM_STABILIZE_DELAY_MS;
+
+/// Maximum live WebGL background prewarm lookahead depth (`1` = strictly `N + dir` only).
+pub const MAX_BACKGROUND_PREWARM_DEPTH: usize = 1;
+
+/// Watchdog timeout (ms) for a stalled background prewarm slot (`6_000 ms`) so a broken neighbor
+/// never deadlocks `has_background_slot_prewarming` for subsequent slides.
+pub const PREWARM_TIMEOUT_MS: u64 = 6_000;
+
+/// Rapid-swipe cold-navigation debounce window (ms) so fast swiping across cold slides glides
+/// posters immediately and skips booting intermediate WebViews until the user pauses.
+pub const RAPID_SWIPE_COLD_NAV_DEBOUNCE_MS: u64 = 140;
 
 /// Re-check interval (ms) retained for API compatibility.
 pub const PREWARM_RETRY_POLL_MS: u64 = 120;
 
-/// Duration (ms) of the TikTok-grade 120Hz damped-spring vertical swipe transition before settling
-/// strictly to 0-FPS idle (used on Linux/Windows CEF; macOS runs hardware `CASpringAnimation` in
-/// `MacSceneDeck` at 120Hz ProMotion over [`MACOS_SWIPE_SPRING_DURATION_MS`] with zero GPUI re-renders).
+/// Duration (ms) of the TikTok-grade damped-spring vertical swipe transition before settling
+/// strictly to 0-FPS idle (driven via display-vsync `window.request_animation_frame()` on
+/// Linux/Windows CEF; macOS runs hardware `CASpringAnimation` in `MacSceneDeck` at 120Hz ProMotion).
 pub const SWIPE_TRANSITION_DURATION_MS: u64 = 180;
 
-/// Tuned macOS 120Hz ProMotion hardware `CASpringAnimation` swipe duration (`195 ms`,
-/// `stiffness = 460.0, damping = 40.0, mass = 1.0`).
+/// Tuned macOS 120Hz ProMotion hardware `CASpringAnimation` minimum swipe duration (`195 ms`,
+/// seeded by gesture velocity and allowed to settle at true `CASpringAnimation.settlingDuration`).
 pub const MACOS_SWIPE_SPRING_DURATION_MS: u32 = 195;
 
-/// Target frame interval (ms) during an active 180ms swipe transition (~120Hz cadence).
+/// Legacy frame interval constant (retained for public API compatibility; non-macOS transitions
+/// now pace directly on display vsync via `window.request_animation_frame()`).
 pub const SWIPE_TRANSITION_FRAME_MS: u64 = 8;
 
 /// Cumulative vertical scroll threshold (in logical pixels) required to trigger one slide switch.
@@ -86,10 +97,11 @@ pub const fn is_fast_prewarm_eligible(
         && elapsed_since_ready_ms >= effective_prewarm_delay_ms(was_warm_promoted)
 }
 
-/// Evaluates whether directional neighbor (`N + dir`) prewarming is permitted on a cold-booted slide:
+/// Evaluates whether 1-deep directional neighbor (`N + dir`) prewarming is permitted:
 /// - Never prewarms while `N` is cold or occluded.
-/// - Holds off for [`PREWARM_STABILIZE_DELAY_MS`] (`550 ms`) so active slide `N`'s initial frames
-///   settle cleanly, then prewarms `N + dir` (which halts `rAF` at 0% GPU on Frame 1).
+/// - Holds off for [`PREWARM_STABILIZE_DELAY_MS`] (`1200 ms`) so active slide `N` stabilizes.
+/// - Enforces healthy active framerate (`live_fps >= PREWARM_FPS_HEALTH_THRESHOLD`, `35 FPS`) when
+///   telemetry is reported so background WebGL compilation never starves a heavy scene.
 #[inline]
 pub const fn is_fps_gated_prewarm_eligible(
     active_warm_ready: bool,
@@ -97,8 +109,18 @@ pub const fn is_fps_gated_prewarm_eligible(
     elapsed_since_ready_ms: u64,
     live_fps: Option<u32>,
 ) -> bool {
-    let _ = live_fps;
-    is_fast_prewarm_eligible(active_warm_ready, stage_occluded, false, elapsed_since_ready_ms)
+    if !is_fast_prewarm_eligible(
+        active_warm_ready,
+        stage_occluded,
+        false,
+        elapsed_since_ready_ms,
+    ) {
+        return false;
+    }
+    match live_fps {
+        Some(fps) => fps >= PREWARM_FPS_HEALTH_THRESHOLD,
+        None => true,
+    }
 }
 
 /// Returns `true` ONLY when `WkWebViewEvent::LoadingChanged { is_loading: false }` may mark a
@@ -521,6 +543,27 @@ impl<H> LiveStagePool<H> {
     /// `warm_ready = true` and returns its `item_id` when found.
     pub fn mark_warm_ready_by_slug(&mut self, slug: &str) -> Option<String> {
         self.mark_warm_ready_by_key(slug)
+    }
+
+    /// Atomically clears `is_prewarming` & `warm_ready` on a background slot that errored or hit
+    /// [`PREWARM_TIMEOUT_MS`] (`6_000 ms`) so a stalled/broken neighbor never deadlocks future
+    /// background prewarms.
+    pub fn mark_prewarm_failed_by_key(&mut self, key: &str) -> Option<String> {
+        let needle = key.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        for slot in &mut self.slots {
+            if slot.meta.item_id.eq_ignore_ascii_case(needle)
+                || slot.meta.slug.eq_ignore_ascii_case(needle)
+            {
+                slot.is_prewarming = false;
+                slot.meta.warm_ready = false;
+                slot.meta.preloaded_paused = true;
+                return Some(slot.meta.item_id.clone());
+            }
+        }
+        None
     }
 
     /// Updates `last_used_seq` for `item_id` so LRU eviction keeps recently visited slides.

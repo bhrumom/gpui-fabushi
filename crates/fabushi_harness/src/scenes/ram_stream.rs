@@ -17,8 +17,9 @@ use crate::apps::infer_mime_type;
 use crate::apps::interactive_spec::InteractivePluginSpec;
 use crate::apps::manifest::{FabushiAppManifestV1, is_valid_app_id, validate_safe_archive_rel_path};
 use crate::apps::package::{
-    FappVerificationPolicy, VerifiedFappPackage, inspect_and_verify_fapp, sha256_hex,
-    unpack_trusted_cached_fapp,
+    FappVerificationPolicy, PreHashedFappBytes, VerifiedFappPackage, inspect_and_verify_fapp,
+    inspect_and_verify_fapp_prehashed, sha256_hex, unpack_trusted_cached_fapp,
+    unpack_trusted_cached_fapp_preverified,
 };
 
 use super::disk_cache::{SceneDiskCache, SceneDiskCacheKey};
@@ -29,11 +30,14 @@ use super::fapp_serve_helpers::{
     tour_hint_from_interactive, tour_hint_from_manifest,
 };
 use super::poster_cache::ScenePosterCache;
-pub(super) use super::ram_stream_hydrate::schedule_fapp_aot_preprepare;
+pub(super) use super::ram_stream_aot::{
+    schedule_fapp_aot_preprepare, schedule_ram_app_aot_preprepare,
+};
 pub use super::ram_stream_hydrate::{
     BIDIRECTIONAL_PREHYDRATE_WINDOW, MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES, RamFetchedFappArchive,
-    RemoteFappArchiveFetcher, RemoteFappMountRequest, bidirectional_neighbor_indices,
-    select_bidirectional_window, should_prefer_single_rtt_archive,
+    RemoteFappAppHint, RemoteFappArchiveFetcher, RemoteFappArchiveFetcherWithSha,
+    RemoteFappMountRequest, bidirectional_neighbor_indices, select_bidirectional_window,
+    should_prefer_single_rtt_archive,
 };
 use super::runtime_html::SceneInteractionMode;
 use super::tour_bridge::SceneTourBridgeHint;
@@ -45,6 +49,7 @@ pub const MAX_RAM_FAPP_ENTRIES: usize = 64;
 /// Maximum single lazily-streamed sub-asset size (16 MiB).
 pub const MAX_RAM_STREAM_ASSET_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PINNED_RAM_APPS: usize = 8;
+const MAX_REMOTE_APP_HINTS: usize = 512;
 
 /// Asset payload returned by a lazy remote `/api/v1/fabushi/apps/stream/{app_id}/{ver}/{rel}` callback.
 #[derive(Debug, Clone)]
@@ -110,6 +115,7 @@ pub struct RamMountedApp {
     pub(super) assets: RwLock<HashMap<String, RamMountedAsset>>,
     pub(super) total_bytes: AtomicUsize,
     last_used_tick: AtomicU64,
+    pub(super) archive_complete: AtomicBool,
     pub(super) archive_upgrade_attempted: AtomicBool,
     pub(super) archive_upgrade_lock: tokio::sync::Mutex<()>,
 }
@@ -117,6 +123,7 @@ pub struct RamMountedApp {
 impl RamMountedApp {
     pub fn total_bytes(&self) -> usize { self.total_bytes.load(Ordering::Relaxed) }
     pub fn asset_count(&self) -> usize { self.assets.read().len() }
+    pub fn is_archive_complete(&self) -> bool { self.archive_complete.load(Ordering::Acquire) }
     pub fn summary(&self) -> RamMountedAppSummary {
         RamMountedAppSummary {
             app_id: self.app_id.clone(),
@@ -256,6 +263,8 @@ pub(super) type RamMountWarmupHook = Arc<dyn Fn(Arc<RamMountedApp>) + Send + Syn
 pub struct RamFappMountStore {
     inner: Mutex<StoreInner>,
     archive_fetcher: RwLock<Option<RemoteFappArchiveFetcher>>,
+    archive_fetcher_with_sha: RwLock<Option<RemoteFappArchiveFetcherWithSha>>,
+    remote_app_hints: RwLock<HashMap<String, RemoteFappAppHint>>,
     disk_cache: RwLock<Option<SceneDiskCache>>,
     poster_cache: RwLock<Option<Arc<ScenePosterCache>>>,
     feed_sequence: RwLock<Vec<String>>,
@@ -279,6 +288,8 @@ impl RamFappMountStore {
                 max_bytes: max_bytes.max(64 * 1024),
             }),
             archive_fetcher: RwLock::new(None),
+            archive_fetcher_with_sha: RwLock::new(None),
+            remote_app_hints: RwLock::new(HashMap::new()),
             disk_cache: RwLock::new(None),
             poster_cache: RwLock::new(Some(ScenePosterCache::open_default_lazy())),
             feed_sequence: RwLock::new(Vec::new()),
@@ -290,6 +301,55 @@ impl RamFappMountStore {
     fn normalize_key(app_id: &str) -> String { app_id.trim().to_ascii_lowercase() }
     pub fn set_archive_fetcher(&self, fetcher: Option<RemoteFappArchiveFetcher>) { *self.archive_fetcher.write() = fetcher; }
     pub fn archive_fetcher(&self) -> Option<RemoteFappArchiveFetcher> { self.archive_fetcher.read().clone() }
+    pub fn set_archive_fetcher_with_sha(&self, fetcher: Option<RemoteFappArchiveFetcherWithSha>) {
+        *self.archive_fetcher_with_sha.write() = fetcher;
+    }
+    pub fn archive_fetcher_with_sha(&self) -> Option<RemoteFappArchiveFetcherWithSha> {
+        self.archive_fetcher_with_sha.read().clone()
+    }
+    pub(super) fn has_any_archive_fetcher(&self) -> bool {
+        self.archive_fetcher_with_sha.read().is_some() || self.archive_fetcher.read().is_some()
+    }
+    pub fn register_remote_app_hint(
+        &self,
+        app_id: &str,
+        version: &str,
+        expected_sha256: Option<&str>,
+    ) {
+        let key = Self::normalize_key(app_id);
+        if key.is_empty() {
+            return;
+        }
+        let clean_ver = version.trim().to_string();
+        let clean_sha = expected_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let mut hints = self.remote_app_hints.write();
+        if hints.len() >= MAX_REMOTE_APP_HINTS && !hints.contains_key(&key) {
+            if let Some(evict) = hints.keys().next().cloned() {
+                hints.remove(&evict);
+            }
+        }
+        hints.insert(
+            key,
+            RemoteFappAppHint {
+                version: clean_ver,
+                expected_sha256: clean_sha,
+            },
+        );
+    }
+    pub fn register_remote_app_hints(&self, hints: &[(String, String, Option<String>)]) {
+        for (app_id, version, expected_sha256) in hints {
+            self.register_remote_app_hint(app_id, version, expected_sha256.as_deref());
+        }
+    }
+    pub fn remote_app_hint(&self, app_id: &str) -> Option<RemoteFappAppHint> {
+        self.remote_app_hints
+            .read()
+            .get(&Self::normalize_key(app_id))
+            .cloned()
+    }
     pub fn set_disk_cache(&self, cache: Option<SceneDiskCache>) { *self.disk_cache.write() = cache; }
     pub fn disk_cache(&self) -> Option<SceneDiskCache> { self.disk_cache.read().clone() }
     pub fn set_poster_cache(&self, cache: Option<Arc<ScenePosterCache>>) { *self.poster_cache.write() = cache; }
@@ -458,6 +518,7 @@ impl RamFappMountStore {
             assets: RwLock::new(assets),
             total_bytes: AtomicUsize::new(total_bytes),
             last_used_tick: AtomicU64::new(0),
+            archive_complete: AtomicBool::new(false),
             archive_upgrade_attempted: AtomicBool::new(false),
             archive_upgrade_lock: tokio::sync::Mutex::new(()),
         }));
@@ -512,6 +573,7 @@ impl RamFappMountStore {
             assets: RwLock::new(assets),
             total_bytes: AtomicUsize::new(total_bytes),
             last_used_tick: AtomicU64::new(0),
+            archive_complete: AtomicBool::new(true),
             archive_upgrade_attempted: AtomicBool::new(true),
             archive_upgrade_lock: tokio::sync::Mutex::new(()),
         }));
@@ -569,6 +631,44 @@ impl RamFappMountStore {
         .map_err(|e| format!("ram fapp trusted mount join error: {e}"))?
     }
 
+    /// Single-hash async mount reusing [`PreHashedFappBytes`] without rehashing the whole ZIP.
+    pub async fn mount_ram_fapp_prehashed_async(
+        self: &Arc<Self>,
+        expected_app_id: Option<String>,
+        archive: PreHashedFappBytes,
+        policy: FappVerificationPolicy,
+    ) -> Result<RamMountedAppSummary, String> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let verified = inspect_and_verify_fapp_prehashed(&archive, &policy)
+                .map_err(|e| format!("ram fapp verification failed: {e}"))?;
+            store.mount_verified_fapp_package(expected_app_id.as_deref(), verified)
+        })
+        .await
+        .map_err(|e| format!("ram fapp prehashed mount join error: {e}"))?
+    }
+
+    /// Zero-rehash fast-path async mount for disk-cached `.fapp` archives whose digest was already
+    /// verified by [`SceneDiskCache`] and whose `verified_policy_tag` matches `fallback_policy`.
+    pub async fn mount_trusted_cached_fapp_preverified_async(
+        self: &Arc<Self>,
+        expected_app_id: Option<String>,
+        archive: PreHashedFappBytes,
+        fallback_policy: FappVerificationPolicy,
+    ) -> Result<RamMountedAppSummary, String> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let verified = match unpack_trusted_cached_fapp_preverified(&archive) {
+                Ok(pkg) => pkg,
+                Err(_) => inspect_and_verify_fapp_prehashed(&archive, &fallback_policy)
+                    .map_err(|e| format!("ram fapp verification failed: {e}"))?,
+            };
+            store.mount_verified_fapp_package(expected_app_id.as_deref(), verified)
+        })
+        .await
+        .map_err(|e| format!("ram fapp trusted preverified mount join error: {e}"))?
+    }
+
     /// Convenience wrapper using default community-compatible verification policy.
     pub fn mount_ram_fapp_bytes(
         &self,
@@ -578,205 +678,6 @@ impl RamFappMountStore {
         let policy = FappVerificationPolicy::default().allow_self_signed_community(true);
         self.mount_ram_fapp_bytes_with_policy(expected_app_id, raw_fapp_bytes, &policy)
     }
-}
-
-struct AotInFlightGuard {
-    state: Arc<super::runtime_server::RuntimeServerState>,
-    claims: Vec<(super::fapp_cache::PreparedHtmlCacheKey, tokio::sync::watch::Sender<bool>)>,
-}
-
-impl AotInFlightGuard {
-    fn finish_key(&mut self, key: &super::fapp_cache::PreparedHtmlCacheKey) {
-        self.state.aot_in_flight.lock().remove(key);
-        if let Some(pos) = self.claims.iter().position(|(k, _)| k == key) {
-            let (_, tx) = self.claims.swap_remove(pos);
-            let _ = tx.send(true);
-        }
-    }
-}
-
-impl Drop for AotInFlightGuard {
-    fn drop(&mut self) {
-        if !self.claims.is_empty() {
-            let mut map = self.state.aot_in_flight.lock();
-            for (k, tx) in self.claims.drain(..) {
-                map.remove(&k);
-                let _ = tx.send(true);
-            }
-        }
-        if self.state.aot_active_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.state.aot_idle_notify.notify_waiters();
-        }
-    }
-}
-
-fn run_aot_batch_blocking(
-    state: &Arc<super::runtime_server::RuntimeServerState>,
-    guard: &mut AotInFlightGuard,
-    source: super::fapp_serve::HtmlCapabilitySource,
-    app_id: String,
-    slug: String,
-    raw_bytes: Bytes,
-    keys: Vec<super::fapp_cache::PreparedHtmlCacheKey>,
-) {
-    use super::fapp_serve::{build_fapp_head_bridge_script, resolve_html_source_meta, rewrite_fapp_html_root_paths_cow};
-    use super::runtime_html::{
-        PREPARED_TOKEN_PLACEHOLDER, PreScannedSceneHtml, build_fapp_html_etag, epoch_etag_tag,
-        finalize_prepared_html, is_patchable_session_token,
-    };
-    use super::tour_bridge::SceneHostBridgeConfig;
-
-    let mut missing = Vec::with_capacity(keys.len());
-    for key in keys {
-        if state.response_cache.get_html(&key).is_some()
-            || state.response_cache.get_html_disk_sync(&key, &state.token).is_some()
-        {
-            guard.finish_key(&key);
-            continue;
-        }
-        missing.push(key);
-    }
-    if missing.is_empty() {
-        return;
-    }
-
-    let epoch = state.response_cache.cache_epoch();
-    let epoch_tag = epoch_etag_tag(&epoch);
-    let want_disk = state.response_cache.has_disk_cache();
-    let raw_html = String::from_utf8_lossy(&raw_bytes);
-    let (capability, is_playable_game, tour_hint, csp) = resolve_html_source_meta(&source, &raw_html);
-    let use_placeholder = want_disk
-        && is_patchable_session_token(&state.token)
-        && !raw_html.contains(PREPARED_TOKEN_PLACEHOLDER);
-    let active_tok = if use_placeholder { PREPARED_TOKEN_PLACEHOLDER } else { state.token.as_str() };
-
-    let app_prefix = format!("/s/{active_tok}/fapp/{app_id}");
-    let rpc_url = format!("/s/{active_tok}/fapp-rpc/{app_id}");
-    let vendor_url = format!("/s/{active_tok}/vendor/three@0.180.0/three.module.js");
-    let events_url = format!("/s/{active_tok}/events");
-
-    let rewritten = rewrite_fapp_html_root_paths_cow(&raw_html, &app_prefix);
-    let head_bridge = build_fapp_head_bridge_script(&app_prefix, &rpc_url);
-    let scanned = PreScannedSceneHtml::scan(rewritten.as_ref(), &vendor_url, true);
-
-    let mut disk_writes = Vec::with_capacity(missing.len());
-    for key in missing {
-        #[cfg(test)]
-        super::fapp_serve::record_test_html_prepare(&app_id);
-
-        let prepared = scanned.render_variant(
-            Some(&head_bridge),
-            &SceneHostBridgeConfig {
-                scene_slug: &slug,
-                events_url: &events_url,
-                autoplay_tour: key.autoplay_tour,
-                interaction_mode: key.interaction,
-                tour_hint: tour_hint.clone(),
-                is_playable_game,
-                initial_muted: key.muted,
-                preload: key.preload,
-                dpr_mode: key.dpr,
-                capability,
-            },
-        );
-        let etag = build_fapp_html_etag(
-            "fapp-html", &key.sha256, &epoch_tag, key.interaction, key.autoplay_tour, key.muted, key.preload, key.dpr,
-        );
-        let out = finalize_prepared_html(prepared, &state.token, use_placeholder, etag, csp.clone());
-        let etag_copy = out.cached.etag.clone();
-        // Publish to L1 RAM and wake any waiting HTTP GET BEFORE performing L2 disk fsync!
-        state.response_cache.insert_html(key.clone(), out.cached);
-        guard.finish_key(&key);
-        if let Some(tpl) = out.disk_template {
-            disk_writes.push((key, etag_copy, tpl));
-        }
-    }
-    for (key, etag, tpl) in disk_writes {
-        state.response_cache.put_html_disk_sync(
-            &key, &epoch, &etag, &tpl.csp, &tpl.template_bytes, &tpl.token_offsets,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn schedule_aot_batch(
-    state: Arc<super::runtime_server::RuntimeServerState>,
-    source: super::fapp_serve::HtmlCapabilitySource,
-    slot: &'static str,
-    app_id: String,
-    slug: String,
-    sha256: String,
-    raw_bytes: Bytes,
-    interaction: SceneInteractionMode,
-    autoplay_tour: bool,
-) {
-    use super::fapp_cache::PreparedHtmlCacheKey;
-
-    if !state.is_aot_preprepare_enabled() { return; }
-    let Ok(handle) = tokio::runtime::Handle::try_current() else { return; };
-    let dpr = state.active_dpr_mode();
-    let active_muted = state.active_muted();
-    let candidates = [
-        PreparedHtmlCacheKey {
-            app_or_slug: app_id.clone(), slot, sha256: sha256.clone(), interaction, autoplay_tour,
-            muted: true, preload: true, dpr,
-        },
-        PreparedHtmlCacheKey {
-            app_or_slug: app_id.clone(), slot, sha256, interaction, autoplay_tour,
-            muted: active_muted, preload: false, dpr,
-        },
-    ];
-    let mut claimed_keys = Vec::with_capacity(2);
-    let mut claims = Vec::with_capacity(2);
-    {
-        let mut inflight = state.aot_in_flight.lock();
-        for key in candidates {
-            if state.response_cache.get_html(&key).is_none() && !inflight.contains_key(&key) {
-                let (tx, rx) = tokio::sync::watch::channel(false);
-                inflight.insert(key.clone(), rx);
-                claimed_keys.push(key.clone());
-                claims.push((key, tx));
-            }
-        }
-    }
-    if claimed_keys.is_empty() { return; }
-    state.aot_active_count.fetch_add(1, Ordering::AcqRel);
-    let mut guard = AotInFlightGuard { state: Arc::clone(&state), claims };
-    handle.spawn(async move {
-        tokio::task::yield_now().await;
-        let Ok(_permit) = state.aot_semaphore.acquire().await else {
-            drop(guard);
-            return;
-        };
-        let state_bg = Arc::clone(&state);
-        let _ = tokio::task::spawn_blocking(move || {
-            run_aot_batch_blocking(&state_bg, &mut guard, source, app_id, slug, raw_bytes, claimed_keys);
-            drop(guard);
-        })
-        .await;
-    });
-}
-
-/// Schedules a low-priority background AOT pre-prepare for a RAM-mounted `.fapp` (`preload=1` & `0`).
-pub(super) fn schedule_ram_app_aot_preprepare(
-    state: Arc<super::runtime_server::RuntimeServerState>,
-    ram_app: Arc<RamMountedApp>,
-) {
-    state.ram_store.seed_poster_from_ram_app(&ram_app, None);
-    let Some(asset) = ram_app.entry_asset() else { return; };
-    let (interaction, autoplay_tour) = ram_app.resolve_playback(None, None);
-    let (app_id, slug) = (ram_app.app_id.clone(), ram_app.slug.clone());
-    schedule_aot_batch(
-        state,
-        super::fapp_serve::HtmlCapabilitySource::Ram(ram_app),
-        "ram",
-        app_id,
-        slug,
-        asset.sha256,
-        asset.bytes,
-        interaction,
-        autoplay_tour,
-    );
 }
 
 #[cfg(test)]

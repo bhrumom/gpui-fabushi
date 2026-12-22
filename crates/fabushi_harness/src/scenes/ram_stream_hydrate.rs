@@ -10,19 +10,17 @@ use std::sync::atomic::Ordering;
 use axum::body::Bytes;
 
 use crate::apps::infer_mime_type;
-use crate::apps::installer::InstalledAppStatus;
 use crate::apps::interactive_spec::InteractivePluginSpec;
 use crate::apps::manifest::{FABUSHI_FAPP_MIME_TYPE, FabushiAppManifestV1, is_valid_app_id};
 use crate::apps::package::{
-    FappVerificationPolicy, inspect_and_verify_fapp, sha256_hex, verify_bytes_sha256_ct,
+    FappVerificationPolicy, PreHashedFappBytes, inspect_and_verify_fapp_prehashed, sha256_hex,
 };
 
 use super::disk_cache::{SceneDiskCache, SceneDiskCacheKey};
-use super::fapp_serve::{resolve_effective_fapp_playback, resolve_fapp_asset_with_fallback};
 use super::poster_cache::{MAX_POSTER_ENTRY_BYTES, ScenePosterCache};
 use super::ram_stream::{
     RamFappMountStore, RamMountedApp, RamMountedAppSummary, RamMountedAsset, RamStreamMountSpec,
-    RemoteStreamAssetFetcher, schedule_aot_batch, schedule_ram_app_aot_preprepare,
+    RemoteStreamAssetFetcher,
 };
 
 /// Maximum compressed `.fapp` archive size eligible for single-RTT bulk ZIP RAM mount (16 MiB).
@@ -81,6 +79,27 @@ pub type RemoteFappArchiveFetcher = Arc<
         + Sync,
 >;
 
+/// Race-free async archive fetcher receiving `(app_id, version, expected_sha256)` per call so
+/// concurrent hydrations/prefetches never overwrite a shared global expected-SHA closure.
+pub type RemoteFappArchiveFetcherWithSha = Arc<
+    dyn Fn(
+            String,
+            String,
+            Option<String>,
+        )
+            -> Pin<Box<dyn Future<Output = Result<Option<RamFetchedFappArchive>, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Per-app remote metadata hint (`version`, `expected_sha256`) registered once for background
+/// neighbor pre-hydration without racing on global fetcher state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteFappAppHint {
+    pub version: String,
+    pub expected_sha256: Option<String>,
+}
+
 /// Request parameters for [`RamFappMountStore::hydrate_remote_fapp`].
 pub struct RemoteFappMountRequest {
     pub app_id: String,
@@ -118,42 +137,72 @@ async fn lookup_cached_archive(
     app_id: &str,
     version: &str,
     package_sha256: &str,
-) -> Option<(Vec<u8>, Option<String>)> {
-    let hit = if !package_sha256.trim().is_empty() {
+) -> Option<(PreHashedFappBytes, Option<String>)> {
+    let clean_sha = package_sha256.trim();
+    let clean_ver = version.trim();
+    let hit = if !clean_sha.is_empty() && !clean_ver.is_empty() {
         cache
-            .get(SceneDiskCacheKey::new(app_id, version, package_sha256.trim()))
+            .get(SceneDiskCacheKey::new(app_id, clean_ver, clean_sha))
+            .await
+            .ok()
+            .flatten()
+    } else if !clean_ver.is_empty() {
+        cache
+            .get_by_app_version(app_id.to_string(), clean_ver.to_string(), None)
             .await
             .ok()
             .flatten()
     } else {
         cache
-            .get_by_app_version(app_id.to_string(), version.to_string(), None)
+            .get_latest_by_app_id(app_id.to_string(), None)
             .await
             .ok()
             .flatten()
     };
     hit.filter(|e| !e.bytes.is_empty() && e.bytes.starts_with(b"PK\x03\x04"))
-        .map(|e| (e.bytes, e.meta.verified_policy_tag))
+        .map(|e| {
+            let prehashed =
+                PreHashedFappBytes::from_verified_shared(Arc::new(e.bytes), e.meta.sha256);
+            (prehashed, e.meta.verified_policy_tag)
+        })
 }
 
-fn persist_archive_to_disk_background(
+fn persist_archive_to_disk_background_prehashed(
     cache: &SceneDiskCache,
     app_id: &str,
     version: &str,
-    package_sha256: &str,
-    bytes: Vec<u8>,
+    archive: &PreHashedFappBytes,
     etag: Option<String>,
     verified_policy_tag: Option<String>,
 ) {
-    let key = SceneDiskCacheKey::new(app_id, version, package_sha256);
-    cache.put_writeback_verified(
+    let key = SceneDiskCacheKey::new(app_id, version, archive.sha256());
+    cache.put_writeback_prehashed(
         key,
-        bytes,
+        archive,
         etag,
         Some(FABUSHI_FAPP_MIME_TYPE.to_string()),
         None,
         verified_policy_tag,
     );
+}
+
+enum ResolvedArchiveFetcher {
+    Legacy(RemoteFappArchiveFetcher),
+    WithSha(RemoteFappArchiveFetcherWithSha),
+}
+
+impl ResolvedArchiveFetcher {
+    async fn fetch(
+        &self,
+        app_id: String,
+        version: String,
+        expected_sha: Option<String>,
+    ) -> Result<Option<RamFetchedFappArchive>, String> {
+        match self {
+            Self::Legacy(f) => (f)(app_id, version).await,
+            Self::WithSha(f) => (f)(app_id, version, expected_sha).await,
+        }
+    }
 }
 
 pub(super) fn seed_poster_bytes_into_cache(
@@ -194,9 +243,9 @@ impl RamMountedApp {
         if self.archive_upgrade_attempted.load(Ordering::Acquire) {
             return false;
         }
-        let archive_fetcher = store.archive_fetcher();
+        let fetcher = store.resolve_archive_fetcher(None);
         let disk_cache = store.disk_cache();
-        if archive_fetcher.is_none() && disk_cache.is_none() {
+        if fetcher.is_none() && disk_cache.is_none() {
             return false;
         }
         let _guard = self.archive_upgrade_lock.lock().await;
@@ -211,36 +260,67 @@ impl RamMountedApp {
         }
         let _mark_on_exit = MarkAttemptedOnDrop(&self.archive_upgrade_attempted);
 
+        let hint = store.remote_app_hint(&self.app_id);
+        let eff_ver = if !self.version.trim().is_empty() {
+            self.version.clone()
+        } else {
+            hint.as_ref().map(|h| h.version.clone()).unwrap_or_default()
+        };
+        let entry_sha = self.entry_asset().map(|a| a.sha256);
+        let self_pkg_sha = (!self.package_sha256.trim().is_empty()
+            && entry_sha.as_deref() != Some(self.package_sha256.trim()))
+        .then(|| self.package_sha256.trim().to_ascii_lowercase());
+        let eff_expected_sha = self_pkg_sha.or_else(|| hint.and_then(|h| h.expected_sha256));
+
         let mut from_disk = false;
         let mut fetched_etag: Option<String> = None;
-        let raw_from_disk = match &disk_cache {
-            Some(cache) => lookup_cached_archive(cache, &self.app_id, &self.version, &self.package_sha256)
-                .await
-                .filter(|(b, _)| b.len() <= MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES)
-                .map(|(b, _)| b),
+        let prehashed_from_disk = match &disk_cache {
+            Some(cache) => lookup_cached_archive(
+                cache,
+                &self.app_id,
+                &eff_ver,
+                eff_expected_sha.as_deref().unwrap_or(""),
+            )
+            .await
+            .filter(|(p, _)| p.bytes().len() <= MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES)
+            .filter(|(p, _)| {
+                eff_expected_sha
+                    .as_deref()
+                    .is_none_or(|exp| p.matches_sha256_ct(exp))
+            })
+            .map(|(p, _)| p),
             None => None,
         };
-        let raw_bytes = match raw_from_disk {
-            Some(bytes) => {
+        let prehashed = match prehashed_from_disk {
+            Some(p) => {
                 from_disk = true;
-                bytes
+                p
             }
             None => {
-                let Some(fetcher) = archive_fetcher else {
+                let Some(ref f) = fetcher else {
                     return false;
                 };
-                match (fetcher)(self.app_id.clone(), self.version.clone()).await {
+                match f
+                    .fetch(self.app_id.clone(), eff_ver.clone(), eff_expected_sha.clone())
+                    .await
+                {
                     Ok(Some(archive))
                         if !archive.bytes.is_empty()
                             && archive.bytes.len() <= MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES =>
                     {
+                        let p = PreHashedFappBytes::from_vec(archive.bytes);
                         if let Some(ref expected) = archive.sha256
-                            && !verify_bytes_sha256_ct(&archive.bytes, expected)
+                            && !p.matches_sha256_ct(expected)
+                        {
+                            return false;
+                        }
+                        if let Some(ref expected) = eff_expected_sha
+                            && !p.matches_sha256_ct(expected)
                         {
                             return false;
                         }
                         fetched_etag = archive.etag;
-                        archive.bytes
+                        p
                     }
                     _ => return false,
                 }
@@ -250,9 +330,9 @@ impl RamMountedApp {
         let expected_app_id = self.app_id.clone();
         let policy = store.verification_policy();
         let policy_tag = policy.policy_fingerprint();
-        let bytes_for_cache = (!from_disk && disk_cache.is_some()).then(|| raw_bytes.clone());
+        let prehashed_bg = prehashed.clone();
         let unpacked = tokio::task::spawn_blocking(move || {
-            let verified = inspect_and_verify_fapp(&raw_bytes, &policy)
+            let verified = inspect_and_verify_fapp_prehashed(&prehashed_bg, &policy)
                 .map_err(|e| format!("ram archive upgrade failed: {e}"))?;
             if !verified.manifest.id.eq_ignore_ascii_case(&expected_app_id) {
                 return Err("archive manifest id mismatch".to_string());
@@ -282,14 +362,14 @@ impl RamMountedApp {
                 ));
             }
             Ok::<(String, Option<String>, Vec<(String, RamMountedAsset)>), String>((
-                verified.package_sha256,
+                verified.manifest.version,
                 cover_rel,
                 extracted,
             ))
         })
         .await;
 
-        let Ok(Ok((pkg_sha, cover_rel, extracted))) = unpacked else {
+        let Ok(Ok((manifest_ver, cover_rel, extracted))) = unpacked else {
             return false;
         };
 
@@ -302,18 +382,25 @@ impl RamMountedApp {
                 net_delta = net_delta.saturating_add(added_len.saturating_sub(prev_len));
             }
         }
+        self.archive_complete.store(true, Ordering::Release);
         if net_delta > 0 {
             self.total_bytes.fetch_add(net_delta, Ordering::Relaxed);
             store.account_growth(&self.app_id, net_delta);
         }
         store.seed_poster_from_ram_app(self, cover_rel.as_deref());
-        if let (Some(cache), Some(archive_bytes)) = (&disk_cache, bytes_for_cache) {
-            persist_archive_to_disk_background(
+        if !from_disk
+            && let Some(ref cache) = disk_cache
+        {
+            let persist_ver = if !eff_ver.is_empty() {
+                eff_ver.as_str()
+            } else {
+                manifest_ver.as_str()
+            };
+            persist_archive_to_disk_background_prehashed(
                 cache,
                 &self.app_id,
-                &self.version,
-                &pkg_sha,
-                archive_bytes,
+                persist_ver,
+                &prehashed,
                 fetched_etag,
                 Some(policy_tag),
             );
@@ -362,17 +449,36 @@ impl RamFappMountStore {
         select_bidirectional_window(&seq, active_idx, swipe_dir)
     }
 
+    fn resolve_archive_fetcher(
+        &self,
+        req_fetcher: Option<RemoteFappArchiveFetcher>,
+    ) -> Option<ResolvedArchiveFetcher> {
+        if let Some(f) = req_fetcher {
+            return Some(ResolvedArchiveFetcher::Legacy(f));
+        }
+        if let Some(f) = self.archive_fetcher_with_sha() {
+            return Some(ResolvedArchiveFetcher::WithSha(f));
+        }
+        self.archive_fetcher().map(ResolvedArchiveFetcher::Legacy)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn try_fetch_and_mount_archive(
         self: &Arc<Self>,
         app_id: &str,
         version: &str,
         expected_pkg_sha: &str,
         enforce_single_rtt_cap: bool,
-        fetcher: &RemoteFappArchiveFetcher,
+        fetcher: &ResolvedArchiveFetcher,
         policy: FappVerificationPolicy,
         disk_cache: Option<&SceneDiskCache>,
     ) -> Result<Option<RamMountedAppSummary>, String> {
-        let Ok(Some(archive)) = (fetcher)(app_id.to_string(), version.to_string()).await else {
+        let clean_expected = expected_pkg_sha.trim();
+        let expected_opt = (!clean_expected.is_empty()).then(|| clean_expected.to_ascii_lowercase());
+        let Ok(Some(archive)) = fetcher
+            .fetch(app_id.to_string(), version.to_string(), expected_opt)
+            .await
+        else {
             return Ok(None);
         };
         if archive.bytes.is_empty()
@@ -380,27 +486,27 @@ impl RamFappMountStore {
         {
             return Ok(None);
         }
-        let expected_ok = expected_pkg_sha.trim().is_empty()
-            || verify_bytes_sha256_ct(&archive.bytes, expected_pkg_sha.trim());
+        // Single-pass SHA-256 verification: compute ONCE and reuse for expected_sha, header sha,
+        // inspect_and_verify_fapp_prehashed, and background disk writeback!
+        let prehashed = PreHashedFappBytes::from_vec(archive.bytes);
+        let expected_ok = clean_expected.is_empty() || prehashed.matches_sha256_ct(clean_expected);
         let hdr_ok = archive
             .sha256
             .as_deref()
-            .is_none_or(|s| verify_bytes_sha256_ct(&archive.bytes, s));
+            .is_none_or(|s| prehashed.matches_sha256_ct(s));
         if !expected_ok || !hdr_ok {
             return Ok(None);
         }
-        let bytes_for_cache = disk_cache.is_some().then(|| archive.bytes.clone());
         let policy_tag = policy.policy_fingerprint();
         let summary = self
-            .mount_ram_fapp_bytes_async(Some(app_id.to_string()), archive.bytes, policy)
+            .mount_ram_fapp_prehashed_async(Some(app_id.to_string()), prehashed.clone(), policy)
             .await?;
-        if let (Some(cache), Some(archive_bytes)) = (disk_cache, bytes_for_cache) {
-            persist_archive_to_disk_background(
+        if let Some(cache) = disk_cache {
+            persist_archive_to_disk_background_prehashed(
                 cache,
                 &summary.app_id,
                 &summary.version,
-                &summary.package_sha256,
-                archive_bytes,
+                &prehashed,
                 archive.etag,
                 Some(policy_tag),
             );
@@ -409,7 +515,8 @@ impl RamFappMountStore {
     }
 
     /// Background opportunistic hydrator for an unmounted neighbor `app_id` using `SceneDiskCache`
-    /// or `RemoteFappArchiveFetcher` (invoked during `[N-1, N, N+1, N+2]` AOT pre-hydration).
+    /// or the race-free `RemoteFappArchiveFetcherWithSha` / `RemoteFappArchiveFetcher` (invoked
+    /// during `[N-1, N, N+1, N+2]` AOT pre-hydration).
     pub(super) async fn try_background_hydrate_by_id(self: &Arc<Self>, app_id: &str) -> bool {
         let clean_id = app_id.trim();
         if !is_valid_app_id(clean_id) {
@@ -417,25 +524,52 @@ impl RamFappMountStore {
         }
         if let Some(existing) = self.get(clean_id) {
             self.seed_poster_from_ram_app(&existing, None);
-            return true;
+            if existing.is_archive_complete() {
+                return true;
+            }
         }
         let policy = self.verification_policy();
+        let policy_fp = policy.policy_fingerprint();
         let disk_cache = self.disk_cache();
+        let hint = self.remote_app_hint(clean_id);
+        let hint_ver = hint.as_ref().map(|h| h.version.as_str()).unwrap_or("");
+        let hint_sha = hint
+            .as_ref()
+            .and_then(|h| h.expected_sha256.as_deref())
+            .unwrap_or("");
         if let Some(ref cache) = disk_cache
-            && let Some((cached_bytes, _)) = lookup_cached_archive(cache, clean_id, "", "").await
-            && self
-                .mount_ram_fapp_bytes_async(Some(clean_id.to_string()), cached_bytes, policy.clone())
-                .await
-                .is_ok()
+            && let Some((prehashed, verified_tag)) =
+                lookup_cached_archive(cache, clean_id, hint_ver, hint_sha).await
         {
-            return true;
+            let sha_ok = hint_sha.is_empty() || prehashed.matches_sha256_ct(hint_sha);
+            if sha_ok {
+                let trusted_fast = verified_tag.as_deref() == Some(policy_fp.as_str());
+                let mounted = if trusted_fast {
+                    self.mount_trusted_cached_fapp_preverified_async(
+                        Some(clean_id.to_string()),
+                        prehashed,
+                        policy.clone(),
+                    )
+                    .await
+                } else {
+                    self.mount_ram_fapp_prehashed_async(
+                        Some(clean_id.to_string()),
+                        prehashed,
+                        policy.clone(),
+                    )
+                    .await
+                };
+                if mounted.is_ok() {
+                    return true;
+                }
+            }
         }
-        if let Some(ref fetcher) = self.archive_fetcher()
+        if let Some(ref fetcher) = self.resolve_archive_fetcher(None)
             && let Ok(Some(_)) = self
                 .try_fetch_and_mount_archive(
                     clean_id,
-                    "",
-                    "",
+                    hint_ver,
+                    hint_sha,
                     true,
                     fetcher,
                     policy,
@@ -451,54 +585,82 @@ impl RamFappMountStore {
     /// Hydrates a remote `.fapp` into RAM using the fastest available path and pre-seeds
     /// `ScenePosterCache` RAM LRU with embedded `manifest.interactive.coverAsset` bytes:
     /// 1. Existing matching RAM mount (`0 ms`).
-    /// 2. Persistent bounded disk cache hit (`< 2 ms`, zero network RTTs).
+    /// 2. Persistent bounded disk cache hit (`< 2 ms`, single hash, zero network RTTs).
     /// 3. Single-RTT `.fapp` ZIP download + `spawn_blocking` unpack for multi-file (`file_count > 1`)
-    ///    or compact (`<= 16 MiB`) packages — mounting every file at once!
+    ///    or compact (`<= 16 MiB`) packages — mounting every file at once with single-pass SHA-256!
     /// 4. Graceful fallback to single-entry streaming (`/apps/stream/...`) if archive fetch is unavailable.
     pub async fn hydrate_remote_fapp(
         self: &Arc<Self>,
         req: RemoteFappMountRequest,
     ) -> Result<RamMountedAppSummary, String> {
         let clean_id = req.app_id.trim().to_string();
-        let clean_ver = req.version.trim().to_string();
         if !is_valid_app_id(&clean_id) {
             return Err(format!("invalid app_id `{}`", req.app_id));
         }
-        if let Some(existing) = self.get(&clean_id) {
-            let ver_ok = clean_ver.is_empty() || existing.version == clean_ver;
-            let sha_ok = req.package_sha256.trim().is_empty()
-                || existing
-                    .package_sha256
-                    .eq_ignore_ascii_case(req.package_sha256.trim());
-            if ver_ok && sha_ok {
-                self.seed_poster_from_ram_app(&existing, None);
-                self.notify_mounted(&existing);
-                return Ok(existing.summary());
-            }
-        }
-
+        let hint = self.remote_app_hint(&clean_id);
+        let clean_ver = if !req.version.trim().is_empty() {
+            req.version.trim().to_string()
+        } else {
+            hint.as_ref().map(|h| h.version.clone()).unwrap_or_default()
+        };
+        let eff_sha = if !req.package_sha256.trim().is_empty() {
+            req.package_sha256.trim().to_ascii_lowercase()
+        } else {
+            hint.and_then(|h| h.expected_sha256).unwrap_or_default()
+        };
         let disk_cache = req.disk_cache.or_else(|| self.disk_cache());
-        let archive_fetcher = req.archive_fetcher.or_else(|| self.archive_fetcher());
+        let archive_fetcher = self.resolve_archive_fetcher(req.archive_fetcher);
+        let existing_partial = match self.get(&clean_id) {
+            Some(existing)
+                if (clean_ver.is_empty() || existing.version == clean_ver)
+                    && (eff_sha.is_empty()
+                        || existing.package_sha256.eq_ignore_ascii_case(&eff_sha)) =>
+            {
+                if existing.is_archive_complete()
+                    || (disk_cache.is_none() && archive_fetcher.is_none())
+                {
+                    self.seed_poster_from_ram_app(&existing, None);
+                    self.notify_mounted(&existing);
+                    return Ok(existing.summary());
+                }
+                Some(existing)
+            }
+            _ => None,
+        };
 
         if let Some(ref cache) = disk_cache
-            && let Some((cached_bytes, verified_tag)) =
-                lookup_cached_archive(cache, &clean_id, &clean_ver, &req.package_sha256).await
+            && let Some((prehashed, verified_tag)) =
+                lookup_cached_archive(cache, &clean_id, &clean_ver, &eff_sha).await
         {
-            let expected_sha = req.package_sha256.trim();
-            let trusted_fast = expected_sha.len() == 64
-                && verified_tag.as_deref() == Some(req.verification_policy.policy_fingerprint().as_str());
-            let mounted = if trusted_fast {
-                self.mount_trusted_cached_fapp_bytes_async(Some(clean_id.clone()), cached_bytes, expected_sha.to_string(), req.verification_policy.clone()).await
-            } else {
-                self.mount_ram_fapp_bytes_async(Some(clean_id.clone()), cached_bytes, req.verification_policy.clone()).await
-            };
-            if let Ok(summary) = mounted {
-                return Ok(summary);
+            let sha_ok = eff_sha.is_empty() || prehashed.matches_sha256_ct(&eff_sha);
+            if sha_ok {
+                let trusted_fast = verified_tag.as_deref()
+                    == Some(req.verification_policy.policy_fingerprint().as_str())
+                    && (eff_sha.len() == 64 || eff_sha.is_empty());
+                let mounted = if trusted_fast {
+                    self.mount_trusted_cached_fapp_preverified_async(
+                        Some(clean_id.clone()),
+                        prehashed,
+                        req.verification_policy.clone(),
+                    )
+                    .await
+                } else {
+                    self.mount_ram_fapp_prehashed_async(
+                        Some(clean_id.clone()),
+                        prehashed,
+                        req.verification_policy.clone(),
+                    )
+                    .await
+                };
+                if let Ok(summary) = mounted {
+                    return Ok(summary);
+                }
             }
         }
 
-        let prefer_archive =
-            should_prefer_single_rtt_archive(req.file_count, req.archive_size_bytes);
+        let prefer_archive = existing_partial.is_some()
+            || should_prefer_single_rtt_archive(req.file_count, req.archive_size_bytes);
+        let enforce_cap = existing_partial.is_none();
         let mut archive_tried = false;
         let mut last_archive_err: Option<String> = None;
         if prefer_archive && let Some(ref fetcher) = archive_fetcher {
@@ -507,8 +669,8 @@ impl RamFappMountStore {
                 .try_fetch_and_mount_archive(
                     &clean_id,
                     &clean_ver,
-                    &req.package_sha256,
-                    true,
+                    &eff_sha,
+                    enforce_cap,
                     fetcher,
                     req.verification_policy.clone(),
                     disk_cache.as_ref(),
@@ -519,6 +681,11 @@ impl RamFappMountStore {
                 Ok(None) => {}
                 Err(err) => last_archive_err = Some(err),
             }
+        }
+        if let Some(existing) = existing_partial {
+            self.seed_poster_from_ram_app(&existing, None);
+            self.notify_mounted(&existing);
+            return Ok(existing.summary());
         }
 
         if let Some(stream_fetcher) = req.stream_fetcher
@@ -534,7 +701,7 @@ impl RamFappMountStore {
                 app_id: clean_id,
                 version: clean_ver,
                 slug: req.slug,
-                package_sha256: req.package_sha256,
+                package_sha256: eff_sha,
                 entry_rel_path: entry_rel,
                 html_bytes: index_asset.bytes,
                 html_sha256: index_asset.sha256,
@@ -563,7 +730,7 @@ impl RamFappMountStore {
                 .try_fetch_and_mount_archive(
                     &clean_id,
                     &clean_ver,
-                    &req.package_sha256,
+                    &eff_sha,
                     false,
                     fetcher,
                     req.verification_policy,
@@ -620,172 +787,5 @@ impl RamFappMountStore {
             }
         }
         results
-    }
-}
-
-/// Resolves `[N-1, N, N+1, N+2]` around `active_app_id` (from `ram_store.feed_sequence()` or
-/// installed `.fapp` catalog) and schedules background AOT pre-hydration + cover poster seeding.
-pub(super) fn resolve_and_prewarm_bidirectional_window(
-    state: &Arc<super::runtime_server::RuntimeServerState>,
-    active_app_id: &str,
-    swipe_dir: i8,
-    include_active_aot: bool,
-) -> Vec<String> {
-    let mut window = state
-        .ram_store
-        .bidirectional_neighbor_app_ids(active_app_id, swipe_dir);
-    let from_feed_seq = !window.is_empty();
-    if window.is_empty()
-        && let Some(inst) = state.fapp_host.read().as_ref().map(|h| Arc::clone(&h.installer))
-    {
-        let installed_ids: Vec<String> = inst
-            .list_installed()
-            .into_iter()
-            .filter(|r| r.status == InstalledAppStatus::Active)
-            .map(|r| r.app_id)
-            .collect();
-        if let Some(idx) = installed_ids
-            .iter()
-            .position(|id| id.eq_ignore_ascii_case(active_app_id.trim()))
-        {
-            window = select_bidirectional_window(&installed_ids, idx, swipe_dir);
-        }
-    }
-    if window.is_empty() {
-        let trimmed = active_app_id.trim();
-        if !trimmed.is_empty() {
-            window.push(trimmed.to_string());
-        }
-    }
-    if from_feed_seq {
-        let refs: Vec<&str> = window.iter().map(String::as_str).collect();
-        state.ram_store.set_pinned_apps(&refs);
-    }
-    for id in &window {
-        if include_active_aot || !id.eq_ignore_ascii_case(active_app_id.trim()) {
-            schedule_fapp_aot_preprepare(Arc::clone(state), id);
-        }
-    }
-    window
-}
-
-/// Schedules a low-priority background AOT pre-prepare + `ScenePosterCache` cover pre-seed for a
-/// RAM-mounted, installed, or disk/archive-hydratable `.fapp`.
-pub(super) fn schedule_fapp_aot_preprepare(
-    state: Arc<super::runtime_server::RuntimeServerState>,
-    app_id: &str,
-) {
-    if !state.is_aot_preprepare_enabled() {
-        return;
-    }
-    if let Some(ram_app) = state.ram_store.get(app_id) {
-        schedule_ram_app_aot_preprepare(state, ram_app);
-        return;
-    }
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let installer = state
-        .fapp_host
-        .read()
-        .as_ref()
-        .map(|h| Arc::clone(&h.installer));
-    if let Some(inst) = installer
-        && let Some(rec) = inst.get_installed_arc(app_id)
-    {
-        let web_index = rec
-            .manifest
-            .entry
-            .web_index
-            .as_deref()
-            .unwrap_or("ui/web/index.html")
-            .to_string();
-        let cover_rel = rec
-            .manifest
-            .interactive
-            .as_ref()
-            .and_then(|i| i.cover_asset.as_deref())
-            .or(rec.manifest.icon.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let poster_cache = state.ram_store.poster_cache();
-        let rec_bg = Arc::clone(&rec);
-        let state_track = Arc::clone(&state);
-        state.aot_active_count.fetch_add(1, Ordering::AcqRel);
-        handle.spawn(async move {
-            struct ActiveGuard(Arc<super::runtime_server::RuntimeServerState>);
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    if self.0.aot_active_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        self.0.aot_idle_notify.notify_waiters();
-                    }
-                }
-            }
-            let _active = ActiveGuard(state_track);
-            let Ok(Ok(asset)) = tokio::task::spawn_blocking(move || {
-                if let (Some(pc), Some(rel)) = (poster_cache, cover_rel) {
-                    let is_game = rec_bg.manifest.category.eq_ignore_ascii_case("game")
-                        || rec_bg
-                            .manifest
-                            .interactive
-                            .as_ref()
-                            .is_some_and(|i| i.asset_kind.is_game());
-                    let fapp_key =
-                        ScenePosterCache::fapp_poster_key(&rec_bg.app_id, &rec_bg.manifest.version);
-                    if !pc.has_ram(&fapp_key)
-                        && let Ok(cover_asset) =
-                            resolve_fapp_asset_with_fallback(&inst, &rec_bg, &rel)
-                    {
-                        seed_poster_bytes_into_cache(
-                            &pc,
-                            &rec_bg.app_id,
-                            &rec_bg.manifest.version,
-                            is_game,
-                            &cover_asset.to_shared_bytes(),
-                        );
-                    }
-                }
-                inst.resolve_verified_asset_arc(&rec_bg.app_id, &web_index)
-            })
-            .await
-            else {
-                return;
-            };
-            let (interaction, autoplay_tour) =
-                resolve_effective_fapp_playback(&rec.manifest, None, None);
-            schedule_aot_batch(
-                state,
-                super::fapp_serve::HtmlCapabilitySource::Installed(Arc::clone(&rec)),
-                rec.active_slot.dir_name(),
-                rec.app_id.clone(),
-                rec.manifest.slug.clone(),
-                asset.sha256.clone(),
-                asset.to_shared_bytes(),
-                interaction,
-                autoplay_tour,
-            );
-        });
-        return;
-    }
-
-    if state.ram_store.disk_cache().is_some() || state.ram_store.archive_fetcher().is_some() {
-        let aid = app_id.trim().to_string();
-        if aid.is_empty() {
-            return;
-        }
-        state.aot_active_count.fetch_add(1, Ordering::AcqRel);
-        handle.spawn(async move {
-            struct HydrateActiveGuard(Arc<super::runtime_server::RuntimeServerState>);
-            impl Drop for HydrateActiveGuard {
-                fn drop(&mut self) {
-                    if self.0.aot_active_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-                        self.0.aot_idle_notify.notify_waiters();
-                    }
-                }
-            }
-            let _guard = HydrateActiveGuard(Arc::clone(&state));
-            let _ = state.ram_store.try_background_hydrate_by_id(&aid).await;
-        });
     }
 }

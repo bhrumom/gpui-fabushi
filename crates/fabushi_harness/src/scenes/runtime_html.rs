@@ -331,6 +331,15 @@ pub(super) struct PreScannedSceneHtml<'a> {
 impl<'a> PreScannedSceneHtml<'a> {
     pub(super) fn scan(raw_html: &'a str, vendor_three_url: &str, has_extra_head: bool) -> Self {
         let profile = super::scene_profiler::profile_scene_html(raw_html);
+        Self::scan_with_profile(raw_html, vendor_three_url, has_extra_head, profile)
+    }
+
+    pub(super) fn scan_with_profile(
+        raw_html: &'a str,
+        vendor_three_url: &str,
+        has_extra_head: bool,
+        profile: super::scene_profiler::ScenePerfProfile,
+    ) -> Self {
         let rewritten = rewrite_threejs_vendor_urls_cow(raw_html, vendor_three_url);
         let html: &str = rewritten.as_ref();
         let head_insert_pos = find_head_open_end(html)
@@ -650,111 +659,5 @@ pub(super) fn rewrite_js_vendor_if_needed(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prepare_rewrites_any_three_version_addons_and_canonical_vendor_without_double_prefix() {
-        let sample = concat!(
-            "<!doctype html><HTML><HEAD>",
-            r#"<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.174.0/examples/jsm/","three-core":"https://unpkg.com/three@0.187.0/build/three.core.min.js","offline-mod":"/vendor/three@0.180.0/build/three.module.js","offline-addons":"/vendor/three@0.180.0/examples/jsm/","already":"/s/tok/vendor/three@0.180.0/three.module.js"}}</script>"#,
-            "</HEAD><BODY><canvas id='c'></canvas></BODY></HTML>"
-        );
-        let out = prepare_scene_html_for_runtime(
-            sample,
-            "/s/tok/vendor/three@0.180.0/three.module.js",
-            "/s/tok/events",
-            "world-slices-xl",
-            true,
-            SceneInteractionMode::Browse,
-        );
-        assert!(out.contains(r#""three":"/s/tok/vendor/three@0.180.0/three.module.js""#));
-        assert!(out.contains(r#""three/addons/":"/s/tok/vendor/three@0.180.0/examples/jsm/""#));
-        assert!(out.contains(r#""three-core":"/s/tok/vendor/three@0.180.0/three.core.min.js""#));
-        assert!(out.contains(r#""offline-mod":"/s/tok/vendor/three@0.180.0/three.module.js""#));
-        assert!(out.contains(r#""offline-addons":"/s/tok/vendor/three@0.180.0/examples/jsm/""#));
-        assert!(out.contains(r#""already":"/s/tok/vendor/three@0.180.0/three.module.js""#));
-        assert!(!out.contains("/s/tok/s/tok/"));
-        assert!(!out.contains("cdn.jsdelivr.net/npm/three@"));
-        assert!(!out.contains("unpkg.com/three@"));
-        assert!(out.contains("window.__FABUSHI_RUNTIME_SHIM__"));
-        assert!(out.contains("window.__FABUSHI_SCENE_HOST__"));
-        assert!(out.contains("fabushi:scene-command"));
-        assert!(out.contains("unhandledrejection"));
-        assert!(out.contains("webglcontextlost"));
-
-        // Preload shim MUST be injected right after <HEAD> (before importmap/head scripts and </HEAD>).
-        let head_open_end = out.find("<HEAD>").unwrap() + "<HEAD>".len();
-        let shim_pos = out.find("window.__FABUSHI_RUNTIME_SHIM__").unwrap();
-        let importmap_pos = out.find("importmap").unwrap();
-        let head_close_pos = out.find("</HEAD>").unwrap();
-        assert!(shim_pos > head_open_end && shim_pos < importmap_pos && shim_pos < head_close_pos);
-
-        let script_pos = out.find("window.__FABUSHI_SCENE_HOST__").unwrap();
-        let body_close_pos = out.rfind("</BODY>").unwrap();
-        assert!(script_pos < body_close_pos);
-    }
-
-    #[test]
-    fn prepare_falls_back_to_html_close_or_append_when_body_absent() {
-        let html_only = "<!doctype html><html><canvas></canvas></HTML>";
-        let out1 = prepare_scene_html_for_runtime(
-            html_only,
-            "/s/tok/vendor/three@0.180.0/three.module.js",
-            "/s/tok/events",
-            "frag",
-            false,
-            SceneInteractionMode::Explore,
-        );
-        assert!(out1.find("window.__FABUSHI_SCENE_HOST__").unwrap() < out1.rfind("</HTML>").unwrap());
-
-        let bare = "<canvas id='c'></canvas>";
-        let out2 = prepare_scene_html_for_runtime(
-            bare,
-            "",
-            "/s/tok/events",
-            "bare",
-            true,
-            SceneInteractionMode::Browse,
-        );
-        assert!(out2.starts_with(bare));
-        assert!(out2.contains("window.__FABUSHI_SCENE_HOST__"));
-    }
-
-    #[test]
-    fn video_stage_html_escapes_and_injects_bridge() {
-        let out = render_video_stage_html(
-            "https://example.com/demo.mp4",
-            Some("https://example.com/poster.jpg"),
-            "Wave Garden <4:5>",
-            "/s/tok/events",
-            "wave-garden",
-        );
-        assert!(out.contains(r#"src="https://example.com/demo.mp4""#));
-        assert!(out.contains(r#"poster="https://example.com/poster.jpg""#));
-        assert!(out.contains("Wave Garden &lt;4:5&gt;"));
-        assert!(out.contains("window.__FABUSHI_SCENE_HOST__"));
-    }
-
-    #[test]
-    fn prepare_places_early_command_queue_before_body_even_without_head() {
-        let no_head = "<!doctype html><html><body><script>window.booted=true;</script></body></html>";
-        let out = prepare_scene_html_for_runtime_with_options(
-            no_head,
-            "/s/tok/vendor/three@0.180.0/three.module.js",
-            "/s/tok/events",
-            "no-head-scene",
-            true,
-            SceneInteractionMode::Browse,
-            true,
-            true,
-            SceneDprMode::Auto,
-        );
-        let shim_pos = out.find("window.__FABUSHI_CMD_QUEUE__").unwrap();
-        let body_script_pos = out.find("window.booted=true;").unwrap();
-        let full_bridge_pos = out.rfind("window.__FABUSHI_SCENE_HOST__ = hostApi").unwrap();
-        let body_close_pos = out.rfind("</body>").unwrap();
-        assert!(shim_pos < body_script_pos, "early shim must precede <body> scripts");
-        assert!(body_script_pos < full_bridge_pos && full_bridge_pos < body_close_pos);
-    }
-}
+#[path = "runtime_html_tests.rs"]
+mod tests;

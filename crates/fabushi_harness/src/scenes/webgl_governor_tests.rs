@@ -37,7 +37,7 @@ fn node_available() -> bool {
 
 #[test]
 fn static_aot_governor_exports_zero_flicker_invariants_and_head_ordering() {
-    assert_eq!(WEBGL_GOVERNOR_CACHE_EPOCH, "webgl-gov-v3-tbdr-120hz");
+    assert_eq!(WEBGL_GOVERNOR_CACHE_EPOCH, "webgl-gov-v4-adaptive-120hz");
     assert_eq!(SceneDprMode::Extreme.as_str(), "extreme");
     assert_eq!(SceneDprMode::parse_str("extreme"), SceneDprMode::Extreme);
     assert_eq!(SceneDprMode::parse_str("DRS"), SceneDprMode::Extreme);
@@ -59,7 +59,7 @@ fn static_aot_governor_exports_zero_flicker_invariants_and_head_ordering() {
     let gov = build_webgl_governor_script();
     for needle in [
         "window.__FABUSHI_WEBGL_GOVERNOR__",
-        "webgl-gov-v3-tbdr-120hz",
+        "webgl-gov-v4-adaptive-120hz",
         "preserveDrawingBuffer",
         "powerPreference",
         "texImage2D",
@@ -437,7 +437,7 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
   const env = createEnv('auto', 2.0, heavyAot, false);
   const w = env.sandbox;
   const gov = w.__FABUSHI_WEBGL_GOVERNOR__;
-  assert.strictEqual(gov.version, 'webgl-gov-v3-tbdr-120hz');
+  assert.strictEqual(gov.version, 'webgl-gov-v4-adaptive-120hz');
   assert.strictEqual(w.devicePixelRatio, 1.0, 'heavy scene DPR statically capped to 1.0 before boot');
 
   const canvas = new w.HTMLCanvasElement();
@@ -481,9 +481,16 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
   assert.strictEqual(gl.texDims.get(stub2x2).ifmt, GL.RGBA16F);
   assert.strictEqual(gl.texDims.get(stub2x2).type, GL.HALF_FLOAT);
 
+  const powFbo = { id: 'powFbo' };
+  gl.bindFramebuffer(GL.FRAMEBUFFER, powFbo);
   gl.bindTexture(GL.TEXTURE_2D, pow512);
   gl.texStorage2D(GL.TEXTURE_2D, 1, GL.RGB32F, 512, 512);
+  gl.bindFramebuffer(GL.FRAMEBUFFER, null);
   assert.strictEqual(gl.texDims.get(pow512).ifmt, GL.RGB16F);
+  const nonFboStorage = { id: 'nonFbo32f' };
+  gl.bindTexture(GL.TEXTURE_2D, nonFboStorage);
+  gl.texStorage2D(GL.TEXTURE_2D, 1, GL.RGB32F, 512, 512);
+  assert.strictEqual(gl.texDims.get(nonFboStorage).ifmt, GL.RGB32F, 'non-FBO texStorage2D float DataTexture stays 32F');
 
   gl.bindRenderbuffer(GL.RENDERBUFFER, rb1024);
   gl.renderbufferStorage(GL.RENDERBUFFER, GL.RGBA32F, 1024, 1024);
@@ -596,7 +603,7 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
   assert.deepStrictEqual(gl.calls.find(c => c[0] === 'viewport'), ['viewport', 0, 0, 448, 288]);
   assert.deepStrictEqual(gl.calls.find(c => c[0] === 'scissor'), ['scissor', 0, 0, 448, 288]);
 
-  // 448x288 auxiliary FBO clamps to min 256x256; main 794x446 post-process FBO is NOT halved!
+  // 448x288 auxiliary FBO clamps to min 256x256; main post-process FBO matches canvas budget (640x360) and is NOT halved!
   const smallAux = { id: 'smallAux' }, mainRt = { id: 'mainRt' };
   gl.bindTexture(GL.TEXTURE_2D, smallAux);
   gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA8, 448, 288, 0, GL.RGBA, GL.UNSIGNED_BYTE, null);
@@ -604,7 +611,8 @@ function createEnv(dprMode, nativeDpr, aot, withWebkitXpc) {
   gl.bindFramebuffer(GL.FRAMEBUFFER, null);
   gl.bindTexture(GL.TEXTURE_2D, mainRt);
   gl.texImage2D(GL.TEXTURE_2D, 0, GL.RGBA32F, 794, 446, 0, GL.RGBA, GL.FLOAT, null);
-  assert.deepStrictEqual([gl.texDims.get(mainRt).w, gl.texDims.get(mainRt).h], [794, 446]);
+  assert.deepStrictEqual([canvas.width, canvas.height], [640, 360]);
+  assert.deepStrictEqual([gl.texDims.get(mainRt).w, gl.texDims.get(mainRt).h], [640, 360]);
   assert.strictEqual(gl.texDims.get(mainRt).ifmt, GL.RGBA16F);
 
   // Dynamic mode switching honors ultra-heavy tiers (turbo=0.75, auto=0.88, crisp=2.0)

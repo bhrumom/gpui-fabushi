@@ -14,21 +14,40 @@ pub mod disk_cache;
 mod fapp_cache;
 pub mod fapp_serve;
 mod fapp_serve_helpers;
+mod fapp_serve_profile;
 pub mod origin_store;
 pub mod poster_cache;
+mod prepared_disk_cache;
 pub mod ram_stream;
+mod ram_stream_aot;
 mod ram_stream_hydrate;
 pub mod runtime_html;
 pub mod runtime_server;
+mod runtime_server_handlers;
 pub mod scene_profiler;
 pub mod tools;
 pub mod tour_bridge;
 mod tour_bridge_js;
+mod tour_bridge_ready_js;
 mod tour_bridge_shim_js;
 pub mod vendor;
+mod webgl_governor_drs_js;
+pub mod webgl_governor_glsl_js;
 pub mod webgl_governor_js;
+mod webgl_governor_patch_js;
+mod webgl_governor_shader_patch_js;
+#[cfg(test)]
+mod bridge_lifecycle_tests;
 #[cfg(test)]
 mod webgl_governor_tests;
+#[cfg(test)]
+mod webgl_governor_v4_edge_tests;
+#[cfg(test)]
+mod webgl_governor_v4_fleet_tests;
+#[cfg(test)]
+mod webgl_governor_v4_m4_tests;
+#[cfg(test)]
+mod webgl_governor_v4_tests;
 
 pub use disk_cache::{
     DEFAULT_SCENE_DISK_CACHE_MAX_BYTES, DEFAULT_SCENE_DISK_CACHE_MAX_ENTRIES,
@@ -44,13 +63,14 @@ pub use poster_cache::{
     DEFAULT_POSTER_DISK_MAX_BYTES, DEFAULT_POSTER_RAM_MAX_BYTES, MAX_POSTER_ENTRY_BYTES,
     ScenePosterCache,
 };
+pub use crate::apps::package::PreHashedFappBytes;
 pub use ram_stream::{
     BIDIRECTIONAL_PREHYDRATE_WINDOW, MAX_RAM_FAPP_ENTRIES, MAX_RAM_FAPP_STORE_BYTES,
     MAX_RAM_STREAM_ASSET_BYTES, MAX_SINGLE_RTT_FAPP_ARCHIVE_BYTES, RamFappMountStore,
     RamFetchedFappArchive, RamMountedApp, RamMountedAppSummary, RamMountedAsset,
-    RamStreamMountSpec, RamStreamedAsset, RemoteFappArchiveFetcher, RemoteFappMountRequest,
-    RemoteStreamAssetFetcher, bidirectional_neighbor_indices, select_bidirectional_window,
-    should_prefer_single_rtt_archive,
+    RamStreamMountSpec, RamStreamedAsset, RemoteFappAppHint, RemoteFappArchiveFetcher,
+    RemoteFappArchiveFetcherWithSha, RemoteFappMountRequest, RemoteStreamAssetFetcher,
+    bidirectional_neighbor_indices, select_bidirectional_window, should_prefer_single_rtt_archive,
 };
 pub use runtime_html::{
     SceneInteractionMode, prepare_scene_html_for_runtime,
@@ -62,7 +82,10 @@ pub use runtime_server::{
     SceneRuntimeUrlOptions,
 };
 pub use scene_profiler::{
-    AotGovernorConfig, ScenePerfProfile, compute_aot_governor_config, profile_scene_html,
+    AotGovernorConfig, MAX_MULTI_FILE_PROFILE_JS_FILES, MAX_MULTI_FILE_PROFILE_TOTAL_BYTES,
+    MULTI_FILE_PROFILE_INDEX_THRESHOLD_BYTES, ScenePerfProfile, compute_aot_governor_config,
+    is_profileable_bundle_js_asset, profile_scene_chunks, profile_scene_html,
+    profile_scene_html_with_assets, profile_verified_fapp_package,
 };
 pub use tools::{
     MAX_SCENE_TOOL_CONTROLS_HINT_CHARS, MAX_SCENE_TOOL_DESCRIPTION_CHARS,
@@ -77,7 +100,8 @@ pub use tour_bridge::{
     SceneControlCommand, SceneDprMode, SceneHostBridgeConfig, SceneTourBridgeHint,
     build_runtime_preload_shim_script, build_runtime_preload_shim_script_with_aot,
     build_runtime_preload_shim_script_with_options, build_scene_host_bridge_script,
-    scene_resume_view_js, scene_set_muted_js,
+    scene_clear_preload_flag_js, scene_resume_view_js, scene_set_evicting_js,
+    scene_set_host_scroll_ownership_js, scene_set_muted_js, scene_set_swipe_lock_until_js,
 };
 pub use vendor::{
     BUNDLED_THREE_R180_ADDON_PATHS, THREE_R180_ADDONS_PREFIX, THREE_R180_MIT_LICENSE,

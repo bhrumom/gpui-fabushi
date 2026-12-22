@@ -102,52 +102,218 @@ fn has_token_near(haystack: &[u8], needle: &[u8], ctx: &[&[u8]], radius: usize) 
     false
 }
 
-/// Profiles raw scene HTML/JS bytes with zero heap allocation and computes a deterministic
-/// `0..=100` static GPU workload score.
-pub fn profile_scene_html(html: &str) -> ScenePerfProfile {
-    let b = html.as_bytes();
-    let html_bytes = b.len();
-    let shader_count = count_bytes(b, b"ShaderMaterial", 256)
-        .max(count_bytes(b, b"createShader", 256))
-        .max(count_bytes(b, b"fragmentShader", 256));
+/// Index HTML byte threshold (`16 KiB`) below which multi-file `.fapp` bundles aggregate
+/// sibling `.js`/`.mjs` assets into [`ScenePerfProfile`] so small shell-HTML scenes (e.g.
+/// `lanternfall`, `first-light`, `whopper-ad-recreation`) receive accurate GPU load scores.
+pub const MULTI_FILE_PROFILE_INDEX_THRESHOLD_BYTES: usize = 16 * 1024;
+/// Maximum external `.js`/`.mjs` files scanned during multi-file bundle profiling.
+pub const MAX_MULTI_FILE_PROFILE_JS_FILES: usize = 512;
+/// Maximum aggregate JS bytes scanned during multi-file bundle profiling (8 MiB).
+pub const MAX_MULTI_FILE_PROFILE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
-    let uses_three_js = [b"THREE.".as_slice(), b"WebGLRenderer", b"three@", b"isWebGLRenderTarget", b"isBufferGeometry"]
-        .iter().any(|t| contains_bytes(b, t));
-    let uses_raw_webgl2 = [b"getContext(\"webgl2\")".as_slice(), b"getContext('webgl2')", b"getContext(\"webgl\")", b"getContext('webgl')", b"WEBGL_debug_renderer_info"]
-        .iter().any(|t| contains_bytes(b, t));
-    let has_webgl = uses_three_js || uses_raw_webgl2;
-    let has_effect_composer = [b"EffectComposer".as_slice(), b"UnrealBloomPass", b"ShaderPass", b"OutputPass"]
-        .iter().any(|t| contains_bytes(b, t));
-    let has_float_rt = [b"FloatType".as_slice(), b"RGBA32F", b"RGB32F", b"EXT_color_buffer_float"]
-        .iter().any(|t| contains_bytes(b, t));
+/// Returns `true` when `rel_path` is a non-vendored `.js` or `.mjs` bundle script eligible
+/// for multi-file GPU workload profiling (skips bundled Three.js core/module runtime files).
+pub fn is_profileable_bundle_js_asset(rel_path: &str) -> bool {
+    let clean = rel_path.trim();
+    let lower_ext_ok = clean
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"));
+    if !lower_ext_ok {
+        return false;
+    }
+    let file_name = clean.rsplit('/').next().unwrap_or(clean);
+    !matches!(
+        file_name.to_ascii_lowercase().as_str(),
+        "three.module.js"
+            | "three.module.min.js"
+            | "three.core.js"
+            | "three.core.min.js"
+            | "three.min.js"
+            | "three.js"
+            | "three.cjs"
+    )
+}
 
-    let shadow_ctx: &[&[u8]] = &[b"shadow", b"depthTexture", b"mapSize", b"DEPTH_COMPONENT", b"new G1(", b"WebGLRenderTarget"];
-    let has_4k_shadows = has_token_near(b, b"4096", shadow_ctx, 160);
-    let has_2k_shadows = has_token_near(b, b"2048", shadow_ctx, 160);
-    let has_bloom = contains_bytes(b, b"UnrealBloomPass") || contains_bytes(b, b"BloomPass") || contains_ascii_ci(b, b"bloom");
-    let has_ssao = contains_bytes(b, b"SSAO") || contains_bytes(b, b"GTAO") || contains_bytes(b, b"AO_FRAG")
-        || contains_ascii_ci(b, b"ambientOcclusion") || (contains_bytes(b, b"screenPos(") && contains_bytes(b, b"occ"));
-    let has_raymarch_or_ssr = [b"raymarch".as_slice(), b"volumetric", b"march_steps", b"screenSpaceReflection"]
-        .iter().any(|t| contains_ascii_ci(b, t))
-        || [b"uSteps".as_slice(), b"SSR", b"traceViewRay"].iter().any(|t| contains_bytes(b, t));
-    let has_gl_finish = contains_bytes(b, b".finish()");
-    let has_preserve_drawing_buffer = contains_bytes(b, b"preserveDrawingBuffer");
-    let has_msaa = contains_bytes(b, b"renderbufferStorageMultisample")
-        || contains_bytes(b, b"samples:") || contains_bytes(b, b"samples =")
-        || has_token_near(b, b"antialias", &[b":true", b": true", b":!0"], 24);
-    let has_canvas2d_upload = has_webgl
-        && [b"getContext(\"2d\")".as_slice(), b"getContext('2d')", b"CanvasTexture"]
+/// Profiles one or more raw HTML/JS byte slices with zero heap allocation and computes a
+/// deterministic `0..=100` static GPU workload score.
+pub fn profile_scene_chunks<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> ScenePerfProfile {
+    let mut html_bytes = 0usize;
+    let mut shader_mat_count = 0u32;
+    let mut create_shader_count = 0u32;
+    let mut frag_shader_count = 0u32;
+    let mut uses_three_js = false;
+    let mut uses_raw_webgl2 = false;
+    let mut has_effect_composer = false;
+    let mut has_float_rt = false;
+    let mut has_4k_shadows = false;
+    let mut has_2k_shadows = false;
+    let mut has_bloom = false;
+    let mut has_ssao = false;
+    let mut saw_screen_pos = false;
+    let mut saw_occ = false;
+    let mut has_raymarch_or_ssr = false;
+    let mut has_gl_finish = false;
+    let mut has_preserve_drawing_buffer = false;
+    let mut has_msaa = false;
+    let mut saw_canvas2d_token = false;
+    let mut render_calls = 0u32;
+    let mut set_rt_calls = 0u32;
+    let mut has_midpass_copy = false;
+
+    let shadow_ctx: &[&[u8]] = &[
+        b"shadow",
+        b"depthTexture",
+        b"mapSize",
+        b"DEPTH_COMPONENT",
+        b"new G1(",
+        b"WebGLRenderTarget",
+    ];
+
+    for b in chunks {
+        if b.is_empty() {
+            continue;
+        }
+        html_bytes = html_bytes.saturating_add(b.len());
+        if shader_mat_count < 256 {
+            shader_mat_count = shader_mat_count
+                .saturating_add(count_bytes(b, b"ShaderMaterial", 256 - shader_mat_count))
+                .min(256);
+        }
+        if create_shader_count < 256 {
+            create_shader_count = create_shader_count
+                .saturating_add(count_bytes(b, b"createShader", 256 - create_shader_count))
+                .min(256);
+        }
+        if frag_shader_count < 256 {
+            frag_shader_count = frag_shader_count
+                .saturating_add(count_bytes(b, b"fragmentShader", 256 - frag_shader_count))
+                .min(256);
+        }
+        if !uses_three_js {
+            uses_three_js = [
+                b"THREE.".as_slice(),
+                b"WebGLRenderer",
+                b"three@",
+                b"isWebGLRenderTarget",
+                b"isBufferGeometry",
+            ]
             .iter()
             .any(|t| contains_bytes(b, t));
-    let multi_pass_count = count_bytes(b, b".render(", 64)
-        .saturating_add(count_bytes(b, b"setRenderTarget(", 64));
-    let has_midpass_copy = [
-        b"copyTextureToTexture".as_slice(),
-        b"copyFramebufferToTexture",
-        b"copyTexSubImage2D",
-    ]
-    .iter()
-    .any(|t| contains_bytes(b, t));
+        }
+        if !uses_raw_webgl2 {
+            uses_raw_webgl2 = [
+                b"getContext(\"webgl2\"".as_slice(),
+                b"getContext('webgl2'",
+                b"getContext(\"webgl\"",
+                b"getContext('webgl'",
+                b"getContext(\"experimental-webgl\"",
+                b"getContext('experimental-webgl'",
+                b"WEBGL_debug_renderer_info",
+            ]
+            .iter()
+            .any(|t| contains_bytes(b, t));
+        }
+        if !has_effect_composer {
+            has_effect_composer = [
+                b"EffectComposer".as_slice(),
+                b"UnrealBloomPass",
+                b"ShaderPass",
+                b"OutputPass",
+            ]
+            .iter()
+            .any(|t| contains_bytes(b, t));
+        }
+        if !has_float_rt {
+            has_float_rt = [
+                b"FloatType".as_slice(),
+                b"RGBA32F",
+                b"RGB32F",
+                b"EXT_color_buffer_float",
+            ]
+            .iter()
+            .any(|t| contains_bytes(b, t));
+        }
+        if !has_4k_shadows {
+            has_4k_shadows = has_token_near(b, b"4096", shadow_ctx, 160);
+        }
+        if !has_2k_shadows {
+            has_2k_shadows = has_token_near(b, b"2048", shadow_ctx, 160);
+        }
+        if !has_bloom {
+            has_bloom = contains_bytes(b, b"UnrealBloomPass")
+                || contains_bytes(b, b"BloomPass")
+                || contains_ascii_ci(b, b"bloom");
+        }
+        if !has_ssao {
+            has_ssao = contains_bytes(b, b"SSAO")
+                || contains_bytes(b, b"GTAO")
+                || contains_bytes(b, b"AO_FRAG")
+                || contains_ascii_ci(b, b"ambientOcclusion");
+            if !has_ssao {
+                saw_screen_pos |= contains_bytes(b, b"screenPos(");
+                saw_occ |= contains_bytes(b, b"occ");
+                has_ssao = saw_screen_pos && saw_occ;
+            }
+        }
+        if !has_raymarch_or_ssr {
+            has_raymarch_or_ssr = [
+                b"raymarch".as_slice(),
+                b"volumetric",
+                b"march_steps",
+                b"screenSpaceReflection",
+            ]
+            .iter()
+            .any(|t| contains_ascii_ci(b, t))
+                || [b"uSteps".as_slice(), b"SSR", b"traceViewRay"]
+                    .iter()
+                    .any(|t| contains_bytes(b, t));
+        }
+        if !has_gl_finish {
+            has_gl_finish = contains_bytes(b, b".finish()");
+        }
+        if !has_preserve_drawing_buffer {
+            has_preserve_drawing_buffer = contains_bytes(b, b"preserveDrawingBuffer");
+        }
+        if !has_msaa {
+            has_msaa = contains_bytes(b, b"renderbufferStorageMultisample")
+                || contains_bytes(b, b"samples:")
+                || contains_bytes(b, b"samples =")
+                || has_token_near(b, b"antialias", &[b":true", b": true", b":!0"], 24);
+        }
+        if !saw_canvas2d_token {
+            saw_canvas2d_token = [
+                b"getContext(\"2d\"".as_slice(),
+                b"getContext('2d'",
+                b"CanvasTexture",
+            ]
+            .iter()
+            .any(|t| contains_bytes(b, t));
+        }
+        if render_calls < 64 {
+            render_calls = render_calls
+                .saturating_add(count_bytes(b, b".render(", 64 - render_calls))
+                .min(64);
+        }
+        if set_rt_calls < 64 {
+            set_rt_calls = set_rt_calls
+                .saturating_add(count_bytes(b, b"setRenderTarget(", 64 - set_rt_calls))
+                .min(64);
+        }
+        if !has_midpass_copy {
+            has_midpass_copy = [
+                b"copyTextureToTexture".as_slice(),
+                b"copyFramebufferToTexture",
+                b"copyTexSubImage2D",
+            ]
+            .iter()
+            .any(|t| contains_bytes(b, t));
+        }
+    }
+
+    let shader_count = shader_mat_count.max(create_shader_count).max(frag_shader_count);
+    let has_webgl = uses_three_js || uses_raw_webgl2;
+    let has_canvas2d_upload = has_webgl && saw_canvas2d_token;
+    let multi_pass_count = render_calls.saturating_add(set_rt_calls);
 
     let mut score: u16 = if has_webgl { 14 } else { 4 };
     score += if shader_count >= 25 { 18 } else if shader_count >= 10 { 12 } else if shader_count >= 4 { 6 } else { 0 };
@@ -171,6 +337,60 @@ pub fn profile_scene_html(html: &str) -> ScenePerfProfile {
         has_preserve_drawing_buffer, has_msaa, has_canvas2d_upload, multi_pass_count,
         has_midpass_copy, gpu_load_score: score.min(100) as u8,
     }
+}
+
+/// Profiles raw scene HTML/JS bytes with zero heap allocation and computes a deterministic
+/// `0..=100` static GPU workload score.
+pub fn profile_scene_html(html: &str) -> ScenePerfProfile {
+    profile_scene_chunks([html.as_bytes()])
+}
+
+/// Profiles `index_html`, aggregating sibling `.js`/`.mjs` chunks whenever
+/// `index_html.len() < MULTI_FILE_PROFILE_INDEX_THRESHOLD_BYTES` (16 KiB).
+pub fn profile_scene_html_with_assets<'a>(
+    index_html: &'a str,
+    extra_js_chunks: impl IntoIterator<Item = &'a [u8]>,
+) -> ScenePerfProfile {
+    if index_html.len() >= MULTI_FILE_PROFILE_INDEX_THRESHOLD_BYTES {
+        return profile_scene_html(index_html);
+    }
+    let mut remaining = MAX_MULTI_FILE_PROFILE_TOTAL_BYTES;
+    let bounded = extra_js_chunks
+        .into_iter()
+        .take(MAX_MULTI_FILE_PROFILE_JS_FILES)
+        .map_while(|chunk| {
+            if remaining == 0 {
+                return None;
+            }
+            let take_len = chunk.len().min(remaining);
+            remaining -= take_len;
+            Some(&chunk[..take_len])
+        });
+    profile_scene_chunks(std::iter::once(index_html.as_bytes()).chain(bounded))
+}
+
+/// Profiles a verified `.fapp` archive, automatically aggregating sibling `.js`/`.mjs` files
+/// when its `web_index` HTML is smaller than [`MULTI_FILE_PROFILE_INDEX_THRESHOLD_BYTES`].
+pub fn profile_verified_fapp_package(
+    pkg: &crate::apps::package::VerifiedFappPackage,
+) -> ScenePerfProfile {
+    let web_index = pkg
+        .manifest
+        .entry
+        .web_index
+        .as_deref()
+        .unwrap_or("ui/web/index.html");
+    let Some(entry_bytes) = pkg.files.get(web_index) else {
+        return ScenePerfProfile::default();
+    };
+    let index_html = String::from_utf8_lossy(entry_bytes);
+    profile_scene_html_with_assets(
+        &index_html,
+        pkg.files
+            .iter()
+            .filter(|(rel, _)| is_profileable_bundle_js_asset(rel))
+            .map(|(_, bytes)| bytes.as_slice()),
+    )
 }
 
 /// Computes the deterministic static-at-boot [`AotGovernorConfig`] for a profiled scene and

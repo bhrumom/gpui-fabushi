@@ -1,12 +1,33 @@
 //! Unified Scene Host, True Visual-Ready Handshake, Auto-Tour, Keyboard-Takeover, Preload
-//! Self-Freeze, and Focus bridge JavaScript template (`window.__FABUSHI_SCENE_HOST__`) injected
-//! before `</body>`.
+//! Self-Freeze, and Focus bridge JavaScript template (`window.__FABUSHI_SCENE_HOST__` and
+//! `window.__fabushiSceneBridge`) injected before `</body>`.
 //!
-//! Reads `window.__FABUSHI_BRIDGE_CFG__` emitted right before it by [`super::tour_bridge`] and
-//! drains any early commands queued in `window.__FABUSHI_CMD_QUEUE__` by the `<head>` shim.
+//! Assembled once via `OnceLock<String>` from core lifecycle/input/bridge controls here plus
+//! tour-driver & zero-poll visual-ready detection in [`super::tour_bridge_ready_js`].
 
-pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
-(function() {
+use std::sync::OnceLock;
+
+use super::tour_bridge_ready_js::SCENE_HOST_BRIDGE_READY_JS;
+
+/// Returns the assembled `<script>` body installing `window.__FABUSHI_SCENE_HOST__` and
+/// `window.__fabushiSceneBridge`.
+pub(super) fn scene_host_bridge_body() -> &'static str {
+    static BODY: OnceLock<String> = OnceLock::new();
+    BODY.get_or_init(|| {
+        let mut out = String::with_capacity(
+            SCENE_HOST_BRIDGE_CORE_JS.len() + SCENE_HOST_BRIDGE_READY_JS.len() + 48,
+        );
+        out.push_str("<script>\n(function() {\n");
+        out.push_str(SCENE_HOST_BRIDGE_CORE_JS);
+        out.push('\n');
+        out.push_str(SCENE_HOST_BRIDGE_READY_JS);
+        out.push_str("\n})();\n</script>");
+        out
+    })
+    .as_str()
+}
+
+const SCENE_HOST_BRIDGE_CORE_JS: &str = r#"
   if (window.__FABUSHI_SCENE_HOST__ && !window.__FABUSHI_SCENE_HOST__.__isEarlyStub) return;
   const CFG = window.__FABUSHI_BRIDGE_CFG__ || {};
   const SLUG = String(CFG.slug || 'scene');
@@ -25,6 +46,7 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
   const rawSetInterval = (SHIM && SHIM.nativeSetInterval) || window.setInterval.bind(window);
   const rawClearInterval = (SHIM && SHIM.nativeClearInterval) || window.clearInterval.bind(window);
   const rawRaf = (SHIM && SHIM.nativeRaf) || (typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame.bind(window) : null);
+  const rawCancelRaf = (SHIM && SHIM.nativeCancelRaf) || (typeof window.cancelAnimationFrame === 'function' ? window.cancelAnimationFrame.bind(window) : null);
   const bootOriginMs = (SHIM && typeof SHIM.getBootStartMs === 'function') ? SHIM.getBootStartMs() : rawNow();
 
   let interactionMode = IS_PASSIVE_CINEMA
@@ -34,8 +56,12 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
   let muted = (SHIM && typeof SHIM.isMuted === 'function') ? !!SHIM.isMuted() : !!(CFG.initialMuted || (PRELOAD && !hostResumedFromPreload));
   let suspended = !!(SHIM && typeof SHIM.isSuspendedState === 'function' && SHIM.isSuspendedState());
   let autoTourRequested = AUTOPLAY_TOUR;
+  let hostOwnsScroll = false, swipeLockUntilMs = 0, isEvicting = false;
   let lastSwipeAt = 0, wheelAcc = 0, wheelTimer = null, touchY0 = null;
   let readyEmitted = false, firstFrameEmitted = false, visualReadyComplete = false;
+  let visualWatchStarted = false, readyWatchGen = 0;
+  let readyObserver = null, readyTransitionHandler = null, readyLoadHandler = null, readyRafId = null;
+  let loaderDeadlineTimer = null, modFallbackTimer = null, readyPromiseTimer = null, safetyTimer = null;
   let errorCount = 0, tourInitialized = false, tourDriver = 'none', tourSupported = false;
   let tourState = (interactionMode === 'explore') ? 'interactive' : 'none';
   let tourDurationSecs = (TOUR_HINT && typeof TOUR_HINT.durationSecs === 'number' && TOUR_HINT.durationSecs > 0) ? TOUR_HINT.durationSecs : null;
@@ -115,6 +141,7 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
     if (firstFrameEmitted) return;
     firstFrameEmitted = true;
     visualReadyComplete = true;
+    cleanupReadyWatch();
     const tag = String(reason || (isStillPreloading() ? 'preload' : 'live'));
     const bootMs = Math.max(0, Math.round(rawNow() - bootOriginMs));
     signalReady(tag);
@@ -189,7 +216,7 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
   }
   function triggerSwipe(dir) {
     const now = rawNow();
-    if (now - lastSwipeAt < 280) return;
+    if (now < swipeLockUntilMs || now - lastSwipeAt < 280) { wheelAcc = 0; return; }
     lastSwipeAt = now; wheelAcc = 0;
     emit(dir > 0 ? 'swipe_next' : 'swipe_prev', '');
   }
@@ -219,50 +246,6 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
     if (s.length === 1 && /[A-Za-z]/.test(s)) return { key: s.toLowerCase(), code: 'Key' + s.toUpperCase() };
     return { key: s, code: s };
   }
-  function isButtonActionable(el) {
-    if (!el || !el.isConnected || typeof el.click !== 'function') return false;
-    if (el.disabled || el.hidden || el.hasAttribute('disabled') || el.hasAttribute('hidden')) return false;
-    try {
-      const st = window.getComputedStyle(el);
-      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') return false;
-      const op = parseFloat(st.opacity);
-      if (isFinite(op) && op <= 0.05) return false;
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    } catch (_) { return true; }
-  }
-  function isPlayButtonCurrentlyPlaying(el) {
-    if (!el) return false;
-    try {
-      if ((el.classList && el.classList.contains('playing')) || el.getAttribute('aria-pressed') === 'true') return true;
-      const label = (String(el.textContent || '') + ' ' + String(el.getAttribute('aria-label') || '') + ' ' + String(el.getAttribute('title') || '')).toLowerCase();
-      if (/(pause|stop|暂停|停止|⏸|❚❚)/.test(label) && !/(play|start|播放|▶)/.test(label)) return true;
-    } catch (_) {}
-    return false;
-  }
-  function findFirstActionableElement(selectors) {
-    for (let i = 0; i < selectors.length; i++) {
-      const sel = String(selectors[i] || '').trim();
-      if (!sel) continue;
-      try {
-        const list = document.querySelectorAll(sel);
-        for (let j = 0; j < list.length; j++) { if (isButtonActionable(list[j])) return list[j]; }
-      } catch (_) {}
-    }
-    return null;
-  }
-  function findTriggerButton() {
-    const list = [];
-    if (TOUR_HINT && TOUR_HINT.triggerSelector) list.push(TOUR_HINT.triggerSelector);
-    list.push('[data-tour-start]', '#launch', '#play', '#m-film');
-    return findFirstActionableElement(list);
-  }
-  function findPauseButton() {
-    const list = [];
-    if (TOUR_HINT && TOUR_HINT.pauseSelector) list.push(TOUR_HINT.pauseSelector);
-    list.push('[data-tour-pause]', '#bPause', '#toggle');
-    return findFirstActionableElement(list);
-  }
   function setMediaMuted(flag) {
     muted = !!flag;
     if (SHIM) SHIM.setMuted(muted);
@@ -270,197 +253,36 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
     if (!muted) wakeSceneAudioHooks();
     emitTourState(false);
   }
-  function getDirectorHandle() {
-    if (window.director && typeof window.director.startTour === 'function') return window.director;
-    if (window.__controls && typeof window.__controls.startTour === 'function') return window.__controls;
-    return null;
+  function clearPreloadFlag() {
+    hostResumedFromPreload = true;
+    if (SHIM && typeof SHIM.markHostResumedFromPreload === 'function') SHIM.markHostResumedFromPreload();
   }
-  function detectTourDriver() {
-    const hintMode = (TOUR_HINT && TOUR_HINT.mode) ? String(TOUR_HINT.mode).toLowerCase() : '';
-    if (hintMode === 'none' || (TOUR_HINT && TOUR_HINT.supported === false)) { tourDriver = 'none'; tourSupported = false; return 'none'; }
-    if (window.__FABUSHI_TOUR__ && typeof window.__FABUSHI_TOUR__.start === 'function') {
-      tourDriver = 'fabushi_tour'; tourSupported = true;
-      if (typeof window.__FABUSHI_TOUR__.duration === 'number' && window.__FABUSHI_TOUR__.duration > 0) tourDurationSecs = window.__FABUSHI_TOUR__.duration;
-      return tourDriver;
-    }
-    if (hintMode === 'custom_hook') { tourDriver = 'pending'; tourSupported = true; return 'pending'; }
-    if (getDirectorHandle()) {
-      tourDriver = 'director'; tourSupported = true;
-      if (!tourDurationSecs) tourDurationSecs = (typeof window.FLIGHT_SECONDS === 'number' && window.FLIGHT_SECONDS > 0) ? window.FLIGHT_SECONDS : 100;
-      return tourDriver;
-    }
-    if (hintMode === 'director_api') { tourDriver = 'pending'; tourSupported = true; return 'pending'; }
-    // Honor explicit hotkey mode BEFORE generic trigger buttons (fixes every-hour-at-once #play hijack).
-    if (hintMode === 'hotkey') { tourDriver = 'hotkey'; tourSupported = true; if (!tourDurationSecs) tourDurationSecs = 60; return tourDriver; }
-    if (hintMode === 'play_button') {
-      const btn = findTriggerButton();
-      if (btn) { tourDriver = 'play_button'; tourSupported = true; return tourDriver; }
-      if (window.live && typeof window.live.perform === 'function') { tourDriver = 'live_api'; tourSupported = true; return tourDriver; }
-      tourDriver = 'pending'; tourSupported = true; return 'pending';
-    }
-    if (hintMode === 'auto_loop') { tourDriver = 'auto_loop'; tourSupported = true; return tourDriver; }
-    const triggerBtn = findTriggerButton();
-    if (triggerBtn || (window.live && typeof window.live.perform === 'function')) {
-      tourDriver = triggerBtn ? 'play_button' : 'live_api'; tourSupported = true; return tourDriver;
-    }
-    if ((TOUR_HINT && TOUR_HINT.hotkey) || (!TOUR_HINT && typeof window.renderAt === 'function')) {
-      tourDriver = 'hotkey'; tourSupported = true; if (!tourDurationSecs) tourDurationSecs = 60; return tourDriver;
-    }
-    if (autoTourRequested && document.querySelector('canvas') && (typeof window.renderAt === 'function' || (SHIM && SHIM.hasActiveRaf()))) {
-      tourDriver = 'auto_loop'; tourSupported = true; return tourDriver;
-    }
-    tourDriver = 'none'; tourSupported = false; return 'none';
+  function setHostScrollOwnership(owned) {
+    hostOwnsScroll = !!owned;
+    if (hostOwnsScroll && wheelTimer !== null) { rawClearTimeout(wheelTimer); wheelTimer = null; wheelAcc = 0; }
   }
-  function clickPlayTriggerSafely(isRestart) {
-    if (isRestart && window.live && typeof window.live.perform === 'function') { window.live.perform('replay'); playBtnActivated = true; return true; }
-    const b = findTriggerButton();
-    if (b) {
-      if (!isRestart && (playBtnActivated || isPlayButtonCurrentlyPlaying(b))) { playBtnActivated = true; return true; }
-      b.click(); playBtnActivated = true; return true;
-    }
-    if (window.live && typeof window.live.perform === 'function') { window.live.perform('replay'); playBtnActivated = true; return true; }
-    return false;
+  function setSwipeLockUntil(ms) {
+    const n = Number(ms);
+    if (!isFinite(n) || n <= 0) { swipeLockUntilMs = 0; return; }
+    wheelAcc = 0;
+    if (wheelTimer !== null) { rawClearTimeout(wheelTimer); wheelTimer = null; }
+    const now = rawNow();
+    if (n >= 1e12) swipeLockUntilMs = now + Math.max(0, Math.min(10000, n - Date.now()));
+    else if (n >= now) swipeLockUntilMs = Math.min(now + 10000, n);
+    else swipeLockUntilMs = now + Math.min(10000, n);
   }
-  function invokeTourStart(isRestart) {
-    if (isStillPreloading() || suspended) return;
-    if (!tourSupported || tourDriver === 'none' || tourDriver === 'pending') detectTourDriver();
-    if (!tourSupported || tourDriver === 'none') { tourState = isSceneInExplore() ? 'interactive' : 'none'; emitTourState(true); return; }
-    if (tourDriver === 'pending') { scheduleTourDriverProbe(); return; }
-    applyShimActiveState(true);
-    userTookOver = false; playBtnPaused = false; interactionMode = 'browse';
-    emit('mode_changed', 'browse');
-    tourStartedAtMs = rawNow();
-    if (isRestart) tourElapsedSecs = 0;
-    try {
-      const dir = getDirectorHandle();
-      if (tourDriver === 'fabushi_tour') {
-        if (isRestart && typeof window.__FABUSHI_TOUR__.stop === 'function') window.__FABUSHI_TOUR__.stop();
-        window.__FABUSHI_TOUR__.start();
-      } else if (tourDriver === 'director' && dir) {
-        dir.startTour();
-      } else if (tourDriver === 'play_button') {
-        if (!clickPlayTriggerSafely(isRestart)) { scheduleTourDriverProbe(); return; }
-      } else if (tourDriver === 'live_api') {
-        if (window.live && typeof window.live.perform === 'function') window.live.perform('replay');
-      } else if (tourDriver === 'hotkey') {
-        const hk = parseHotkeySpec(TOUR_HINT && TOUR_HINT.hotkey ? TOUR_HINT.hotkey : 'KeyT');
-        dispatchSceneKey(hk.key, hk.code);
-      }
-    } catch (_) {}
-    wakeSceneAudioHooks();
-    tourInitialized = true; tourState = 'playing';
-    ensureTourMonitor(); emitTourState(true);
-  }
-  function invokeTourPause() {
-    if (!tourSupported || tourDriver === 'none' || tourDriver === 'pending') { if (SHIM) SHIM.freezeRaf(true); return; }
-    try {
-      const dir = getDirectorHandle();
-      if (tourDriver === 'fabushi_tour') {
-        if (typeof window.__FABUSHI_TOUR__.pause === 'function') window.__FABUSHI_TOUR__.pause();
-        else if (typeof window.__FABUSHI_TOUR__.stop === 'function') window.__FABUSHI_TOUR__.stop();
-      } else if (tourDriver === 'director' && dir) {
-        if (typeof dir.takeOver === 'function') dir.takeOver();
-      } else if (tourDriver === 'play_button' || tourDriver === 'live_api') {
-        const pBtn = findPauseButton();
-        if (pBtn && !playBtnPaused) { playBtnPaused = true; pBtn.click(); }
-        else if (SHIM) SHIM.freezeRaf(true);
-      } else if (SHIM) { SHIM.freezeRaf(true); }
-    } catch (_) {}
-    tourState = 'paused'; emitTourState(true);
-  }
-  function invokeTourResume() {
-    if (isStillPreloading() || suspended) return;
-    if (!tourSupported || tourDriver === 'none' || tourDriver === 'pending') detectTourDriver();
-    if (!tourSupported || tourDriver === 'none') return;
-    if (tourDriver === 'pending') { scheduleTourDriverProbe(); return; }
-    applyShimActiveState(true);
-    userTookOver = false; interactionMode = 'browse';
-    emit('mode_changed', 'browse');
-    try {
-      const dir = getDirectorHandle();
-      if (tourDriver === 'fabushi_tour') {
-        if (typeof window.__FABUSHI_TOUR__.resume === 'function') window.__FABUSHI_TOUR__.resume();
-        else window.__FABUSHI_TOUR__.start();
-      } else if (tourDriver === 'director' && dir) {
-        dir.startTour();
-      } else if (tourDriver === 'play_button' || tourDriver === 'live_api') {
-        const pBtn = findPauseButton();
-        if (pBtn && playBtnPaused) { playBtnPaused = false; pBtn.click(); }
-        else if (!playBtnActivated) { clickPlayTriggerSafely(false); }
-        // If already activated and only rAF-frozen, do NOT click toggle #play a second time!
-      } else if (tourDriver === 'hotkey') {
-        const hk = parseHotkeySpec(TOUR_HINT && TOUR_HINT.hotkey ? TOUR_HINT.hotkey : 'KeyT');
-        dispatchSceneKey(hk.key, hk.code);
-        tourStartedAtMs = rawNow();
-      }
-    } catch (_) {}
-    wakeSceneAudioHooks();
-    tourInitialized = true; tourState = 'playing';
-    ensureTourMonitor(); emitTourState(true);
-  }
-  function stopTourForTakeover(reason, emitTakeoverSignal) {
-    if (IS_PASSIVE_CINEMA) return;
-    if (SHIM && !suspended) {
-      if (SHIM.isRafFrozen()) SHIM.freezeRaf(false);
-      if (SHIM.areTimersFrozen && SHIM.areTimersFrozen()) SHIM.setTimersFrozen(false);
-    }
-    try {
-      const dir = getDirectorHandle();
-      if (tourDriver === 'fabushi_tour') {
-        if (typeof window.__FABUSHI_TOUR__.stop === 'function') window.__FABUSHI_TOUR__.stop();
-        else if (typeof window.__FABUSHI_TOUR__.pause === 'function') window.__FABUSHI_TOUR__.pause();
-      } else if (tourDriver === 'director' && dir) {
-        if (typeof dir.takeOver === 'function') dir.takeOver();
-      } else if (tourDriver === 'play_button' || tourDriver === 'live_api') {
-        if (playBtnPaused) { const pBtn = findPauseButton(); if (pBtn) pBtn.click(); playBtnPaused = false; }
-      }
-    } catch (_) {}
-    userTookOver = true; interactionMode = 'explore'; tourState = 'interactive'; flushGovShadows();
-    emit('mode_changed', 'explore'); dispatchSceneCommand('interact');
-    if (emitTakeoverSignal) emitAutoTakeover(reason || 'canvas_pointer');
-    emitTourState(true); focusStage();
-  }
-  function stopTourDriverProbe() {
-    if (tourProbeTimer !== null) { rawClearInterval(tourProbeTimer); tourProbeTimer = null; }
-  }
-  function scheduleTourDriverProbe() {
-    if (tourProbeTimer !== null || isStillPreloading() || suspended || userTookOver) return;
-    const deadline = rawNow() + 15000;
-    tourProbeTimer = rawSetInterval(function() {
-      if (isStillPreloading() || suspended || userTookOver) { stopTourDriverProbe(); return; }
-      const drv = detectTourDriver();
-      if (drv !== 'pending' && drv !== 'none') { stopTourDriverProbe(); invokeTourStart(false); return; }
-      if (rawNow() >= deadline) {
-        stopTourDriverProbe();
-        if (TOUR_HINT && TOUR_HINT.hotkey && !userTookOver && !suspended && !isStillPreloading()) {
-          tourDriver = 'hotkey'; tourSupported = true; invokeTourStart(false);
-        } else { emitTourState(true); }
-      }
-    }, 120);
-  }
-  function ensureTourAutoStarted() {
-    if (isStillPreloading() || suspended || userTookOver || !visualReadyComplete) return;
-    const allowAuto = autoTourRequested && !(TOUR_HINT && TOUR_HINT.autoPlayOnFeed === false);
-    const drv = detectTourDriver();
-    if (IS_PASSIVE_CINEMA) {
-      interactionMode = 'browse';
-      if (allowAuto && tourSupported) {
-        if (drv === 'pending') scheduleTourDriverProbe();
-        else if (tourState !== 'playing') invokeTourStart(false);
-      } else { tourState = tourSupported ? 'playing' : 'none'; ensureTourMonitor(); emitTourState(true); }
-      return;
-    }
-    if (allowAuto && !isSceneInExplore() && tourSupported) {
-      if (drv === 'pending') scheduleTourDriverProbe();
-      else if (tourState !== 'playing') invokeTourStart(false);
-    } else {
-      tourState = isSceneInExplore() ? 'interactive' : (tourSupported ? 'paused' : 'none');
-      ensureTourMonitor(); emitTourState(true);
-    }
-  }
+  function setEvicting(flag) { isEvicting = !!flag; }
+
   function suspendStage() {
     stopTourDriverProbe();
-    if (suspended) { applyShimActiveState(false); return; }
+    stopTourMonitor();
+    cleanupReadyWatch();
+    if (wheelTimer !== null) { rawClearTimeout(wheelTimer); wheelTimer = null; wheelAcc = 0; }
+    if (suspended) {
+      applyShimActiveState(false);
+      try { document.querySelectorAll('video,audio').forEach(function(m) { if (!m.paused) m.pause(); }); } catch (_) {}
+      return;
+    }
     suspended = true;
     preSuspendTourState = tourState;
     if (tourState === 'playing') invokeTourPause();
@@ -468,14 +290,18 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
     try { document.querySelectorAll('video,audio').forEach(function(m) { if (!m.paused) m.pause(); }); } catch (_) {}
   }
   function resumeStageView(opts) {
-    hostResumedFromPreload = true;
-    if (SHIM && typeof SHIM.markHostResumedFromPreload === 'function') SHIM.markHostResumedFromPreload();
+    clearPreloadFlag();
+    isEvicting = false;
     if (opts && typeof opts === 'object') {
       if (typeof opts.muted === 'boolean') muted = opts.muted;
       if (typeof opts.autoTour === 'boolean') autoTourRequested = opts.autoTour;
     }
     const wasSuspended = suspended;
     suspended = false;
+    if (wasSuspended && visualReadyComplete) {
+      const g = window.__FABUSHI_WEBGL_GOVERNOR__;
+      if (g && typeof g.markWarmResume === 'function') { try { g.markWarmResume(); } catch (_) {} }
+    }
     applyShimActiveState(true);
     try {
       document.querySelectorAll('video,audio').forEach(function(m) { m.muted = muted; });
@@ -483,14 +309,19 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
       if (vid && autoTourRequested && vid.paused) vid.play().catch(function() {});
     } catch (_) {}
     wakeSceneAudioHooks();
+    if (!firstFrameEmitted && !visualWatchStarted) startVisualReadyWatch();
     if (visualReadyComplete && !userTookOver) {
       const allowAuto = autoTourRequested && !(TOUR_HINT && TOUR_HINT.autoPlayOnFeed === false);
       if (allowAuto) {
         if (!tourInitialized || tourDriver === 'none' || tourDriver === 'pending' || tourState === 'none') ensureTourAutoStarted();
         else if (wasSuspended || preSuspendTourState === 'playing' || tourState === 'paused') invokeTourResume();
+      } else {
+        ensureTourMonitor();
       }
+    } else if (visualReadyComplete) {
+      ensureTourMonitor();
     }
-    flushGovShadows(); emitTourState(true); focusStage();
+    emitTourState(true); focusStage();
   }
   function restartStage() {
     flushGovShadows();
@@ -503,38 +334,9 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
     dispatchSceneKey('r', 'KeyR'); focusStage();
   }
   function releaseWebGlStage() {
+    isEvicting = true;
     suspendStage();
     if (SHIM && typeof SHIM.loseWebGlContexts === 'function') SHIM.loseWebGlContexts();
-  }
-  function ensureTourMonitor() {
-    if (tourMonitorTimer !== null) return;
-    tourMonitorTimer = rawSetInterval(function() {
-      if (suspended || isStillPreloading()) return;
-      if (tourState === 'playing' && tourSupported) {
-        const dir = getDirectorHandle();
-        if (tourDriver === 'fabushi_tour' && window.__FABUSHI_TOUR__) {
-          if (typeof window.__FABUSHI_TOUR__.isPlaying === 'function' && !window.__FABUSHI_TOUR__.isPlaying()) {
-            if (tourLoops && !userTookOver) { try { window.__FABUSHI_TOUR__.start(); } catch (_) {} tourStartedAtMs = rawNow(); tourElapsedSecs = 0; }
-            else { tourState = userTookOver ? 'interactive' : 'paused'; emitTourState(true); return; }
-          } else tourElapsedSecs = (rawNow() - tourStartedAtMs) / 1000;
-        } else if (tourDriver === 'director' && dir) {
-          const dMode = String(dir.mode || '').toLowerCase();
-          tourElapsedSecs = (typeof dir.time === 'number' && isFinite(dir.time)) ? dir.time : (rawNow() - tourStartedAtMs) / 1000;
-          if (dMode && dMode !== 'tour') {
-            if (tourLoops && !userTookOver) { try { dir.startTour(); } catch (_) {} tourStartedAtMs = rawNow(); tourElapsedSecs = 0; }
-            else { tourState = 'interactive'; emitTourState(true); return; }
-          }
-        } else {
-          tourElapsedSecs = (rawNow() - tourStartedAtMs) / 1000;
-          if (tourDriver === 'hotkey' && tourDurationSecs && tourElapsedSecs >= tourDurationSecs && tourLoops && !userTookOver) {
-            const hk = parseHotkeySpec(TOUR_HINT && TOUR_HINT.hotkey ? TOUR_HINT.hotkey : 'KeyT');
-            dispatchSceneKey(hk.key, hk.code);
-            tourStartedAtMs = rawNow(); tourElapsedSecs = 0;
-          }
-        }
-      }
-      emitTourState(false);
-    }, 1000);
   }
 
   window.addEventListener('error', function(e) {
@@ -546,24 +348,33 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
   window.addEventListener('unhandledrejection', function(e) {
     try { const r = e && e.reason; emitError('Unhandled rejection: ' + (r && r.message ? r.message : String(r || 'Unhandled promise rejection'))); } catch (_) {}
   });
-  window.addEventListener('webglcontextlost', function() { emitError('WebGL rendering context lost'); }, true);
+  window.addEventListener('webglcontextlost', function() {
+    if (isEvicting) return;
+    emitError('WebGL rendering context lost');
+  }, true);
 
   window.addEventListener('wheel', function(e) {
+    if (suspended || hostOwnsScroll) return;
     if (!IS_PASSIVE_CINEMA && (isSceneInExplore() || IS_GAME)) return;
+    if (rawNow() < swipeLockUntilMs) {
+      wheelAcc = 0;
+      if (wheelTimer !== null) { rawClearTimeout(wheelTimer); wheelTimer = null; }
+      return;
+    }
     const dy = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaY;
     if (Math.abs(dy) < 4) return;
     e.preventDefault(); e.stopPropagation();
     wheelAcc += dy;
-    rawClearTimeout(wheelTimer);
-    wheelTimer = rawSetTimeout(function() { wheelAcc = 0; }, 180);
+    if (wheelTimer !== null) rawClearTimeout(wheelTimer);
+    wheelTimer = rawSetTimeout(function() { wheelTimer = null; wheelAcc = 0; }, 180);
     if (Math.abs(wheelAcc) >= 64) triggerSwipe(wheelAcc > 0 ? 1 : -1);
   }, { passive: false, capture: true });
   window.addEventListener('touchstart', function(e) {
-    if (!IS_PASSIVE_CINEMA && (isSceneInExplore() || IS_GAME)) return;
+    if (hostOwnsScroll || (!IS_PASSIVE_CINEMA && (isSceneInExplore() || IS_GAME))) return;
     if (e.touches && e.touches.length) touchY0 = e.touches[0].clientY;
   }, { passive: true });
   window.addEventListener('touchend', function(e) {
-    if (!IS_PASSIVE_CINEMA && (isSceneInExplore() || IS_GAME)) return;
+    if (hostOwnsScroll || (!IS_PASSIVE_CINEMA && (isSceneInExplore() || IS_GAME))) return;
     if (touchY0 === null || !e.changedTouches || !e.changedTouches.length) return;
     const dy = touchY0 - e.changedTouches[0].clientY; touchY0 = null;
     if (Math.abs(dy) >= 52) triggerSwipe(dy > 0 ? 1 : -1);
@@ -610,7 +421,12 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
   window.addEventListener('mousedown', function(e) { onStagePointerInput(e, 'canvas_mousedown'); }, true);
 
   const hostApi = {
-    focus: focusStage, suspend: suspendStage, resumeView: resumeStageView, resume_view: resumeStageView,
+    focus: focusStage, suspend: suspendStage, suspendView: suspendStage,
+    resumeView: resumeStageView, resume_view: resumeStageView,
+    clearPreloadFlag: clearPreloadFlag,
+    setHostScrollOwnership: setHostScrollOwnership,
+    setSwipeLockUntil: setSwipeLockUntil,
+    setEvicting: setEvicting,
     setMuted: setMediaMuted,
     setDprMode: function(mode) { if (SHIM && typeof SHIM.setDprMode === 'function') SHIM.setDprMode(mode); emitTourState(true); },
     restart: restartStage, replayTour: function() { invokeTourStart(true); }, releaseWebGl: releaseWebGlStage,
@@ -627,6 +443,7 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
       return {
         slug: SLUG, interactionMode: interactionMode, tourSupported: !IS_PASSIVE_CINEMA && tourSupported,
         tourState: IS_PASSIVE_CINEMA ? 'none' : tourState, driver: tourDriver, muted: muted, suspended: suspended,
+        hostOwnsScroll: hostOwnsScroll, isEvicting: isEvicting,
         fps: currentFps(), dprMode: SHIM ? SHIM.getDprMode() : 'auto', dprScale: currentDpr(),
         frameMs: gs ? gs.frameMs : null, drsScale: gs ? gs.drsScale : null,
         governorActive: !!(gs && gs.active), governorStats: gs,
@@ -660,138 +477,5 @@ pub(super) const SCENE_HOST_BRIDGE_BODY: &str = r#"<script>
     }
   };
   window.__FABUSHI_SCENE_HOST__ = hostApi;
-
-  // Replay any host commands queued by the <head> early stub before </body> finished parsing.
-  if (Array.isArray(window.__FABUSHI_CMD_QUEUE__) && window.__FABUSHI_CMD_QUEUE__.length) {
-    const queued = window.__FABUSHI_CMD_QUEUE__.splice(0, window.__FABUSHI_CMD_QUEUE__.length);
-    for (let i = 0; i < queued.length; i++) {
-      const item = queued[i];
-      if (item && typeof hostApi[item.method] === 'function') {
-        try { hostApi[item.method].apply(hostApi, item.args || []); } catch (_) {}
-      }
-    }
-  }
-
-  // Deterministic Fast True Visual-Ready Detector:
-  // 1) Immediate microtask check -> 2) window.ready/__ready/READY -> 3) loader overlays dismissed -> 4) 1 real post-ready rAF.
-  function getReadySignal() {
-    if (window.ready && typeof window.ready.then === 'function') return { kind: 'promise', value: window.ready };
-    if (window.ready === true || window.__ready === true || window.READY === true) return { kind: 'done' };
-    if (typeof window.__ready === 'number' && window.__ready > 0) return { kind: 'done' };
-    return null;
-  }
-  function isOverlayDismissed(el) {
-    if (!el || !el.isConnected || el.hidden) return true;
-    try {
-      if (el.style && el.style.opacity === '0') return true;
-      if (el.classList && (el.classList.contains('done') || el.classList.contains('hidden') || el.classList.contains('fade-out'))) return true;
-      const st = window.getComputedStyle(el);
-      if (!st || st.display === 'none' || st.visibility === 'hidden') return true;
-      const op = parseFloat(st.opacity);
-      if (isFinite(op) && op <= 0.05) return true;
-      const r = el.getBoundingClientRect();
-      return r.width <= 0 || r.height <= 0;
-    } catch (_) { return true; }
-  }
-  function hasVisibleLoadingOverlay() {
-    try {
-      const explicit = document.querySelectorAll('#load,#loader,#loading,#boot,#splash,#curtain,#preloader,[data-loading],[data-loader]');
-      for (let i = 0; i < explicit.length; i++) { if (!isOverlayDismissed(explicit[i])) return true; }
-      const vw = Math.max(1, window.innerWidth || 1), vh = Math.max(1, window.innerHeight || 1);
-      const children = document.body ? document.body.children : [];
-      const re = /^(load|loader|loading|boot|splash|preloader|curtain)$/i;
-      for (let i = 0; i < children.length; i++) {
-        const el = children[i], id = String(el.id || '').trim(), cls = typeof el.className === 'string' ? el.className.trim() : '';
-        if ((!re.test(id) && !re.test(cls)) || isOverlayDismissed(el)) continue;
-        const r = el.getBoundingClientRect();
-        if (r.width >= vw * 0.35 && r.height >= vh * 0.25) return true;
-      }
-    } catch (_) {}
-    return false;
-  }
-
-  let visualWatchStarted = false;
-  function startVisualReadyWatch() {
-    if (visualWatchStarted || firstFrameEmitted) return;
-    visualWatchStarted = true;
-    const hardDeadline = rawNow() + 18000;
-    let settled = false;
-
-    function commitPostReadyFrame(reason) {
-      if (settled || firstFrameEmitted) return;
-      settled = true;
-      if (SHIM && typeof SHIM.markVisualReady === 'function') SHIM.markVisualReady();
-      if (typeof rawRaf === 'function') rawRaf(function() { signalFirstFrameReady(reason); });
-      else signalFirstFrameReady(reason);
-    }
-    function hasPaintedCanvas() {
-      return !!(SHIM && typeof SHIM.getPaintedFrames === 'function' && SHIM.getPaintedFrames() >= 1 && document.querySelector('canvas'));
-    }
-    function waitLoaderDismissThenPaint(reason) {
-      if (settled || firstFrameEmitted) return;
-      if (!hasVisibleLoadingOverlay()) { commitPostReadyFrame(reason); return; }
-      const poll = rawSetInterval(function() {
-        if (settled || firstFrameEmitted) { rawClearInterval(poll); return; }
-        if (!hasVisibleLoadingOverlay() || rawNow() >= hardDeadline) {
-          rawClearInterval(poll);
-          commitPostReadyFrame(hasVisibleLoadingOverlay() ? 'loader_timeout' : reason);
-        }
-      }, 30);
-    }
-    function awaitReadyThenLoader() {
-      if (settled || firstFrameEmitted) return;
-      const sig = getReadySignal();
-      if (sig && sig.kind === 'promise') {
-        let done = false;
-        const next = function(tag) { if (done) return; done = true; waitLoaderDismissThenPaint(tag); };
-        sig.value.then(function() { next(isStillPreloading() ? 'preload' : 'live'); }, function() { next('ready_rejected'); });
-        rawSetTimeout(function() { next('ready_timeout'); }, Math.max(1000, hardDeadline - rawNow()));
-        return;
-      }
-      if (sig && sig.kind === 'done') { waitLoaderDismissThenPaint(isStillPreloading() ? 'preload' : 'live'); return; }
-      if (!document.querySelector('script[type="module"]')) { waitLoaderDismissThenPaint(isStillPreloading() ? 'preload' : 'live'); return; }
-      if (document.readyState === 'complete' && !hasVisibleLoadingOverlay() && hasPaintedCanvas()) {
-        waitLoaderDismissThenPaint(isStillPreloading() ? 'preload' : 'live'); return;
-      }
-      const modLoadingDeadline = Math.min(hardDeadline, rawNow() + 6000);
-      let completeSince = document.readyState === 'complete' ? rawNow() : 0;
-      let modPoll = 0;
-      const finishMod = function() {
-        if (settled || firstFrameEmitted) return;
-        if (modPoll) rawClearInterval(modPoll);
-        waitLoaderDismissThenPaint(isStillPreloading() ? 'preload' : 'live');
-      };
-      if (SHIM && typeof SHIM.onFramesPainted === 'function') {
-        SHIM.onFramesPainted(1, function() {
-          if (!settled && !firstFrameEmitted && !getReadySignal() && document.readyState === 'complete' && !hasVisibleLoadingOverlay() && document.querySelector('canvas')) finishMod();
-        }, false);
-      }
-      if (settled || firstFrameEmitted) return;
-      modPoll = rawSetInterval(function() {
-        if (settled || firstFrameEmitted) { rawClearInterval(modPoll); return; }
-        if (getReadySignal()) { rawClearInterval(modPoll); awaitReadyThenLoader(); return; }
-        const now = rawNow();
-        if (document.readyState === 'complete') {
-          if (completeSince === 0) completeSince = now;
-          if ((!hasVisibleLoadingOverlay() && (hasPaintedCanvas() || now - completeSince >= 150)) || now - completeSince >= 900) finishMod();
-        } else if (now >= modLoadingDeadline) finishMod();
-      }, 25);
-    }
-    if (typeof queueMicrotask === 'function') queueMicrotask(awaitReadyThenLoader);
-    else rawSetTimeout(awaitReadyThenLoader, 0);
-    rawSetTimeout(function() { if (!firstFrameEmitted) commitPostReadyFrame('safety_timeout'); }, 18000);
-  }
-
-  function onDomReady() {
-    if (muted) setMediaMuted(true);
-    if (autoTourRequested && !isStillPreloading()) {
-      const vid = document.querySelector('video');
-      if (vid && vid.paused) vid.play().catch(function() {});
-    }
-    startVisualReadyWatch();
-  }
-  if (document.readyState === 'complete' || document.readyState === 'interactive') onDomReady();
-  else document.addEventListener('DOMContentLoaded', onDomReady, { once: true });
-  window.addEventListener('load', startVisualReadyWatch, { once: true });
-})();
-</script>"#;
+  window.__fabushiSceneBridge = hostApi;
+"#;

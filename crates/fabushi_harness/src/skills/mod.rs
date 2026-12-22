@@ -6,6 +6,7 @@
 //! `~/.fabushi/skills/<slug>/SKILL.md` (with read-only legacy fallback).
 
 pub mod manager;
+pub mod routing;
 mod scanner;
 
 pub use manager::{
@@ -13,4 +14,9 @@ pub use manager::{
     SkillIndexBudget, SkillIndexEntry, SkillProgressiveIndex, SkillProposalStatus,
     SkillScanFinding, SkillScanReport, SkillScanSeverity, SkillWriteProposal, SkillsError,
     scan_skill_content,
+};
+pub use routing::{
+    DeferredSkillDescriptor, MAX_ASSIGNED_SKILLS_PER_STEP, MAX_SKILL_DESCRIPTION_CHARS,
+    ParsedSkillDocument, PlannerSkillCatalogEntry, SkillExecutionProfile, SkillKind,
+    SkillRoleRouter, SkillRoutingError, extract_markdown_h2_section, parse_skill_document,
 };

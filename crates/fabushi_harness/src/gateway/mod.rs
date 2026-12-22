@@ -2,6 +2,7 @@
 //! smart routing groups with exponential decay & session affinity, privacy masking, Rosetta Gemini
 //! wire translation, and deep-link / `.env` importers.
 
+pub mod guardrails;
 pub mod http_proxy;
 pub mod import;
 pub mod masking;
@@ -11,6 +12,13 @@ pub mod presets;
 pub mod protocol;
 pub mod routing;
 pub mod subscriptions;
+pub use guardrails::{
+    DEFAULT_GUARDRAIL_TIMEOUT_SECS, DualSnapshotCredentialStore, GATEWAY_PROBE_MODEL_ALIAS,
+    GatewayRouteCapability, GuardrailCheckResponse, GuardrailError, InputGuardrailConfig,
+    InputGuardrailPreflight, InputGuardrailStatus, MAX_GUARDRAIL_RESPONSE_BYTES,
+    extract_text_only_user_input, resolve_gateway_model_alias, try_local_probe_response,
+    validate_route_capability_for_path, verify_guardrail_verdict,
+};
 pub use http_proxy::{
     IpPreference, PreferredIpDnsResolver, ProxyRouteCandidate, SystemProxyConfig,
     build_http_client_for_route, build_http_client_for_route_with_ip_preference,

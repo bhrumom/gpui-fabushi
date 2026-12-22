@@ -1303,6 +1303,49 @@ fn build_status_report(snap: &DiagnosticSnapshot<'_>, budget: &CuaBudgetConfig) 
         "keyboard_and_secure_input": keyboard_secure_input_json(snap.kb_secure),
         "local_daemon": local_daemon_json(snap.daemon),
         "sandbox_runtimes": sandbox_runtimes_json(snap.sandboxes),
+        "security_controls_v4": {
+            "os_sandbox_backend": match fabushi_harness::probe_sandbox_capability() {
+                fabushi_harness::SandboxCapability::Enforced { backend, binary_path } => json!({
+                    "enforced": true,
+                    "backend": format!("{backend:?}"),
+                    "binary_or_kernel": binary_path.display().to_string(),
+                }),
+                fabushi_harness::SandboxCapability::Degraded { reason } => json!({
+                    "enforced": false,
+                    "backend": "Degraded",
+                    "reason": reason,
+                }),
+            },
+            "linux_landlock": fabushi_harness::probe_landlock_abi(),
+            "runtime_tmpfs": fabushi_harness::verify_tmpfs_or_ramfs(std::path::Path::new("/dev/shm")),
+            "subreaper_reaping": {
+                "supported": fabushi_harness::probe_subreaper_diagnostics().0,
+                "detail": fabushi_harness::probe_subreaper_diagnostics().1,
+            },
+            "lite_direct_control": {
+                "catalog_version": fabushi_harness::computer_use::LITE_CATALOG_VERSION,
+                "allowed_routes": fabushi_harness::computer_use::LITE_ALLOWED_ROUTES.len(),
+            },
+            "input_guardrails_contract": {
+                "fail_closed_on_stop": true,
+                "blocked_http_status": 403,
+                "unavailable_http_status": 503,
+                "unsupported_input_http_status": 400,
+                "probe_model_alias": fabushi_harness::gateway::GATEWAY_PROBE_MODEL_ALIAS,
+            },
+            "supply_chain_trust": {
+                "ed25519_jws_manifest_verification": true,
+                "ssh_known_hosts_tofu_and_prepin": true,
+                "ssh_sha1_rsa_dropped": true,
+                "atomic_operation_journal": true,
+            },
+            "evidence_grounded_orchestrator": {
+                "max_assessment_corrections": fabushi_harness::engine::MAX_ASSESSMENT_CORRECTIONS,
+                "dropped_step_auto_restore": 1,
+                "browser_terminal_parallel": true,
+                "computer_use_exclusive": true,
+            },
+        },
         "ai_provider_keys": ai_provider_keys_json(snap.provider_keys),
         "capabilities": host_caps,
         "sidecar": snap.sidecar_json,

@@ -6693,3 +6693,36 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
   - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, 401 files scanned, max 799 lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 violations**; `inherited/` untouched; `crates/browser-policy/Cargo.toml` zero `{ workspace = true }`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions).
+
+
+---
+
+### Fabushi v2.71.0 Evidence-Grounded Task Orchestrator, CUA 4.0 State Transactions & Security Architecture Fusion (Append-Only Verification Record, 2026-12-22)
+
+- **Scope & Architectural Surface**:
+  - **Architecture PRD**:
+    - Authored `PRD/2026-12-22-fabushi-noca-architecture-fusion.md` defining a 10-domain complementary architecture fusion strictly within Fabushi's single-kernel Layer 0–3 topology (`AGENTS.md` §1–§4).
+  - **Layer 1 Unified Harness Kernel (`crates/fabushi_harness`, all files strictly `<= 766` lines, H1 PASS)**:
+    - **Durable Task Orchestrator & Role-Scoped Context** (`crates/fabushi_harness/src/engine/{task_types.rs,task_whiteboard.rs,task_compaction.rs,task_assessor.rs,task_orchestrator.rs,tests_task_orchestrator.rs}`): 8-state durable lifecycle persisted in `FabushiStateDb` (`kv_state` prefix `task_orch:v1:`, preserving `CURRENT_SCHEMA_VERSION = 12`), profile conflict locking (`BrowserUse ∥ TerminalUse`, exclusive `ComputerUse`), immutable config fingerprinting, monotonic budget tightening, replanning with completed-step `reuse=true`, tool-free Assessor 1:1 `r1..rN` citation gate (2x correction + 1x dropped-step restoration), crash/drift recovery revoking `approve_tools`, role-scoped whiteboard truncation (`Executor` 2000/240, `Planner` 240, `Assessor` full active), `step_details` pagination, and safe-cut `ContextCompactor` + `recall_context_archive`.
+    - **Skills Routing & BM25F Retrieval** (`crates/fabushi_harness/src/{skills/routing.rs,tools/bm25.rs}`): Planning/Execution skill frontmatter + `## Planning`/`## Verification` section extraction, max-3 step assignment cap, static security scan enforcement, and 4-field independently length-normalized BM25F ranking preserving CJK unigrams/bigrams and camelCase splitting with `<= 600`-char summaries.
+    - **CUA 4.0 State Transactions, Lossless Visual Zoom, Staged File Transfer & Lite Mode** (`crates/fabushi_harness/src/computer_use/{state_txn.rs,visual_zoom.rs,transfer_broker.rs,lite_mode.rs,tests_noca_cua.rs}`): HMAC-SHA256 `OpaqueIdAuthority`, monotonic `resource_epoch` OCC (13 `Refresh` / 6 `Correct` canonical codes), `MutationIdempotencyLedger` crash tombstones, Lanczos3 `zoom_screenshot_png` with exact coordinate remapping & zoom-of-zoom rejection, 256 KiB chunked `StagedTransferBroker` (1 GiB / 10k-entry caps, mandatory explicit approval on `overwrite=true`, atomic `.stage`/`.backup` swap), and 45-route allowlisted durable `FabushiLiteModeService`.
+    - **Fail-Closed Input Guardrails, At-Most-Once MCP Dispatch, Landlock & Supply-Chain Integrity** (`crates/fabushi_harness/src/{gateway/guardrails.rs,mcp/dispatch_ledger.rs,security/{landlock_guard.rs,sandbox.rs,supply_chain.rs}}`): fail-closed input preflight (`400`/`403`/`503`, stop retains fail-closed, deep `"Hello"` probe), `DualSnapshotCredentialStore<T>`, durable `McpDispatchLedger` (`Pending -> Authorized -> Dispatching -> Completed | Unknown`) + strict duplicate-key/depth JSON parser + RFC 9728 OAuth containment, Linux Landlock ABI 3+ async-signal-safe `SandboxBackend::LinuxLandlock` fallback, atomic create-only `OperationJournal`, Ed25519 JWS `SignedPackageVerifier`, and `SshHostKeyStore` TOFU/pre-pinning (dropping SHA-1 `ssh-rsa`).
+  - **Layer 1B, Layer 2 & Layer 3 Wiring**:
+    - `crates/fabushi_remote_engine/src/snapshot_store.rs`: added `service_instance_id` (`svc_<uuid>`) and `verify_service_instance` (`wrong_service_instance`).
+    - `crates/gpui_telegram_agent/src/computer/cua_executor.rs`: extended `parse_structured_cua_refusal` with canonical OCC/idempotency/transfer/assessor/guardrail refusal codes and added `zoom_observation_screenshot` wrapper (preserving all Gate 6.7 real `pub struct`/`pub fn`).
+    - `crates/gpui_telegram_server/src/routes/{fabushi_tasks.rs,fabushi_harness.rs,mod.rs}` & `tests/fabushi_noca_routes_tests.rs`: mounted `AuthBearer`-gated `/api/v1/fabushi/{tasks,computer/lite,gateway/guardrails}/*` endpoints.
+    - `crates/gpui_telegram_cli/src/{computer_cmd.rs,unified_parser.rs,fabushi_harness_cmd.rs}`: added `security_controls_v4` doctor probes and `fabushi tasks|lite|guardrail` subcommands (strictly zero `gpui_telegram_desktop` dependency, H5 PASS).
+    - `crates/gpui_telegram_desktop/src/views/app_shell/fabushi_local_harness.rs`: mounted `task_orchestrator()`, `lite_mode()`, and `input_guardrails()` on `FabushiLocalHarness`.
+- **Automated Verification Evidence (All Executed & Green — 191 / 191 Rust/E2E PASS)**:
+  - `CARGO_BUILD_JOBS=4 cargo test -p fabushi_harness --lib --offline -- --test-threads=2 task_orchestrator routing bm25 noca_cua guardrails dispatch_ledger landlock_guard supply_chain sandbox computer_use::tests server_ops`: **90 / 90 PASS** (zero warnings).
+  - `CARGO_BUILD_JOBS=4 cargo test -p fabushi_remote_engine --lib --offline -- --test-threads=2`: **45 / 45 PASS**.
+  - `CARGO_BUILD_JOBS=4 cargo test -p gpui_telegram_agent --lib --offline -- --test-threads=2 cua_executor`: **11 / 11 PASS** (incl. `noca_refusals_and_visual_zoom_grounding`).
+  - `CARGO_BUILD_JOBS=2 cargo test -p gpui_telegram_cli --lib --offline -- --test-threads=2`: **44 / 44 PASS** (incl. `parses_noca_guardrail_lite_and_tasks_commands` & sentinel secret zero-leak doctor test).
+  - `CARGO_BUILD_JOBS=4 cargo test -p gpui_telegram_server --test fabushi_noca_routes_tests --offline -- --test-threads=2`: **1 / 1 E2E PASS** (`401` fail-closed, parallel task lifecycle + assessor verdict, Lite catalog/allowlist/404, fail-closed guardrail 400/403/503).
+  - `CARGO_BUILD_JOBS=4 cargo check -p gpui_telegram_desktop --lib --offline`: **PASS**.
+  - `cargo tree -p gpui_telegram_cli --offline -e normal`: **0 hits** for `gpui_telegram_desktop` or `gpui` crate (H5 verified).
+- **Mandatory Delivery Guardrails (2026-12-22, v2.71.0)**:
+  - `python3 scripts/clean_build_garbage.py`: **CLEAN** (single root `target/`, zero nested `target/`).
+  - `python3 scripts/check_opencode_guardrails.py`: **6 / 6 PASS** (R1–R6).
+  - `python3 scripts/check_fabushi_harness_guardrails.py`: **7 / 7 strict PASS** (H1–H7, 417 files scanned, max 799 lines).
+  - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **Gates 1–6.6 PASS**, **0 non-`dist/` Gate 6.7 violations**; `inherited/` untouched; `crates/browser-policy/Cargo.toml` zero `{ workspace = true }`; `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions).

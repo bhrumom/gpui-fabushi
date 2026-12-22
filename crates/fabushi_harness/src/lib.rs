@@ -318,18 +318,30 @@ pub use security::policy::{
     HttpPolicyError, SafeHttpConfig, SafeHttpPolicy, SafeHttpResponse, UntrustedDataFence,
     ValidatedEndpoint, wrap_untrusted_data,
 };
+pub use security::landlock_guard::{
+    LandlockError, LandlockProbeStatus, MIN_LANDLOCK_ABI_VERSION, MemoryFsStatus,
+    enforce_landlock_write_guard_current_process, probe_landlock_abi, probe_subreaper_diagnostics,
+    verify_tmpfs_or_ramfs,
+};
 pub use security::sandbox::{
     SandboxBackend, SandboxCapability, SandboxError, SandboxProfile, SupervisedChild,
     SupervisedCommandSpec, SupervisedOutput, TimeoutReason, probe_sandbox_capability,
+};
+pub use security::supply_chain::{
+    OperationJournal, OperationJournalRecord, SignedPackageManifestPayload, SignedPackageVerifier,
+    SshHostKeyStore, SshHostVerifyOutcome, SupplyChainError, ed25519_key_id,
+    should_strip_auth_on_redirect,
 };
 pub use security::udp_egress::{
     BoundUdpSocket, PhysicalEgressInterface, UDP_BYPASS_TUN_ENV_VAR, UdpEgressSocketPool,
     is_udp_tun_bypass_enabled,
 };
 pub use skills::{
-    FabushiSkillsManager, SkillIndexBudget, SkillIndexEntry, SkillProgressiveIndex,
-    SkillProposalStatus, SkillScanFinding, SkillScanReport, SkillScanSeverity, SkillWriteProposal,
-    SkillsError, scan_skill_content,
+    DeferredSkillDescriptor, FabushiSkillsManager, MAX_ASSIGNED_SKILLS_PER_STEP,
+    ParsedSkillDocument, PlannerSkillCatalogEntry, SkillExecutionProfile, SkillIndexBudget,
+    SkillIndexEntry, SkillKind, SkillProgressiveIndex, SkillProposalStatus, SkillRoleRouter,
+    SkillRoutingError, SkillScanFinding, SkillScanReport, SkillScanSeverity, SkillWriteProposal,
+    SkillsError, extract_markdown_h2_section, parse_skill_document, scan_skill_content,
 };
 pub use storage::{
     CURRENT_SCHEMA_VERSION, CrashRecoveryReport, FabushiStateDb, IdempotentOutcome, StorageError,

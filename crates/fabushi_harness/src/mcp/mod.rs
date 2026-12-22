@@ -11,6 +11,7 @@
 //!   isolation, per-bot rate/concurrency admission, and [`crate::security::policy::SafeHttpPolicy`]
 //!   SSRF enforcement.
 
+pub mod dispatch_ledger;
 pub mod http_client;
 pub mod oauth_client;
 pub mod registry;
@@ -20,6 +21,12 @@ pub mod stdio_pool;
 mod stdio_process;
 pub mod tool_relay;
 pub mod vault_cli;
+
+pub use dispatch_ledger::{
+    MAX_STRICT_JSON_DEPTH, MCP_DISPATCH_KV_PREFIX, MCP_DISPATCH_TTL_MS, McpCallBinding,
+    McpCallDispatchState, McpClaimOutcome, McpDispatchError, McpDispatchLedger, McpDispatchRecord,
+    parse_strict_json, validate_rfc9728_resource_containment, validate_schema_local_refs_only,
+};
 
 use std::sync::Arc;
 

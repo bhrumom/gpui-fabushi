@@ -16,10 +16,13 @@ use fabushi_harness::brand::{
     ResolvedEnvVar, ResolvedPath,
 };
 use fabushi_harness::computer_use::{
-    CuaDriverSidecarConfig, ENV_CUA_DRIVER_BIN, LiveComputerUseCoordinator, SidecarAvailability,
+    CuaDriverSidecarConfig, ENV_CUA_DRIVER_BIN, FabushiLiteModeService,
+    LiveComputerUseCoordinator, SidecarAvailability,
 };
+use fabushi_harness::engine::FabushiTaskOrchestrator;
 use fabushi_harness::federation::FabushiFederationService;
 use fabushi_harness::feed::FabushiFeedService;
+use fabushi_harness::gateway::InputGuardrailPreflight;
 use fabushi_harness::mcp::StdioMcpPool;
 use fabushi_harness::memory::{FabushiMemoryService, L1MemoryLimits};
 use fabushi_harness::proactive::{
@@ -247,6 +250,9 @@ pub struct FabushiLocalHarness {
     scheduler: Arc<FabushiScheduler>,
     feed_service: Arc<FabushiFeedService>,
     federation_service: Arc<FabushiFederationService>,
+    task_orchestrator: Arc<FabushiTaskOrchestrator>,
+    lite_mode: Arc<FabushiLiteModeService>,
+    input_guardrails: Arc<InputGuardrailPreflight>,
     feed_scheduler_started: AtomicBool,
     proactive_service: Arc<FabushiProactiveService>,
     proactive_scheduler_started: AtomicBool,
@@ -433,6 +439,9 @@ impl FabushiLocalHarness {
             Arc::clone(&state_db),
             local_bots_ops,
         ));
+        let task_orchestrator = Arc::new(FabushiTaskOrchestrator::new(Arc::clone(&state_db)));
+        let lite_mode = Arc::new(FabushiLiteModeService::new(Arc::clone(&state_db)));
+        let input_guardrails = Arc::new(InputGuardrailPreflight::default());
         let keyring_policy = KeyringServicePolicy::for_component(
             "desktop",
             &[
@@ -493,6 +502,9 @@ impl FabushiLocalHarness {
             scheduler,
             feed_service,
             federation_service,
+            task_orchestrator,
+            lite_mode,
+            input_guardrails,
             feed_scheduler_started: AtomicBool::new(false),
             proactive_service,
             proactive_scheduler_started: AtomicBool::new(false),
@@ -843,6 +855,24 @@ impl FabushiLocalHarness {
     /// external Site-as-a-Bot onboarding, Skills, MiniApps/Games, and Swipe Feed items.
     pub fn federation_service(&self) -> &Arc<FabushiFederationService> {
         &self.federation_service
+    }
+
+    /// Returns the single Layer-1 [`FabushiTaskOrchestrator`] coordinating evidence-grounded
+    /// durable task lifecycles, profile conflict scheduling, and role-scoped whiteboards.
+    pub fn task_orchestrator(&self) -> &Arc<FabushiTaskOrchestrator> {
+        &self.task_orchestrator
+    }
+
+    /// Returns the single Layer-1 [`FabushiLiteModeService`] providing model-free allowlisted
+    /// direct controller sessions.
+    pub fn lite_mode(&self) -> &Arc<FabushiLiteModeService> {
+        &self.lite_mode
+    }
+
+    /// Returns the single Layer-1 [`InputGuardrailPreflight`] enforcing fail-closed model
+    /// input preflight checks.
+    pub fn input_guardrails(&self) -> &Arc<InputGuardrailPreflight> {
+        &self.input_guardrails
     }
 
     /// Returns the single Layer-1 [`FabushiProactiveService`] managing durable prospective

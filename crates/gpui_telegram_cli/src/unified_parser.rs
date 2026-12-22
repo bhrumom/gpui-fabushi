@@ -781,7 +781,7 @@ pub fn parse_unified_command(
         | "webhooks" | "webhook" | "automations" | "automation" | "worktree" | "worktrees"
         | "ide" | "computer" | "artifacts" | "artifact" | "plugin" | "plugins"
         | "serve" | "profile" | "proactive" | "moments" | "moment" | "federation"
-        | "site" | "sites" => {
+        | "site" | "sites" | "guardrail" | "guardrails" | "lite" | "tasks" => {
             crate::fabushi_harness_cmd::parse_harness_command(
                 head,
                 args,
@@ -2481,6 +2481,55 @@ mod tests {
                 assert_eq!(cmd.args.len(), 6);
             }
             other => panic!("expected FabushiHarness command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_noca_guardrail_lite_and_tasks_commands() {
+        let registry = build_default_registry();
+        let schema = default_cli_schema(&registry);
+
+        let gr_args = vec!["guardrail".to_string(), "status".to_string()];
+        let parsed_gr = parse_args(&gr_args, &registry, &schema, None).expect("guardrail parse");
+        match parsed_gr.command {
+            CliCommand::Unified(UnifiedCommand::Harness(cmd)) => {
+                assert_eq!(cmd.namespace, "guardrail");
+                assert_eq!(cmd.subcommand, "status");
+            }
+            other => panic!("expected FabushiHarness guardrail command, got {other:?}"),
+        }
+
+        let lite_args = vec![
+            "lite".to_string(),
+            "send".to_string(),
+            "session-1".to_string(),
+            "GET".to_string(),
+            "/api/v1/computer/state".to_string(),
+        ];
+        let parsed_lite = parse_args(&lite_args, &registry, &schema, None).expect("lite parse");
+        match parsed_lite.command {
+            CliCommand::Unified(UnifiedCommand::Harness(cmd)) => {
+                assert_eq!(cmd.namespace, "lite");
+                assert_eq!(cmd.subcommand, "send");
+                assert_eq!(cmd.args.len(), 3);
+            }
+            other => panic!("expected FabushiHarness lite command, got {other:?}"),
+        }
+
+        let tasks_args = vec![
+            "tasks".to_string(),
+            "whiteboard".to_string(),
+            "task-42".to_string(),
+            "executor".to_string(),
+        ];
+        let parsed_tasks = parse_args(&tasks_args, &registry, &schema, None).expect("tasks parse");
+        match parsed_tasks.command {
+            CliCommand::Unified(UnifiedCommand::Harness(cmd)) => {
+                assert_eq!(cmd.namespace, "tasks");
+                assert_eq!(cmd.subcommand, "whiteboard");
+                assert_eq!(cmd.args, vec!["task-42".to_string(), "executor".to_string()]);
+            }
+            other => panic!("expected FabushiHarness tasks command, got {other:?}"),
         }
     }
 }

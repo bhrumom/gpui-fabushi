@@ -605,6 +605,200 @@ pub async fn execute_harness_command(
             )
             .await?
         }
+        ("guardrail" | "guardrails", "status") => {
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/gateway/guardrails/status",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
+        }
+        ("guardrail" | "guardrails", "stop") => {
+            http.request_json(
+                Method::POST,
+                "/api/v1/fabushi/gateway/guardrails/stop",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
+        }
+        ("guardrail" | "guardrails", "disable") => {
+            http.request_json(
+                Method::POST,
+                "/api/v1/fabushi/gateway/guardrails/disable",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
+        }
+        ("lite", "tools") => {
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/computer/lite/tools",
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
+        }
+        ("lite", "start") => {
+            let session_id = flag_value(&cmd.args, &["--session-id"]);
+            let force = cmd.args.iter().any(|a| a == "--force");
+            let body = json!({ "session_id": session_id, "force": force });
+            http.request_json(
+                Method::POST,
+                "/api/v1/fabushi/computer/lite/sessions/start",
+                Some(token),
+                Some(&body),
+                &[],
+            )
+            .await?
+        }
+        ("lite", "status") => {
+            let mut query_owned: Vec<(&str, String)> = Vec::new();
+            if let Some(sid) = flag_value(&cmd.args, &["--session-id"]) {
+                query_owned.push(("session_id", sid));
+            }
+            if let Some(limit) = flag_value(&cmd.args, &["--limit"]) {
+                query_owned.push(("limit", limit));
+            }
+            http.request_json(
+                Method::GET,
+                "/api/v1/fabushi/computer/lite/sessions/status",
+                Some(token),
+                None,
+                &query_owned,
+            )
+            .await?
+        }
+        ("lite", "terminate") => {
+            let status = flag_value(&cmd.args, &["--status"]);
+            let body = json!({ "status": status });
+            http.request_json(
+                Method::POST,
+                "/api/v1/fabushi/computer/lite/sessions/terminate",
+                Some(token),
+                Some(&body),
+                &[],
+            )
+            .await?
+        }
+        ("lite", "send") => {
+            let service = flag_value(&cmd.args, &["--service"]).ok_or_else(|| {
+                CliError::Usage(
+                    "Usage: fabushi lite send --service <computer|browser|terminal> --method <GET|POST|DELETE> --path <path> [--json <body>]"
+                        .into(),
+                )
+            })?;
+            let method = flag_value(&cmd.args, &["--method"]).unwrap_or_else(|| "GET".into());
+            let path = flag_value(&cmd.args, &["--path"]).ok_or_else(|| {
+                CliError::Usage("Missing required --path for `fabushi lite send`".into())
+            })?;
+            let parsed_body: Option<Value> = match flag_value(&cmd.args, &["--json"]) {
+                Some(raw) => Some(
+                    serde_json::from_str(&raw)
+                        .map_err(|e| CliError::Usage(format!("Invalid --json body: {e}")))?,
+                ),
+                None => None,
+            };
+            let body = json!({
+                "service": service,
+                "method": method,
+                "path": path,
+                "body": parsed_body,
+            });
+            http.request_json(
+                Method::POST,
+                "/api/v1/fabushi/computer/lite/send",
+                Some(token),
+                Some(&body),
+                &[],
+            )
+            .await?
+        }
+        ("tasks", "list") => {
+            http.request_json(Method::GET, "/api/v1/fabushi/tasks", Some(token), None, &[])
+                .await?
+        }
+        ("tasks", "start") => {
+            let query = flag_value(&cmd.args, &["--query", "-q"])
+                .or_else(|| first_positional(&cmd.args))
+                .ok_or_else(|| {
+                    CliError::Usage(
+                        "Usage: fabushi tasks start --query <text> [--task-id <id>] [--mode sequential|parallel]"
+                            .into(),
+                    )
+                })?;
+            let task_id = flag_value(&cmd.args, &["--task-id"]);
+            let mode = flag_value(&cmd.args, &["--mode"]).unwrap_or_else(|| "sequential".into());
+            let fp = fabushi_harness::engine::compute_config_fingerprint(&json!({ "mode": mode }));
+            let body = json!({
+                "task_id": task_id,
+                "query": query,
+                "mode": mode,
+                "config_fingerprint": fp,
+            });
+            http.request_json(
+                Method::POST,
+                "/api/v1/fabushi/tasks/start",
+                Some(token),
+                Some(&body),
+                &[],
+            )
+            .await?
+        }
+        ("tasks", "get" | "status") => {
+            let task_id = flag_value(&cmd.args, &["--task-id"])
+                .or_else(|| first_positional(&cmd.args))
+                .ok_or_else(|| CliError::Usage("Usage: fabushi tasks status <task-id>".into()))?;
+            http.request_json(
+                Method::GET,
+                &format!("/api/v1/fabushi/tasks/{task_id}"),
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
+        }
+        ("tasks", "stop") => {
+            let task_id = flag_value(&cmd.args, &["--task-id"])
+                .or_else(|| first_positional(&cmd.args))
+                .ok_or_else(|| CliError::Usage("Usage: fabushi tasks stop <task-id>".into()))?;
+            http.request_json(
+                Method::POST,
+                &format!("/api/v1/fabushi/tasks/{task_id}/stop"),
+                Some(token),
+                None,
+                &[],
+            )
+            .await?
+        }
+        ("tasks", "whiteboard") => {
+            let task_id = flag_value(&cmd.args, &["--task-id"])
+                .or_else(|| first_positional(&cmd.args))
+                .ok_or_else(|| {
+                    CliError::Usage(
+                        "Usage: fabushi tasks whiteboard <task-id> [--role planner|executor|assessor]"
+                            .into(),
+                    )
+                })?;
+            let mut query_owned: Vec<(&str, String)> = Vec::new();
+            if let Some(role) = flag_value(&cmd.args, &["--role"]) {
+                query_owned.push(("role", role));
+            }
+            http.request_json(
+                Method::GET,
+                &format!("/api/v1/fabushi/tasks/{task_id}/whiteboard"),
+                Some(token),
+                None,
+                &query_owned,
+            )
+            .await?
+        }
         (ns, sub) => {
             return Err(CliError::UnknownCommand(format!(
                 "Unknown Fabushi command '{ns} {sub}'. Run 'fabushi --help' for canonical commands."

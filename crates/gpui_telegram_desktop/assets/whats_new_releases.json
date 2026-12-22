@@ -1,5 +1,38 @@
 [
   {
+    "version": "2.71.0",
+    "date": "2026-12-22",
+    "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.71.0",
+    "zh": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "推出 **Fabushi 证据驱动的持久化任务编排内核（Task Orchestrator）**：内置 8 状态持久化状态机与资源锁并发调度（允许 `browser_use` 与 `terminal_use` 并行执行、自动串行化 `computer_use` 独占桌面操控），支持不可变配置指纹校验、预算上限单调收紧、重规划已完成步骤复用（`reuse=true`）、无工具评审器（Assessor）1:1 需求证据核验（含最多 2 轮纠偏与 1 次误删步骤自动恢复），以及崩溃/目标漂移恢复时自动撤销工具预授权。",
+            "全面升级**上下文白板账本、安全压缩归档与检索路由**：按角色（Executor / Planner / Assessor）动态裁剪紧凑白板与 `step_details` 分页按需回溯；推出仅在完整工具事务边界切分的安全上下文压缩器（`context-<hex>.json` 本地归档与 `recall_context` 检索、3 次摘要失败自动降级图片裁剪与 20 MiB 媒体阈值）；升级独立四字段归一化 BM25F 工具搜索（保留中英文与驼峰分词、<= 600 字符摘要），并新增 Planning/Execution 分类技能路由（每步上限 3 个、`## Verification` 章节定向投递评审器）。",
+            "强化 **Computer Use 4.0 状态事务与无模型 Lite 调试通道**：新增 `service_instance_id` 重启检测、HMAC 绑定不透明句柄与单调 `resource_epoch` 乐观并发控制（13 种刷新与 6 种修正规范错误码、幂等崩溃墓碑）、无损局部放大截图（`zoom_screenshot` 含精准坐标逆映射与禁止二次放大防线）、分片暂存文件传输代理（256 KiB 分片、1 GiB/10k 项上限、`overwrite=true` 强制显式审批、`.stage` 到 `.backup` 原子替换），以及 45 路由白名单的持久化 Lite 模式。",
+            "全链路安全加固与服务端/CLI/桌面三端打通：新增默认关闭故障安全的模型输入预检护栏（400/403/503 防环与深度探活）、双快照凭据热重载、最多一次语义的 MCP 持久化派发账本（严格 JSON 重复键/深度校验与 RFC 9728 OAuth 边界校验）、Linux Landlock ABI 3+ 沙盒写保护回退、原子操作日志、Ed25519 JWS 签名清单校验与 SSH TOFU 预钉扎（禁用 SHA-1 `ssh-rsa`）；同步开放 `/api/v1/fabushi/{tasks,computer/lite,gateway/guardrails}/*` 规范路由与 `fabushi tasks|lite|guardrail` CLI 命令簇。"
+          ]
+        }
+      ]
+    },
+    "en": {
+      "notices": [],
+      "groups": [
+        {
+          "type": "added",
+          "items": [
+            "Launched **Fabushi Evidence-Grounded Durable Task Orchestrator**: introduces a persistent 8-state task lifecycle with conflict-aware resource locking (running `browser_use` in parallel with `terminal_use` while strictly serializing exclusive `computer_use`), immutable config-fingerprint enforcement, monotonic budget tightening, replanning with verified step reuse (`reuse=true`), a tool-free Assessor enforcing 1:1 requirement-to-observation evidence grounding (with 2-round correction and 1-time dropped-step restoration), and automatic revocation of tool pre-approval after crashes or target drift.",
+            "Upgraded **Role-Scoped Whiteboard Ledger, Safe Context Compaction & Skill/Tool Retrieval**: adds role-tailored compact whiteboards (`Executor` / `Planner` / `Assessor`) with paginated `step_details`, a safe-cut `ContextCompactor` that cuts strictly between complete tool exchanges (archiving `context-<hex>.json` for `recall_context` with automatic image-pruning fallback and 20 MiB media trigger), 4-field independently length-normalized BM25F tool search preserving CJK & camelCase tokenization, and Planning/Execution skill routing (max 3 skills per step, routing `## Verification` sections directly to the Assessor).",
+            "Hardened **Computer Use 4.0 State Transactions & Model-Free Lite Mode**: adds controller `service_instance_id` restart detection, HMAC-bound opaque handles with monotonic `resource_epoch` optimistic concurrency control (13 refresh / 6 correct canonical codes and crash idempotency tombstones), lossless `zoom_screenshot` Lanczos3 cropping with exact coordinate remapping and zoom-of-zoom rejection, a staged chunked file-transfer broker (256 KiB chunks, 1 GiB / 10k-entry caps, mandatory explicit user approval on `overwrite=true`, atomic `.stage`/`.backup` swap), and a 45-route allowlisted Lite mode.",
+            "End-to-end Security & Tri-Surface Integration: ships fail-closed model input preflight guardrails (400/403/503 loop-safe checks and deep readiness probes), dual-snapshot credential hot reload, an at-most-once durable MCP dispatch ledger (with strict duplicate-key/depth JSON parsing and RFC 9728 OAuth resource containment), Linux Landlock ABI 3+ sandbox write-guard fallback, create-only atomic operation journals, Ed25519 JWS signed manifest verification, and SSH host-key TOFU/pre-pinning (dropping SHA-1 `ssh-rsa`); wired across `/api/v1/fabushi/{tasks,computer/lite,gateway/guardrails}/*` server APIs, `fabushi tasks|lite|guardrail` CLI commands, and Desktop local harness."
+          ]
+        }
+      ]
+    }
+  },
+  {
     "version": "2.70.0",
     "date": "2026-12-20",
     "url": "https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.70.0",

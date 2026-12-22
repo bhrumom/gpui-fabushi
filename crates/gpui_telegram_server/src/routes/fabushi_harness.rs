@@ -45,7 +45,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::routes::{fabushi_federation, fabushi_workflows, magpie_api};
+use crate::routes::{fabushi_federation, fabushi_tasks, fabushi_workflows, magpie_api};
 use crate::server::{AppState, AuthBearer};
 
 #[derive(Debug, Default, Deserialize)]
@@ -3403,6 +3403,99 @@ pub fn canonical_router() -> Router<Arc<AppState>> {
         .route(
             "/api/v1/fabushi/federation/apps",
             get(fabushi_federation::federation_apps_list),
+        )
+        // Evidence-Grounded Durable Task Orchestrator, Lite Direct-Control Mode & Fail-Closed Guardrails
+        .route(
+            "/api/v1/fabushi/tasks/start",
+            post(fabushi_tasks::tasks_start),
+        )
+        .route(
+            "/api/v1/fabushi/tasks",
+            get(fabushi_tasks::tasks_list),
+        )
+        .route(
+            "/api/v1/fabushi/tasks/{task_id}",
+            get(fabushi_tasks::tasks_get),
+        )
+        .route(
+            "/api/v1/fabushi/tasks/{task_id}/plan",
+            post(fabushi_tasks::tasks_activate_plan),
+        )
+        .route(
+            "/api/v1/fabushi/tasks/{task_id}/schedule",
+            post(fabushi_tasks::tasks_schedule_batch),
+        )
+        .route(
+            "/api/v1/fabushi/tasks/{task_id}/step-result",
+            post(fabushi_tasks::tasks_record_step_result),
+        )
+        .route(
+            "/api/v1/fabushi/tasks/{task_id}/assess",
+            post(fabushi_tasks::tasks_submit_assessment),
+        )
+        .route(
+            "/api/v1/fabushi/tasks/{task_id}/pause",
+            post(fabushi_tasks::tasks_pause),
+        )
+        .route(
+            "/api/v1/fabushi/tasks/{task_id}/resume",
+            post(fabushi_tasks::tasks_resume),
+        )
+        .route(
+            "/api/v1/fabushi/tasks/{task_id}/stop",
+            post(fabushi_tasks::tasks_stop),
+        )
+        .route(
+            "/api/v1/fabushi/tasks/{task_id}/respond",
+            post(fabushi_tasks::tasks_respond),
+        )
+        .route(
+            "/api/v1/fabushi/tasks/{task_id}/whiteboard",
+            get(fabushi_tasks::tasks_whiteboard),
+        )
+        .route(
+            "/api/v1/fabushi/tasks/{task_id}/step-details",
+            get(fabushi_tasks::tasks_step_details),
+        )
+        .route(
+            "/api/v1/fabushi/computer/lite/tools",
+            get(fabushi_tasks::lite_tools),
+        )
+        .route(
+            "/api/v1/fabushi/computer/lite/sessions/start",
+            post(fabushi_tasks::lite_session_start),
+        )
+        .route(
+            "/api/v1/fabushi/computer/lite/sessions/status",
+            get(fabushi_tasks::lite_session_status),
+        )
+        .route(
+            "/api/v1/fabushi/computer/lite/sessions/terminate",
+            post(fabushi_tasks::lite_session_terminate),
+        )
+        .route(
+            "/api/v1/fabushi/computer/lite/send",
+            post(fabushi_tasks::lite_send),
+        )
+        .route(
+            "/api/v1/fabushi/gateway/guardrails/status",
+            get(fabushi_tasks::guardrails_status),
+        )
+        .route(
+            "/api/v1/fabushi/gateway/guardrails/configure",
+            post(fabushi_tasks::guardrails_configure),
+        )
+        .route(
+            "/api/v1/fabushi/gateway/guardrails/stop",
+            post(fabushi_tasks::guardrails_stop),
+        )
+        .route(
+            "/api/v1/fabushi/gateway/guardrails/disable",
+            post(fabushi_tasks::guardrails_disable),
+        )
+        .route(
+            "/api/v1/fabushi/gateway/guardrails/check",
+            post(fabushi_tasks::guardrails_check),
         )
         .route(
             "/api/v1/fabushi/workflows/{id}/pause",

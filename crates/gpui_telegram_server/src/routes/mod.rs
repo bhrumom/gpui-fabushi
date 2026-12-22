@@ -30,6 +30,7 @@ pub mod fabushi_moments;
 pub mod fabushi_proactive;
 pub mod fabushi_scenes;
 pub mod fabushi_shop;
+pub mod fabushi_tasks;
 pub mod fabushi_workflows;
 pub mod fapp_apps;
 pub mod fapp_moderation;

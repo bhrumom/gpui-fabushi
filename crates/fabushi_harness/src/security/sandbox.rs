@@ -62,6 +62,7 @@ pub enum SandboxProfile {
 pub enum SandboxBackend {
     MacOsSeatbelt,
     LinuxBubblewrap,
+    LinuxLandlock,
     None,
 }
 
@@ -198,8 +199,18 @@ pub fn probe_sandbox_capability() -> SandboxCapability {
                 binary_path: bin,
             };
         }
+        let ll = super::landlock_guard::probe_landlock_abi();
+        if ll.supported {
+            return SandboxCapability::Enforced {
+                backend: SandboxBackend::LinuxLandlock,
+                binary_path: PathBuf::from(format!(
+                    "kernel:landlock-abi{}",
+                    ll.abi_version.unwrap_or(3)
+                )),
+            };
+        }
         SandboxCapability::Degraded {
-            reason: "Linux `bwrap` (bubblewrap) binary not found".to_string(),
+            reason: format!("Linux `bwrap` not found and {}", ll.detail),
         }
     }
 
@@ -436,6 +447,32 @@ impl SupervisedChild {
         #[cfg(unix)]
         {
             cmd.process_group(0);
+        }
+
+        #[cfg(target_os = "linux")]
+        if matches!(
+            spec.profile,
+            SandboxProfile::ReadOnly | SandboxProfile::WorkspaceWrite
+        ) && matches!(
+            capability,
+            SandboxCapability::Enforced {
+                backend: SandboxBackend::LinuxLandlock,
+                ..
+            }
+        ) {
+            let mut writable_dirs = vec![isolated_home.path().to_path_buf()];
+            if spec.profile == SandboxProfile::WorkspaceWrite {
+                writable_dirs.push(spec.workspace_root.clone());
+            }
+            writable_dirs.extend(spec.extra_writable_dirs.iter().cloned());
+            let prepared = super::landlock_guard::prepare_landlock_rules(&writable_dirs);
+            // SAFETY: `apply_prepared_landlock_in_child` performs zero heap allocations and invokes
+            // only raw async-signal-safe Linux syscalls (`open`, `landlock_*`, `prctl`, `close`).
+            unsafe {
+                cmd.pre_exec(move || {
+                    super::landlock_guard::apply_prepared_landlock_in_child(&prepared)
+                });
+            }
         }
 
         let child = cmd.spawn().map_err(|e| SandboxError::SpawnFailed {

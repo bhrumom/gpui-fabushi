@@ -21,6 +21,7 @@ pub mod element_table;
 pub mod frame_gate;
 pub mod instant_commands;
 pub mod interaction_mode;
+pub mod lite_mode;
 pub mod live_coordinator;
 pub mod policy;
 pub mod recovery_hint;
@@ -30,9 +31,12 @@ pub mod sandbox_guest;
 mod script_flow;
 pub mod session_fusion;
 pub mod sidecar_driver;
+pub mod state_txn;
 pub mod stream_events;
 pub mod telemetry_clocks;
 pub mod teleport;
+pub mod transfer_broker;
+pub mod visual_zoom;
 pub mod vm_sandbox;
 mod vm_sandbox_runtime;
 
@@ -48,6 +52,8 @@ mod tests_freefall_core;
 mod tests_freefall_perception_draw;
 #[cfg(test)]
 mod tests_fusion_integration;
+#[cfg(test)]
+mod tests_noca_cua;
 #[cfg(test)]
 mod tests_sandbox_router;
 #[cfg(test)]
@@ -117,7 +123,33 @@ pub use interaction_mode::{
     is_background_global_shortcut, is_background_global_shortcut_str, is_guide_safe_tool,
     is_guide_safe_verb, normalize_shortcut_key, parse_shortcut_combo,
 };
+pub use lite_mode::{
+    FabushiLiteModeService, LITE_ALLOWED_ROUTES, LITE_CATALOG_VERSION, LITE_MAX_LOGGED_BODY_CHARS,
+    LITE_MAX_RETAINED_REQUESTS, LITE_MODE_KV_PREFIX, LiteModeError, LiteRequestLogEntry,
+    LiteRouteSpec, LiteServiceKind, LiteSessionRecord, LiteSessionStatus, LiteToolsCatalog,
+    match_lite_route, redact_and_truncate_lite_body,
+};
 pub use live_coordinator::{LiveComputerUseCoordinator, RouteError};
+pub use state_txn::{
+    AdmissionRejectionClass, AdmittedStateTransaction, CORRECT_ADMISSION_CODES,
+    DEFAULT_IDEMPOTENCY_TTL_MS, DEFAULT_STATE_TTL_MS, IdempotencyEntryState,
+    IdempotencyReserveOutcome, MAX_IDEMPOTENCY_RECORDS, MAX_SEMANTIC_STATES_GLOBAL,
+    MAX_STATE_TXN_ACTIONS, MAX_VISUAL_STATES_GLOBAL, MutationIdempotencyLedger, OpaqueIdAuthority,
+    OpaqueIdKind, REFRESH_ADMISSION_CODES, StateHeader, StateLane, StateTransactionRegistry,
+    StateTxnError, classify_admission_error_code,
+};
+pub use transfer_broker::{
+    MAX_REMOTE_CONCURRENT_TRANSFERS, MAX_TRANSFER_COMPONENT_LEN, MAX_TRANSFER_PATH_LEN,
+    StagedTransferBroker, StagedTransferRecord, TRANSFER_CHUNK_BYTES, TRANSFER_MAX_BYTES,
+    TRANSFER_MAX_ENTRIES, TransferApprovalProvenance, TransferBrokerError, TransferEntryKind,
+    TransferManifestEntry, TransferState, deterministic_transfer_id, transfer_paths_overlap,
+    validate_safe_transfer_path, validate_transfer_manifest,
+};
+pub use visual_zoom::{
+    DEFAULT_ZOOM_OUTPUT_WIDTH, MAX_ZOOM_OUTPUT_DIM, MAX_ZOOM_SOURCE_PIXELS, VisualZoomError,
+    ZoomCoordinateMapping, ZoomScreenshotRequest, ZoomScreenshotResult, parse_png_ihdr_dimensions,
+    zoom_screenshot_png,
+};
 pub use policy::{
     ComputerCapabilityManifest, ComputerDeliveryMode, ComputerPolicyDecision,
     ComputerToolEvalRequest, ComputerUsePolicyGate, CuaToolActionClass,

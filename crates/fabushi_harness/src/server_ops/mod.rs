@@ -20,7 +20,10 @@ use crate::browser_service::{
     BrowserRpcContext, FabushiBrowserRpcHandler, LiveBrowserRpcConfig, LiveBrowserRpcService,
     is_browser_rpc_method,
 };
+use crate::computer_use::FabushiLiteModeService;
+use crate::engine::FabushiTaskOrchestrator;
 use crate::federation::FabushiFederationService;
+use crate::gateway::InputGuardrailPreflight;
 use crate::memory::FabushiMemoryService;
 use crate::storage::FabushiStateDb;
 
@@ -39,6 +42,9 @@ pub struct FabushiServerOps {
     state_db: Arc<FabushiStateDb>,
     bots: Arc<FabushiBotsOps>,
     federation: Arc<FabushiFederationService>,
+    tasks: Arc<FabushiTaskOrchestrator>,
+    lite_mode: Arc<FabushiLiteModeService>,
+    input_guardrails: Arc<InputGuardrailPreflight>,
     workspace: Arc<FabushiWorkspaceOps>,
     browser_rpc: Arc<RwLock<Arc<dyn FabushiBrowserRpcHandler>>>,
     browser_rpc_custom: Arc<std::sync::atomic::AtomicBool>,
@@ -56,6 +62,9 @@ impl FabushiServerOps {
             Arc::clone(&state_db),
             Some(Arc::clone(&bots)),
         ));
+        let tasks = Arc::new(FabushiTaskOrchestrator::new(Arc::clone(&state_db)));
+        let lite_mode = Arc::new(FabushiLiteModeService::new(Arc::clone(&state_db)));
+        let input_guardrails = Arc::new(InputGuardrailPreflight::default());
         let workspace = Arc::new(FabushiWorkspaceOps::new(
             Arc::clone(&state_db),
             worktrees_root,
@@ -66,6 +75,9 @@ impl FabushiServerOps {
             state_db,
             bots,
             federation,
+            tasks,
+            lite_mode,
+            input_guardrails,
             workspace,
             browser_rpc: Arc::new(RwLock::new(default_browser_rpc)),
             browser_rpc_custom: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -124,6 +136,18 @@ impl FabushiServerOps {
 
     pub fn federation(&self) -> &Arc<FabushiFederationService> {
         &self.federation
+    }
+
+    pub fn tasks(&self) -> &Arc<FabushiTaskOrchestrator> {
+        &self.tasks
+    }
+
+    pub fn lite_mode(&self) -> &Arc<FabushiLiteModeService> {
+        &self.lite_mode
+    }
+
+    pub fn input_guardrails(&self) -> &Arc<InputGuardrailPreflight> {
+        &self.input_guardrails
     }
 
     pub fn workspace(&self) -> &Arc<FabushiWorkspaceOps> {

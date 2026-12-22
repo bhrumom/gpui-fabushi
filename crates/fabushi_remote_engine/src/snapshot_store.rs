@@ -211,6 +211,7 @@ impl SnapshotStoreInner {
 /// Session-scoped LRU store for accessibility window snapshots and element tokens.
 #[derive(Debug)]
 pub struct SnapshotStore {
+    service_instance_id: String,
     next_seq: AtomicU64,
     lru_cap_per_pid: usize,
     inner: RwLock<SnapshotStoreInner>,
@@ -229,10 +230,27 @@ impl SnapshotStore {
 
     pub fn with_lru_cap(lru_cap_per_pid: usize) -> Self {
         Self {
+            service_instance_id: format!("svc_{}", uuid::Uuid::new_v4().simple()),
             next_seq: AtomicU64::new(1),
             lru_cap_per_pid: lru_cap_per_pid.max(1),
             inner: RwLock::new(SnapshotStoreInner::default()),
         }
+    }
+
+    /// Returns the process-local instance ID minted on startup (restarts invalidate stale IDs).
+    pub fn service_instance_id(&self) -> &str {
+        &self.service_instance_id
+    }
+
+    /// Rejects stale pre-restart handles with canonical `wrong_service_instance` error.
+    pub fn verify_service_instance(&self, presented_instance_id: &str) -> EngineResult<()> {
+        if presented_instance_id.trim() != self.service_instance_id {
+            return Err(RemoteEngineError::InvalidArgument(format!(
+                "wrong_service_instance: expected `{}`, received `{}`",
+                self.service_instance_id, presented_instance_id
+            )));
+        }
+        Ok(())
     }
 
     pub fn lru_cap_per_pid(&self) -> usize {

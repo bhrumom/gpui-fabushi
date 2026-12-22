@@ -7,8 +7,9 @@ use fabushi_harness::computer_use::{
     DrawSpec, DrawVerb, HostOs, InstantCommandPlan, InstantFrameSize, InstantIntentKind,
     InstantPointer, LiveComputerUseCoordinator, LocalSandboxManager, LocalSandboxSpec, Rect2D,
     RepeatBreakerOutcome, SandboxGuestBootstrapConfig, SandboxRuntimeKind,
-    TeleportManifestProposalRequest, classify_computer_tool, clean_voice_transcript,
-    is_stop_phrase, sanitize_computer_tool_args, trajectory_summary_json,
+    TeleportManifestProposalRequest, VisualZoomError, ZoomScreenshotRequest, ZoomScreenshotResult,
+    classify_computer_tool, clean_voice_transcript, is_stop_phrase, sanitize_computer_tool_args,
+    trajectory_summary_json, zoom_screenshot_png,
 };
 use gpui_telegram_core::error::{Result, TelegramError};
 use gpui_telegram_proto::computer_contracts::{
@@ -174,6 +175,64 @@ pub fn parse_structured_cua_refusal(raw_error: &str) -> Option<StructuredCuaRefu
                 None,
                 "The same mutating action repeated without changing the screen. Re-observe via `computer_window_state` and choose a different element or strategy.",
             )
+        } else if lower.contains("wrong_service_instance") {
+            (
+                "wrong_service_instance",
+                None,
+                "The target computer controller restarted and minted a new service instance identity. Capture a fresh observation via `computer_window_state` before acting.",
+            )
+        } else if lower.contains("state_stale")
+            || lower.contains("state_expired")
+            || lower.contains("state_not_found")
+            || lower.contains("native_look_stale")
+            || lower.contains("root_gone")
+        {
+            (
+                "state_stale",
+                None,
+                "The observed `state_id` or resource epoch changed or expired before dispatch. Re-observe with `computer_window_state` and retry with the fresh state.",
+            )
+        } else if lower.contains("visual_geometry_changed")
+            || lower.contains("visual_target_occluded")
+            || lower.contains("visual_focus_precondition_failed")
+        {
+            (
+                "visual_preflight_failed",
+                None,
+                "Live visual preflight detected geometry drift, occlusion, or missing focus right before OS dispatch. Re-capture state or use a semantic `element_token`.",
+            )
+        } else if lower.contains("idempotency_conflict") {
+            (
+                "idempotency_conflict",
+                None,
+                "The idempotency key was reused with different route or arguments. Generate a fresh idempotency key for distinct actions.",
+            )
+        } else if lower.contains("idempotency_owner_lost")
+            || lower.contains("mcp_relay_outcome_unknown")
+        {
+            (
+                "outcome_unknown",
+                None,
+                "A prior mutating dispatch ended with an uncertain outcome. Inspect current target state to reconcile before issuing any new mutation — never blindly replay.",
+            )
+        } else if lower.contains("transfer_overwrite_approval_required") {
+            (
+                "transfer_overwrite_approval_required",
+                None,
+                "Overwriting an existing destination always requires explicit user approval even when task pre-approval is active. Request explicit approval or choose a new destination path.",
+            )
+        } else if lower.contains("assessment_evidence_invalid") {
+            (
+                "assessment_evidence_invalid",
+                None,
+                "Completion requires every requirement `r1..rN` to cite eligible observations from completed active-plan steps (never `step_details`/`load_capability`/`search_tools`).",
+            )
+        } else if lower.contains("guardrail_blocked") || lower.contains("guardrail_unavailable") {
+            (
+                "guardrail_denied",
+                None,
+                "The fail-closed model input preflight guardrail rejected or could not verify the request. Do not bypass or retry blindly; surface the policy state honestly.",
+            )
         } else {
             return None;
         };
@@ -201,6 +260,16 @@ pub fn format_cua_refusal_for_llm(raw_error: &str) -> (String, Option<Structured
     } else {
         (raw_error.to_string(), None)
     }
+}
+
+/// Crops and losslessly zooms a prior observation screenshot via the single-kernel
+/// `fabushi_harness::computer_use::zoom_screenshot_png` engine, returning exact coordinate
+/// remapping metadata (`retained_evidence_only = true`, never a fresh mutable `state_id`).
+pub fn zoom_observation_screenshot(
+    source_image_bytes: &[u8],
+    request: &ZoomScreenshotRequest,
+) -> std::result::Result<ZoomScreenshotResult, VisualZoomError> {
+    zoom_screenshot_png(source_image_bytes, request)
 }
 
 /// Structured Computer-Use 2.0 targeted action payload routed via
@@ -2959,6 +3028,72 @@ mod tests {
         );
         let snap_json = CuaExecutor::fusion_state_snapshot(&coord, "s-risk", true);
         assert_eq!(snap_json["recent_clocks"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn noca_refusals_and_visual_zoom_grounding() {
+        let cases = [
+            ("wrong_service_instance: host restarted", "wrong_service_instance"),
+            ("state_stale: resource epoch advanced", "state_stale"),
+            ("visual_target_occluded: dialog covered button", "visual_preflight_failed"),
+            ("idempotency_conflict: payload hash mismatch", "idempotency_conflict"),
+            ("idempotency_owner_lost: dispatch crash tombstone", "outcome_unknown"),
+            ("mcp_relay_outcome_unknown: peer dropped mid-flight", "outcome_unknown"),
+            ("transfer_overwrite_approval_required: dest exists", "transfer_overwrite_approval_required"),
+            ("assessment_evidence_invalid: missing r2 citation", "assessment_evidence_invalid"),
+            ("guardrail_blocked: unsafe prompt", "guardrail_denied"),
+        ];
+        for (raw, expected_code) in cases {
+            let parsed = parse_structured_cua_refusal(raw)
+                .unwrap_or_else(|| panic!("expected structured refusal for `{raw}`"));
+            assert_eq!(parsed.code, expected_code);
+            assert!(!parsed.guidance.is_empty());
+        }
+
+        // Valid 8x8 RGBA PNG fixture.
+        const PNG_8X8: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8,
+            8, 6, 0, 0, 0, 196, 15, 190, 139, 0, 0, 0, 94, 73, 68, 65, 84, 120, 156, 21, 202, 49,
+            1, 4, 49, 8, 0, 176, 42, 169, 18, 148, 160, 132, 241, 85, 160, 4, 37, 24, 186, 79, 135,
+            108, 57, 231, 252, 190, 75, 144, 20, 205, 176, 156, 115, 5, 130, 164, 104, 134, 189,
+            47, 132, 64, 144, 20, 205, 176, 241, 66, 10, 4, 73, 209, 12, 155, 47, 148, 64, 144, 20,
+            205, 176, 245, 66, 11, 4, 73, 209, 12, 219, 47, 140, 64, 144, 20, 205, 176, 243, 194,
+            10, 4, 73, 209, 12, 203, 31, 138, 34, 148, 65, 239, 50, 221, 86, 0, 0, 0, 0, 73, 69,
+            78, 68, 174, 66, 96, 130,
+        ];
+        let zoomed = zoom_observation_screenshot(
+            PNG_8X8,
+            &ZoomScreenshotRequest {
+                observation_id: "obs-1".to_string(),
+                x: 2,
+                y: 2,
+                width: 4,
+                height: 4,
+                output_width: 16,
+                source_is_zoom: false,
+            },
+        )
+        .expect("valid zoom crop");
+        assert!(zoomed.retained_evidence_only);
+        assert_eq!(zoomed.output_width, 16);
+        assert_eq!(zoomed.output_height, 16);
+        let (ox, oy) = zoomed.coordinate_mapping.map_to_original(8.0, 8.0);
+        assert!((ox - 4.0).abs() < 1e-6 && (oy - 4.0).abs() < 1e-6);
+
+        let err = zoom_observation_screenshot(
+            PNG_8X8,
+            &ZoomScreenshotRequest {
+                observation_id: "obs-zoom".to_string(),
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+                output_width: 16,
+                source_is_zoom: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, VisualZoomError::ZoomOfZoomForbidden);
     }
 }
 

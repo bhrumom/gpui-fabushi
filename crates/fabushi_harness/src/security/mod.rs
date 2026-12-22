@@ -6,8 +6,10 @@ pub mod bot_policy;
 pub mod capability;
 pub mod http_client;
 pub mod http_download;
+pub mod landlock_guard;
 pub mod policy;
 pub mod sandbox;
+pub mod supply_chain;
 pub mod udp_egress;
 
 pub use bot_policy::{
@@ -21,6 +23,18 @@ pub use http_client::{
 };
 pub use http_download::{
     DEFAULT_DOWNLOAD_HTTP_TIMEOUT_SECS, SafeDownloadFileResult, stream_response_to_writer_bounded,
+};
+pub use landlock_guard::{
+    LINUX_RAMFS_MAGIC, LINUX_TMPFS_MAGIC, LandlockError, LandlockProbeStatus,
+    MIN_LANDLOCK_ABI_VERSION, MemoryFsStatus, enforce_landlock_write_guard_current_process,
+    parse_proc_children_pids, probe_landlock_abi, probe_subreaper_diagnostics,
+    verify_tmpfs_or_ramfs,
+};
+pub use supply_chain::{
+    MAX_SIGNED_MANIFEST_BYTES, OperationJournal, OperationJournalRecord, SIGNED_MANIFEST_JWS_TYP,
+    SignedArtifactSpec, SignedManifestHeader, SignedPackageJwsEnvelope,
+    SignedPackageManifestPayload, SignedPackageVerifier, SshHostKeyStore, SshHostVerifyOutcome,
+    SupplyChainError, ed25519_key_id, should_strip_auth_on_redirect,
 };
 pub use udp_egress::{
     BoundUdpSocket, PhysicalEgressInterface, UDP_BYPASS_TUN_ENV_VAR, UdpEgressSocketPool,

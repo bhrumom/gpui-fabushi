@@ -48,3 +48,5 @@ pub use streaming::{
     LineRevealConfig, MAX_REFRESH_HZ, MIN_REFRESH_HZ, StepTiming, TurnTpsCalculator,
     snap_stream_slice,
 };
+
+pub mod fast_index;

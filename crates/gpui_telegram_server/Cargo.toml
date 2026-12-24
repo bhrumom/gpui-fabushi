@@ -25,9 +25,9 @@ gpui_telegram_media = { workspace = true }
 gpui_telegram_webrtc = { workspace = true }
 gpui_telegram_agent = { workspace = true }
 bot-browser = { workspace = true }
-fabushi-messaging-core = { path = "../../inherited/mahayana-messaging" }
-mahayana-node-agent-coordinator = { path = "../../inherited/node-agent-coordinator" }
-mahayana-host-runtime = { path = "../../inherited/host" }
+fabushi-messaging-core = { path = "../../crates/fabushi_messaging_core" }
+mahayana-node-agent-coordinator = { path = "../../crates/fabushi_node_coordinator" }
+mahayana-host-runtime = { path = "../../crates/fabushi_host_runtime" }
 tokio = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }

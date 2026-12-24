@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "atproto_pds"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "argon2",
  "atproto_core",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "atproto_relay"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "bot-browser"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_appview"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_feedgen"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1141,7 +1141,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_ozone"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1918,17 +1918,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ctrlc"
-version = "3.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0b1fab2ae45819af2d0731d60f2afe17227ebb1a1538a236da84c93e9a60162"
-dependencies = [
- "dispatch2",
- "nix 0.31.3",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "curve25519-dalek"
 version = "4.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2272,7 +2261,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e_suite"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2568,19 +2557,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fabushi-box-exec-daemon"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "ctrlc",
- "libc",
- "path-clean",
- "prost",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "fabushi-messaging-core"
 version = "0.1.0"
 dependencies = [
@@ -2601,7 +2577,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_app"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "gpui_telegram_cli",
  "gpui_telegram_desktop",
@@ -2613,11 +2589,11 @@ dependencies = [
 
 [[package]]
 name = "fabushi_cli_shim"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 
 [[package]]
 name = "fabushi_harness"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2688,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_remote_daemon"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2717,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_remote_engine"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -3580,7 +3556,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_telegram_agent"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3614,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_telegram_cli"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3709,7 +3685,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_telegram_core"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "aes",
  "cbc",
@@ -3727,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_telegram_desktop"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -3801,7 +3777,7 @@ dependencies = [
 
 [[package]]
 name = "gpui_telegram_server"
-version = "2.72.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -4947,26 +4923,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
 
 [[package]]
-name = "mahayana-computer"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "core-foundation 0.10.0",
- "core-foundation-sys",
- "core-graphics 0.25.0",
- "enigo",
- "foreign-types",
- "image",
- "mahayana-host-protocol",
- "thiserror 2.0.21",
- "uiautomation",
- "windows-sys 0.61.2",
- "xcap",
-]
-
-[[package]]
 name = "mahayana-host-protocol"
-version = "0.1.0"
+version = "3.0.0-beta.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4987,18 +4945,13 @@ dependencies = [
  "futures",
  "getrandom 0.3.4",
  "libc",
- "mahayana-computer",
- "mahayana-host-protocol",
  "notify",
  "pbjson",
- "pbjson-build",
  "pbjson-types",
  "percent-encoding",
  "pretty_assertions",
  "prost",
- "prost-build",
  "prost-types",
- "protoc-bin-vendored",
  "qrcode",
  "rcgen",
  "regex",
@@ -5019,7 +4972,6 @@ dependencies = [
  "url",
  "uuid",
  "zip",
- "zstd",
 ]
 
 [[package]]
@@ -6052,12 +6004,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
 
 [[package]]
-name = "path-clean"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17359afc20d7ab31fdb42bb844c8b3bb1dabd7dcf7e68428492da7f16966fcef"
-
-[[package]]
 name = "pathfinder_geometry"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6521,70 +6467,6 @@ checksum = "52c2c1bf36ddb1a1c396b3601a3cec27c2462e45f07c386894ec3ccf5332bd16"
 dependencies = [
  "prost",
 ]
-
-[[package]]
-name = "protoc-bin-vendored"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8760a25b6ff9c620324822737e468478fa092234190d2e449760344354896ed9"
-dependencies = [
- "protoc-bin-vendored-linux-aarch_64",
- "protoc-bin-vendored-linux-ppcle_64",
- "protoc-bin-vendored-linux-s390_64",
- "protoc-bin-vendored-linux-x86_32",
- "protoc-bin-vendored-linux-x86_64",
- "protoc-bin-vendored-macos-aarch_64",
- "protoc-bin-vendored-macos-x86_64",
- "protoc-bin-vendored-win32",
-]
-
-[[package]]
-name = "protoc-bin-vendored-linux-aarch_64"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73fa2624782ca04cd44f51554566717377acd240e4c0016d757dd74fccc9324f"
-
-[[package]]
-name = "protoc-bin-vendored-linux-ppcle_64"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2417e9817fa237dab803ad4dda7357a111656e242959cc6b8f9a1a583367d42"
-
-[[package]]
-name = "protoc-bin-vendored-linux-s390_64"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d189c34636356a46a7ed3188233dc8a88c431278cc54d4a19b096a2d270e985"
-
-[[package]]
-name = "protoc-bin-vendored-linux-x86_32"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "171e39f1e846e5f322ced1ac3b8d4cd3a3833ca24b6e5d58b3632574fe6204fa"
-
-[[package]]
-name = "protoc-bin-vendored-linux-x86_64"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "873cdcc097593432086661aa432b8078f1cd87bfb02847c332e98ae2c119e966"
-
-[[package]]
-name = "protoc-bin-vendored-macos-aarch_64"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeb72df001783b8297847fe8f5f874ee400fd742c843d60583e8c23d96977c7f"
-
-[[package]]
-name = "protoc-bin-vendored-macos-x86_64"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b04652167eca899dda05f32f5481adeaf25c623a98ce2fc146a001cc59a2add7"
-
-[[package]]
-name = "protoc-bin-vendored-win32"
-version = "3.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "263a3f48f01e7309e857138bd47f785585b4a005e8e56c6d2824ce91195999c3"
 
 [[package]]
 name = "psm"
@@ -9160,29 +9042,6 @@ dependencies = [
  "memoffset 0.9.1",
  "tempfile",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "uiautomation"
-version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa2eacf9390a8491bc949b04230f40c12520c6423a2962a6087eea1ef14373af"
-dependencies = [
- "chrono",
- "uiautomation_derive",
- "windows 0.62.2",
- "windows-core 0.62.2",
-]
-
-[[package]]
-name = "uiautomation_derive"
-version = "0.7.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c893ec96e05c3c81ba46f838f3190549ec185ef377d582ab3d44202b2dfacbd"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.9",
 ]
 
 [[package]]

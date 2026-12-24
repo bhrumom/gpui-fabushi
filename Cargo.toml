@@ -34,28 +34,22 @@ members = [
     "tests/e2e_suite",
 
     # Inherited Production Domain Crates (fabushi-unified-design-20261105)
-    "inherited/host",
-    "inherited/mahayana-messaging",
-    "inherited/node-agent-coordinator",
-    "inherited/box-exec-daemon",
+    "crates/fabushi_host_runtime",
+    "crates/fabushi_messaging_core",
+    "crates/fabushi_node_coordinator",
 ]
 
 exclude = [
     # Sub-workspaces isolated to avoid nested Cargo workspace collisions
     "apps/browser-engine",
-    "inherited/mahayana-rs",
-    "inherited/codex-rs",
-    "inherited/fabushi-backend",
-    "inherited/mahayana",
-    "inherited/mahayana/*",
-    "inherited/host/app",
+    "crates/fabushi_host_runtime/app",
     "vendor/gpui-0.2.2",
     "vendor/xattr-0.2.3",
     "crates/fabushi_miniapp_wasm",
 ]
 
 [workspace.package]
-version = "2.72.0"
+version = "3.0.0-beta.1"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Teamwork GPUI Telegram Contributors"]
@@ -92,13 +86,10 @@ fabushi_ui_specs = { path = "crates/fabushi_ui_specs" }
 orca_ide = { path = "crates/orca_ide" }
 
 # --- Inherited Domain Crates ---
-fabushi-messaging-core = { path = "inherited/mahayana-messaging" }
-mahayana-host-runtime = { path = "inherited/host" }
-mahayana-node-agent-coordinator = { path = "inherited/node-agent-coordinator" }
-fabushi-box-exec-daemon = { path = "inherited/box-exec-daemon" }
-mahayana-computer = { path = "inherited/mahayana-rs/mahayana-computer" }
-mahayana-host-protocol = { path = "inherited/mahayana-rs/mahayana-host-protocol" }
-mahayana-unified-app-host = { path = "inherited/mahayana-rs/mahayana-unified-app-host" }
+fabushi-messaging-core = { path = "crates/fabushi_messaging_core" }
+mahayana-host-runtime = { path = "crates/fabushi_host_runtime" }
+mahayana-node-agent-coordinator = { path = "crates/fabushi_node_coordinator" }
+mahayana-host-protocol = { path = "crates/fabushi_host_protocol" }
 
 # --- Presentation & UI (GPUI 0.2.2) ---
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }

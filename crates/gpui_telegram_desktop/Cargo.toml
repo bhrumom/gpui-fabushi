@@ -44,9 +44,9 @@ p256 = { workspace = true }
 argon2 = { workspace = true }
 getrandom = { workspace = true }
 qrcode = { version = "0.14.1", default-features = false }
-fabushi-messaging-core = { path = "../../inherited/mahayana-messaging" }
-mahayana-node-agent-coordinator = { path = "../../inherited/node-agent-coordinator" }
-mahayana-host-runtime = { path = "../../inherited/host" }
+fabushi-messaging-core = { path = "../../crates/fabushi_messaging_core" }
+mahayana-node-agent-coordinator = { path = "../../crates/fabushi_node_coordinator" }
+mahayana-host-runtime = { path = "../../crates/fabushi_host_runtime" }
 
 [dev-dependencies]
 tempfile = "3"

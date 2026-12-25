@@ -49,7 +49,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "3.0.0-beta.1"
+version = "3.0.0-beta.3"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Teamwork GPUI Telegram Contributors"]

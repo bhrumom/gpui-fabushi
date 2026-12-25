@@ -6598,6 +6598,10 @@ impl Render for ConversationStage {
                                 let hover_bg = ob.hover();
                                 let shimmer_label: AnyElement = if let Some(alpha) = bot_activity_shimmer_opacity {
                                     div()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ob.text_muted())
@@ -6606,6 +6610,10 @@ impl Render for ConversationStage {
                                         .into_any_element()
                                 } else {
                                     div()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ob.text_muted())
@@ -6626,6 +6634,8 @@ impl Render for ConversationStage {
                                         .gap(px(6.0))
                                         .child(
                                             div()
+                                                .w_full()
+                                                .min_w(px(0.0))
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(8.0))
@@ -6633,9 +6643,12 @@ impl Render for ConversationStage {
                                                 .when(show_meta_row, |row| {
                                                     row.child(
                                                         div()
+                                                            .flex_1()
+                                                            .min_w(px(0.0))
                                                             .flex()
                                                             .items_center()
                                                             .gap(px(6.0))
+                                                            .overflow_hidden()
                                                             .child(shimmer_label)
                                                             .when(act_layout.elapsed_visible, |r| {
                                                                 r.child(

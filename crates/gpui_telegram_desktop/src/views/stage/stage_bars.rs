@@ -4127,15 +4127,22 @@ fn render_muse_avatar_and_pill_column<V: 'static>(
                             .flex()
                             .items_center()
                             .gap(px(4.0))
+                            .max_w(px(260.0))
+                            .overflow_hidden()
                             .child(
                                 div()
                                     .w(px(5.0))
                                     .h(px(5.0))
+                                    .flex_shrink_0()
                                     .rounded_full()
                                     .bg(rgb(0x0A84FF)),
                             )
                             .child(
                                 div()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_size(px(12.0))
                                     .text_color(ob.text_muted())
                                     .child(status_txt.to_string()),

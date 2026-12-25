@@ -156,9 +156,6 @@ pub use storage::*;
 pub mod export;
 pub use export::*;
 
-#[allow(special_module_name)]
-pub mod r#main;
-pub use r#main::*;
 pub mod dialogs;
 pub mod history;
 pub use history::*;

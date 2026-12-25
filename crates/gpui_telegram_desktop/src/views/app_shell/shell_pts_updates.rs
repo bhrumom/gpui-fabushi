@@ -2042,16 +2042,23 @@ impl AppShell {
                 state,
                 detail,
             } => {
-                if state.starts_with("billing_updated:") {
-                    self.handle_ws_billing_updated_event(&state, detail.as_deref(), cx);
-                    return;
-                }
-                let target_chat_u64 = if ev_chat.0 > 0 {
-                    ev_chat.0 as u64
-                } else if chat_id.0 > 0 {
-                    chat_id.0 as u64
-                } else {
-                    0
+                let target_chat_u64 = match classify_bot_activity_event(
+                    ev_chat.0,
+                    &state,
+                    detail.as_deref(),
+                ) {
+                    BotActivityRoute::BillingUpdated => {
+                        self.handle_ws_billing_updated_event(&state, detail.as_deref(), cx);
+                        return;
+                    }
+                    BotActivityRoute::RemoteControlSystem => {
+                        self.refresh_remote_assist_and_grants(cx);
+                        return;
+                    }
+                    BotActivityRoute::IgnoreSystemEvent => {
+                        return;
+                    }
+                    BotActivityRoute::ChatActivity(cid) => cid,
                 };
                 if target_chat_u64 > 0 {
                     let is_idle = state.trim().is_empty() || state.eq_ignore_ascii_case("idle");
@@ -4160,6 +4167,65 @@ impl AppShell {
     }
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BotActivityRoute {
+    BillingUpdated,
+    RemoteControlSystem,
+    IgnoreSystemEvent,
+    ChatActivity(u64),
+}
+
+/// Classifies `UpdateEvent::BotActivityChanged` frames so user-scoped system broadcasts
+/// (`chat_id == 0`, e.g. billing updates, remote control session lifecycle, assist consent,
+/// or human takeover requests) never leak into the active chat's typing indicator or
+/// lock the stage into a stuck running state.
+pub(crate) fn classify_bot_activity_event(
+    ev_chat_id: i64,
+    state: &str,
+    detail: Option<&str>,
+) -> BotActivityRoute {
+    let trimmed = state.trim();
+    if trimmed.starts_with("billing_updated:") {
+        return BotActivityRoute::BillingUpdated;
+    }
+    if is_remote_control_activity_event(ev_chat_id, trimmed, detail) {
+        return BotActivityRoute::RemoteControlSystem;
+    }
+    if ev_chat_id <= 0 {
+        return BotActivityRoute::IgnoreSystemEvent;
+    }
+    BotActivityRoute::ChatActivity(ev_chat_id as u64)
+}
+
+fn is_remote_control_activity_event(
+    ev_chat_id: i64,
+    state: &str,
+    detail: Option<&str>,
+) -> bool {
+    if state == "remote_control_ended"
+        || state.starts_with("remote_control_")
+        || state.starts_with("assist_consent_")
+        || state.starts_with("human_takeover_requested:")
+        || state.starts_with("本机被控中")
+        || state.starts_with("远程协助请求待确认")
+    {
+        return true;
+    }
+    if ev_chat_id <= 0 {
+        if let Some(raw) = detail.map(str::trim) {
+            if raw.starts_with('{')
+                && (raw.contains("\"controller_kind\"")
+                    || raw.contains("\"consent_status\"")
+                    || raw.contains("\"target_node_id\""))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod preview_format_tests {
     use super::format_sidebar_preview;
@@ -4168,5 +4234,76 @@ mod preview_format_tests {
     fn format_sidebar_preview_skips_folded_tool_steps_header() {
         let raw = "🔧 **执行步骤 (10/10)**\n…已折叠前 2 步\n1. ✅ `tool_search` · 120ms\n2. ✅ `tool_read` · 80ms\n\n这是真正的最终回答。";
         assert_eq!(format_sidebar_preview(raw), "这是真正的最终回答。");
+    }
+}
+
+#[cfg(test)]
+mod bot_activity_routing_tests {
+    use super::{classify_bot_activity_event, BotActivityRoute};
+
+    #[test]
+    fn remote_control_ended_never_leaks_to_active_chat() {
+        let detail = r#"{"active":false,"active_tool":null,"banner":"本机被控中 (AI MCP)","consent_status":"approved","controller_kind":"ai_mcp","controller_name":"Google","controller_platform":"mcp","permissions":null,"session_id":"sess-1"}"#;
+        assert_eq!(
+            classify_bot_activity_event(0, "remote_control_ended", Some(detail)),
+            BotActivityRoute::RemoteControlSystem
+        );
+    }
+
+    #[test]
+    fn remote_control_active_banner_routes_to_remote_control_system() {
+        let detail = r#"{"active":true,"banner":"本机被控中 (AI MCP)","controller_kind":"ai_mcp"}"#;
+        assert_eq!(
+            classify_bot_activity_event(0, "本机被控中 (AI MCP): Google", Some(detail)),
+            BotActivityRoute::RemoteControlSystem
+        );
+        assert_eq!(
+            classify_bot_activity_event(0, "assist_consent_requested:sess-42", Some(detail)),
+            BotActivityRoute::RemoteControlSystem
+        );
+        assert_eq!(
+            classify_bot_activity_event(0, "assist_consent_approved:sess-42", None),
+            BotActivityRoute::RemoteControlSystem
+        );
+        assert_eq!(
+            classify_bot_activity_event(0, "assist_consent_denied:sess-42", None),
+            BotActivityRoute::RemoteControlSystem
+        );
+        assert_eq!(
+            classify_bot_activity_event(0, "human_takeover_requested:local:1:dev", None),
+            BotActivityRoute::RemoteControlSystem
+        );
+    }
+
+    #[test]
+    fn billing_and_unknown_zero_chat_events_never_pollute_chat() {
+        assert_eq!(
+            classify_bot_activity_event(0, "billing_updated:order_paid", Some("{}")),
+            BotActivityRoute::BillingUpdated
+        );
+        assert_eq!(
+            classify_bot_activity_event(0, "future_system_notice", Some("{}")),
+            BotActivityRoute::IgnoreSystemEvent
+        );
+        assert_eq!(
+            classify_bot_activity_event(-1, "thinking", Some("should ignore")),
+            BotActivityRoute::IgnoreSystemEvent
+        );
+    }
+
+    #[test]
+    fn positive_chat_bot_activity_routes_to_chat() {
+        assert_eq!(
+            classify_bot_activity_event(600004, "thinking", Some("AI 正在思考...")),
+            BotActivityRoute::ChatActivity(600004)
+        );
+        assert_eq!(
+            classify_bot_activity_event(600004, "tool", Some("web_search")),
+            BotActivityRoute::ChatActivity(600004)
+        );
+        assert_eq!(
+            classify_bot_activity_event(600004, "idle", None),
+            BotActivityRoute::ChatActivity(600004)
+        );
     }
 }

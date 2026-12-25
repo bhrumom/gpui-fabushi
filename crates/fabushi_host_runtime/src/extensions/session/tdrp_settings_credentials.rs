@@ -1,4 +1,4 @@
-//! Telegram / TDRP Settings, Native Credential State, Legacy Stack Retirement, and Settlement Tests.
+//! Fabushi / TDRP Settings, Native Credential State, Legacy Stack Retirement, and Settlement Tests.
 
 use super::*;
 

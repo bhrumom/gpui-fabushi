@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use gpui_telegram_proto::computer_contracts::{
+use fabushi_proto::computer_contracts::{
     ActionTarget, ComputerWindowStreamEventKind, InputDeliveryMode, WindowInfoDto,
 };
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     AccessibilityNodeDto, StreamTargetKind, WindowStreamFrameDto,
 };
 use serde_json::json;

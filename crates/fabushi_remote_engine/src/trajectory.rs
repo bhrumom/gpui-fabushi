@@ -5,7 +5,7 @@
 use crate::ax_platform::find_binary_on_path;
 use crate::capture::{CapturedFrame, downscale_rgba_if_needed};
 use crate::error::{EngineResult, RemoteEngineError};
-use gpui_telegram_proto::{
+use fabushi_proto::{
     CuaTrajectoryDto, InputDeliveryMode, TrajectoryStepDto, VerifyOutcome, VerifyStateResultDto,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};

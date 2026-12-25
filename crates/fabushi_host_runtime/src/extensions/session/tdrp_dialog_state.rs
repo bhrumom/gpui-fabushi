@@ -1,4 +1,4 @@
-//! Telegram / TDRP Dialog State, Conversation Creation, Metadata Recovery, and Directory Listing.
+//! Fabushi / TDRP Dialog State, Conversation Creation, Metadata Recovery, and Directory Listing.
 
 use super::*;
 

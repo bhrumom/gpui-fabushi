@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use chrono::Utc;
-use gpui_telegram_proto::miniapp_package_contracts::FabushiAppManifestV1;
+use fabushi_proto::miniapp_package_contracts::FabushiAppManifestV1;
 use serde_json::{Value, json};
 
 use crate::feed::reco_embed::{cosine_128, embed_text_128, is_nonzero_vec_128};

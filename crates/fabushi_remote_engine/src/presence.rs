@@ -4,7 +4,7 @@
 
 use crate::cursor_overlay::NativeCursorOverlayManager;
 use crate::error::{EngineResult, RemoteEngineError};
-use gpui_telegram_proto::AgentCursorPresenceDto;
+use fabushi_proto::AgentCursorPresenceDto;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -120,12 +120,12 @@ impl CursorPresenceHub {
         };
         if let Some(typed_shape) = cursor.cursor_shape {
             cursor.shape = typed_shape.as_str().to_string();
-        } else if let Some(parsed) = gpui_telegram_proto::CursorShape::parse_opt(&cursor.shape) {
+        } else if let Some(parsed) = fabushi_proto::CursorShape::parse_opt(&cursor.shape) {
             cursor.cursor_shape = Some(parsed);
             cursor.shape = parsed.as_str().to_string();
         } else {
-            cursor.cursor_shape = Some(gpui_telegram_proto::CursorShape::Arrow);
-            cursor.shape = gpui_telegram_proto::CursorShape::Arrow.as_str().to_string();
+            cursor.cursor_shape = Some(fabushi_proto::CursorShape::Arrow);
+            cursor.shape = fabushi_proto::CursorShape::Arrow.as_str().to_string();
         }
         if cursor.updated_at_ms <= 0 {
             cursor.updated_at_ms = now_ms;

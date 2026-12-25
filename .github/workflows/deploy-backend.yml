@@ -10,13 +10,13 @@ on:
       - "crates/bsky_appview/**"
       - "crates/bsky_feedgen/**"
       - "crates/bsky_ozone/**"
-      - "crates/gpui_telegram_core/**"
-      - "crates/gpui_telegram_proto/**"
-      - "crates/gpui_telegram_media/**"
-      - "crates/gpui_telegram_webrtc/**"
-      - "crates/gpui_telegram_agent/**"
-      - "crates/gpui_telegram_community/**"
-      - "crates/gpui_telegram_server/**"
+      - "crates/fabushi_core/**"
+      - "crates/fabushi_proto/**"
+      - "crates/fabushi_media/**"
+      - "crates/fabushi_webrtc/**"
+      - "crates/fabushi_agent/**"
+      - "crates/fabushi_community/**"
+      - "crates/fabushi_server/**"
       - "crates/fabushi_remote_engine/**"
       - "crates/fabushi_remote_daemon/**"
       - "crates/fabushi_miniapp/**"
@@ -55,7 +55,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: gpui-telegram-deploy-backend-${{ github.ref }}
+  group: fabushi-deploy-backend-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -133,7 +133,7 @@ jobs:
 
       - name: Build Release gpui_telegram_server & External fabushi_miniapp_server Binaries (GLIBC 2.35 Compatible)
         run: |
-          cargo build --release -p gpui_telegram_server --bin gpui_telegram_server
+          cargo build --release -p fabushi_server --bin gpui_telegram_server
           cargo build --release -p fabushi_miniapp --features server --bin fabushi_miniapp_server --bin publish_fabushi_miniapp
           ls -lh target/release/gpui_telegram_server target/release/fabushi_miniapp_server target/release/publish_fabushi_miniapp
 
@@ -228,7 +228,7 @@ jobs:
           VM_NAME="fabushi-backend-vm"
           VM_ZONE="us-central1-a"
           VM_ID="7022586829828452918"
-          expected_version="$(cargo metadata --no-deps --format-version=1 | jq -er '.packages[] | select(.name == "gpui_telegram_server") | .version')"
+          expected_version="$(cargo metadata --no-deps --format-version=1 | jq -er '.packages[] | select(.name == "fabushi_server") | .version')"
           observed="$(gcloud compute instances describe "$VM_NAME" --project="$VM_PROJECT" --zone="$VM_ZONE" --format=json)"
           jq -e --arg id "$VM_ID" --arg ip "$TARGET_IP" '(.id | tostring) == $id and .status == "RUNNING" and any(.networkInterfaces[].accessConfigs[]?; .natIP == $ip)' <<< "$observed" >/dev/null
           [[ "$VM_HOST_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]]

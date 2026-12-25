@@ -13,7 +13,7 @@
 //!   of legacy database rows and is NEVER emitted for new submissions.
 //! - Publisher display labels are sanitized server-side and never emit malformed `@.` or `@`.
 
-use gpui_telegram_proto::ContentVisibility;
+use fabushi_proto::ContentVisibility;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

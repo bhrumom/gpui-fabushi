@@ -24,7 +24,7 @@
    - 扩展 `IpPreference` 增加 `Ipv4Only` 与 `Ipv6Only`（仅在目标域名存在对应地址族时过滤，纯单栈域名如纯 IPv6 域名无 A 记录时自动保底不丢弃）。
    - 粘性缓存同时记住生效的 `(ProxyRouteCandidate, Option<IpPreference>)`，`PreferredIpDnsResolver` 在未显式强制覆盖时按 host 复用当前代理指纹下已验证通畅的 IP 偏好，切换代理/刷新时同步失效。
    - 同步加固 `GoogleVertexTokenManager` 与 `CodexOAuthTokenManager` 的 OAuth 刷新恢复逻辑：分离尝试 `Ipv4Only` 与 `Ipv6Only` 并保留主路径失败原因。
-2. **传输自愈与根因诊断保真（`gpui_telegram_agent::hermes::providers`）**
+2. **传输自愈与根因诊断保真（`fabushi_agent::hermes::providers`）**
    - 升级 `send_provider_http_json_recovery_candidates`：
      - 纯直连/TUN 场景按主协议族执行 `Ipv4Only (+150ms)` → 瞬时抖动退避重试 `Ipv4Only (+700ms)` → 反向协议族快速探测 `Ipv6Only (+150ms, connect_timeout<=8s)`（若配置 `Ipv6First`/`Ipv6Only` 则对称优先 IPv6）。
      - 显式代理场景对代理候选走代理并保留直连回退（分离 `Ipv4Only`/`Ipv6Only`）。
@@ -49,10 +49,10 @@
 - `crates/fabushi_harness/src/gateway/http_proxy/{mod.rs, part_3.rs, part_4.rs}`（每个文件严格 ≤ 800 行）
 - `crates/fabushi_harness/src/gateway/subscriptions/{mod.rs, part_2.rs, part_3.rs}`（每个文件严格 ≤ 800 行）
 - `crates/fabushi_harness/src/gateway/mod.rs`
-- `crates/gpui_telegram_agent/src/hermes/providers.rs`
-- `crates/gpui_telegram_desktop/src/views/app_shell/local_subscription_bridge.rs`
-- `crates/gpui_telegram_server/src/routes/magpie_api.rs`
-- 发布元数据：`Cargo.toml`、`Cargo.lock`、`scripts/macos/FabushiInstaller.swift`、`scripts/macos/generate_dmg_background.py`、`scripts/windows/FabushiSetup.iss`、`crates/gpui_telegram_desktop/assets/whats_new_releases.json`、`TEST_INFRA.md`、`TEST_READY.md`
+- `crates/fabushi_agent/src/hermes/providers.rs`
+- `crates/fabushi_desktop/src/views/app_shell/local_subscription_bridge.rs`
+- `crates/fabushi_server/src/routes/magpie_api.rs`
+- 发布元数据：`Cargo.toml`、`Cargo.lock`、`scripts/macos/FabushiInstaller.swift`、`scripts/macos/generate_dmg_background.py`、`scripts/windows/FabushiSetup.iss`、`crates/fabushi_desktop/assets/whats_new_releases.json`、`TEST_INFRA.md`、`TEST_READY.md`
 
 ## 4. 验证、排障与发布记录（已完成）
 
@@ -71,7 +71,7 @@
    - **解决**：按协议族精细匹配（`CodexResponses`、`AnthropicMessages`、`GoogleVertex`/`GeminiGenerateContent`，而 `ChatCompletions` 仅在 `preset_id` 相同且非空时继承），同时为 `is_zero_output_transient_stream_drop` 补全 `hyper 1.x` 的 `incomplete message` / `end of file` 报错措辞。
 
 4. **遵循「在 GitHub Actions 上验证」原则及 CI 既有环境抖动甄别**
-   - **问题**：用户明确要求不在本地跑重型编译测试，统一在 GitHub Actions 上测试。推上 `main`（`184b4cb3`）后，CI 日志中 macOS `gpui_telegram_client::cache::local_store::tests::test_local_store_algorithmic_speedup_proofs` 出现共享 runner 性能基准抖动（50.4x vs 100x），Linux 出现既有 `server::ws_shutdown_tests` 偶发抖动，Windows 出现既有 `apps::tests`/`atomic_io::tests` 路径前缀问题。
+   - **问题**：用户明确要求不在本地跑重型编译测试，统一在 GitHub Actions 上测试。推上 `main`（`184b4cb3`）后，CI 日志中 macOS `fabushi_client::cache::local_store::tests::test_local_store_algorithmic_speedup_proofs` 出现共享 runner 性能基准抖动（50.4x vs 100x），Linux 出现既有 `server::ws_shutdown_tests` 偶发抖动，Windows 出现既有 `apps::tests`/`atomic_io::tests` 路径前缀问题。
    - **解决**：核验各平台完整日志确认我们新增与修改的全部模块 100% 一次通过（零回归），后端部署直通绿灯，随后推送 `v2.23.1` 标签触发三端签名打包流水线全绿通过。
 
 ### 4.2 最终验证与发布结果
@@ -82,8 +82,8 @@
   - `python3 scripts/check_opencode_guardrails.py`：**6/6 PASS**
   - `python3 scripts/check_fabushi_harness_guardrails.py`：**7/7 strict PASS**（全部 223 个 `fabushi_harness` 源码文件 ≤ 800 行）
   - `fabushi_harness gateway::` 单元测试（含新增 `Ipv4Only`/`Ipv6Only` 单栈隔离、粘性 IP 偏好缓存、`DEFAULT_CODEX_CHATGPT_MODEL` 与 OAuth 恢复计划测试）：本地与 GitHub Actions macOS/Linux/Windows **100% PASS**
-  - `gpui_telegram_agent` 单元测试（含新增 5 项 Codex 默认/线协议规范化、同族多账号继承、主错误诊断保真、零输出 SSE 断流重试、全局传输耗尽冷却回滚测试）：GitHub Actions macOS Nextest（job `147358771385`）**100% 一次通过**
+  - `fabushi_agent` 单元测试（含新增 5 项 Codex 默认/线协议规范化、同族多账号继承、主错误诊断保真、零输出 SSE 断流重试、全局传输耗尽冷却回滚测试）：GitHub Actions macOS Nextest（job `147358771385`）**100% 一次通过**
   - `Deploy Backend Server to Cloud VM`（run `48031904235`）：**成功部署**
 - **正式发布（`v2.23.1`）**：
-  - `GPUI Telegram Release Packaging`（run `48035061970`）：**9/9 任务全部成功**（macOS arm64 签名公证安装包、Windows x86_64 安装包与便携版、Linux x86_64 归档、三端 OpenCode CEF 156 Browser Engine 与统一索引、`Verify Assets & Publish GitHub Release`）。
+  - `Fabushi Release Packaging`（run `48035061970`）：**9/9 任务全部成功**（macOS arm64 签名公证安装包、Windows x86_64 安装包与便携版、Linux x86_64 归档、三端 OpenCode CEF 156 Browser Engine 与统一索引、`Verify Assets & Publish GitHub Release`）。
   - Release 链接：`https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.23.1`（`isDraft: false`，发布于 `2026-12-08T12:05:18Z`，共 `21` 个构建资产）。

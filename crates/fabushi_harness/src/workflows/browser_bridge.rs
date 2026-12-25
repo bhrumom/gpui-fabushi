@@ -144,7 +144,7 @@ pub enum BrowserRunOutcome {
         host_facts: Option<Value>,
     },
     /// Script hit a `HumanCheckpoint` (login, payment, or CAPTCHA) and paused cleanly
-    /// for interactive takeover on Desktop or Mobile/Telegram.
+    /// for interactive takeover on Desktop or Mobile/Fabushi.
     HumanCheckpointRequired(TakeoverRequest),
 }
 

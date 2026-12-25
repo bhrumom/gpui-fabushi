@@ -656,7 +656,7 @@ pub enum GuardDecision {
     HardStop(HardStopReceipt),
 }
 
-/// Per-step host security guard hook enabling `gpui_telegram_agent` to run
+/// Per-step host security guard hook enabling `fabushi_agent` to run
 /// `pre_action_block_payment_or_captcha`, `post_action_host_enforce_and_record`, user-takeover
 /// checks, and live UI cursor/status updates on EVERY step inside `browser_run` and `browser_code`.
 #[async_trait]

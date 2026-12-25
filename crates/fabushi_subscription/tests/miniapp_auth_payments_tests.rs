@@ -18,7 +18,7 @@ use fabushi_subscription::miniapp_payments::{
     resolve_allowed_payment_rails, sign_merchant_webhook, sign_miniapp_pay_token,
     verify_merchant_webhook, verify_miniapp_pay_token,
 };
-use gpui_telegram_proto::miniapp_auth_payments_contracts::{
+use fabushi_proto::miniapp_auth_payments_contracts::{
     AppCredentialsCreateRequest, AppCredentialsResponse, CancelMiniAppOrderRequest,
     CreateMiniAppOrderRequest, CreateMiniAppOrderResponse, MerchantLedgerEntryDto,
     MerchantLedgerResponse, MerchantPaymentWebhookEvent, MerchantPayoutRequest,
@@ -30,7 +30,7 @@ use gpui_telegram_proto::miniapp_auth_payments_contracts::{
     PayMiniAppOrderResponse, PreCheckoutCallbackPayload, PreCheckoutCallbackResponse,
     RefundMiniAppOrderRequest, RefundMiniAppOrderResponse,
 };
-use gpui_telegram_proto::miniapp_package_contracts::AppPlatform;
+use fabushi_proto::miniapp_package_contracts::AppPlatform;
 
 #[test]
 fn openid_per_app_isolation_and_unionid_cross_app_consistency() {

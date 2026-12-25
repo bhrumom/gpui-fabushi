@@ -23,12 +23,12 @@ use fabushi_remote_daemon::teleport_archive::sha256_hex;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures::{SinkExt, StreamExt};
-use gpui_telegram_proto::computer_contracts::{
+use fabushi_proto::computer_contracts::{
     AgentCursorPresenceDto, CuaTrajectoryDto, HostCapabilitiesDto, TeleportApprovalDto,
     TeleportItemKind, TeleportManifestDto, TeleportTransferResultDto, TeleportTransferStatus,
     WindowInfoDto,
 };
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     ClipboardPayloadDto, OpenWindowStreamRequest, StreamTargetKind, WindowStreamTicketDto,
 };
 use std::io::Write;
@@ -380,7 +380,7 @@ async fn guestd_media_ws_401_410_subprotocol_handshake_frames_presence_and_input
         scroll_y: Some(-3),
         nx: Some(0.25),
         ny: Some(0.5),
-        delivery: Some(gpui_telegram_proto::computer_contracts::InputDeliveryMode::Background),
+        delivery: Some(fabushi_proto::computer_contracts::InputDeliveryMode::Background),
     })
     .unwrap();
     ws.send(WsMsg::Text(ptr_json.into())).await.unwrap();
@@ -912,7 +912,7 @@ async fn guestd_teleport_sensitive_denial_sha256_mismatch_path_traversal_and_ver
         manifest_id: "tp_trav_inline".into(),
         source_app: "Evil".into(),
         target_sandbox_id: "sb-test-1".into(),
-        items: vec![gpui_telegram_proto::computer_contracts::TeleportManifestItemDto::new(
+        items: vec![fabushi_proto::computer_contracts::TeleportManifestItemDto::new(
             "i1",
             TeleportItemKind::File,
             "benign",

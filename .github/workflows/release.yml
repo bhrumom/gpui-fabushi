@@ -1,4 +1,4 @@
-name: GPUI Telegram Release Packaging
+name: Fabushi Release Packaging
 
 on:
   push:
@@ -20,7 +20,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: gpui-telegram-release-${{ inputs.tag_name || github.ref }}
+  group: fabushi-release-${{ inputs.tag_name || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -428,7 +428,7 @@ jobs:
           echo "$daemon_ver" | grep -Fq "$EXPECTED_VERSION"
       - uses: actions/upload-artifact@v4
         with:
-          name: gpui-telegram-macos-arm64
+          name: fabushi-macos-arm64
           path: |
             dist/Fabushi-*.dmg
             dist/Fabushi-*.pkg
@@ -549,7 +549,7 @@ jobs:
           ls -lh "$archive"
       - uses: actions/upload-artifact@v4
         with:
-          name: gpui-telegram-linux-x86_64
+          name: fabushi-linux-x86_64
           path: gpui_telegram-*-linux-x86_64.tar.gz
           retention-days: 30
       - name: Upload Linux Archive to GitHub Release
@@ -651,7 +651,7 @@ jobs:
           ls -lh dist/ dist/windows-stage/ dist/windows-stage/bin/
       - uses: actions/upload-artifact@v4
         with:
-          name: gpui-telegram-windows-x86_64
+          name: fabushi-windows-x86_64
           path: |
             dist/Fabushi-*-windows-x86_64-setup.exe
             dist/Fabushi-*-windows-x86_64.zip

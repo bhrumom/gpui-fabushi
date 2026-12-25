@@ -2,9 +2,9 @@
 
 ## Overview
 
-Module 13 Part 3 specifies and implements the TON Wallet interactive presentation, 3D card physics, gradient rendering, sticker choreography, collectible asset tracking, and API orchestration for Telegram Desktop reconstructed in pure, idiomatic Rust with GPUI theme integration.
+Module 13 Part 3 specifies and implements the TON Wallet interactive presentation, 3D card physics, gradient rendering, sticker choreography, collectible asset tracking, and API orchestration for Fabushi Desktop reconstructed in pure, idiomatic Rust with GPUI theme integration.
 
-This slice covers 20 core targets ([66..85] in `wallet.json`) and 40 upstream C++ source files in `Telegram/SourceFiles/wallet/`:
+This slice covers 20 core targets ([66..85] in `wallet.json`) and 40 upstream C++ source files in `Fabushi/SourceFiles/wallet/`:
 1. `WalletAmountPainter`: Animated rolling amount typography, Gram diamond icon canvas, whole/fraction layout.
 2. `WalletApi`: Session RPC management, request timeouts, streaming URLs, and Toncenter API proxy.
 3. `WalletCardAngle`: Interactive 3D tilt tracking with spring-damped ease curves and slack limits.
@@ -24,7 +24,7 @@ This slice covers 20 core targets ([66..85] in `wallet.json`) and 40 upstream C+
 17. `WalletCardViewMotion`: Complex multi-phase animation timeline orchestrator (lift, slide, turn, glide, blur).
 18. `WalletChatShow`: Window resolution boundary bridging chat modals and wallet panel containment.
 19. `WalletCollectibleMedia`: Asynchronous NFT and Star Gift media caching with thumbnail fallbacks.
-20. `WalletCollectibleRecord`: Data records unifying Telegram Star Gifts and TON NFT collectible models.
+20. `WalletCollectibleRecord`: Data records unifying Fabushi Star Gifts and TON NFT collectible models.
 
 Strict architectural compliance:
 - **Mandate #15 (Zero Boilerplate)**: All generic boilerplate stubs across all 20 targets are completely eradicated.
@@ -38,46 +38,46 @@ Strict architectural compliance:
 
 | # | Upstream C++ Source Path | Line Range | Key Classes & Structs | Extracted Constants & Formulas | Target Rust Symbol |
 |---|---|---|---|---|---|
-| 1 | `Telegram/SourceFiles/wallet/wallet_amount_painter.h` | `L1-L96` | `AmountParts`, `AmountStyle`, `AmountColors`, `AmountPainter` | `kGramDiamondLeft = 35. / 512.`, `kGramDiamondTop = 107. / 512.`, `kGramDiamondRight = 477. / 512.`, `kGramDiamondBottom = 489. / 512.` | `WalletAmountPainter` |
-| 2 | `Telegram/SourceFiles/wallet/wallet_amount_painter.cpp` | `L1-L258` | `GlyphLefts`, `AmountPainter::paintRolling`, `AmountPainter::paint` | Figure glyph layout via `QTextLayout`, rolling vertical offsets `dy = (1. - progress) * height`, opacity fading `opacity = std::clamp(progress, 0., 1.)` | `WalletAmountPainter` |
-| 3 | `Telegram/SourceFiles/wallet/wallet_api.h` | `L1-L60` | `Api`, `Sent` | Request token tracking, `cancelRequest(requestId)`, `requestStreamingUrl` | `WalletApi` |
-| 4 | `Telegram/SourceFiles/wallet/wallet_api.cpp` | `L1-L225` | `ToncenterRequest`, `Api::request`, `Api::requestStreamingUrl` | `kKillSessionTimeout = 10s`, `kRequestTimeout = 30s`, `kTimeoutErrorMessage = "TIMEOUT"`, `kInvalidWebFileDcError = "WEBFILE_DC_INVALID"`, `kStreamingUrlEndpoint = "getStreamingUrl"` | `WalletApi` |
-| 5 | `Telegram/SourceFiles/wallet/wallet_card_angle.h` | `L1-L73` | `CardAngle` | Dynamic card tilt angles around X and Y axes with follower spring mechanics | `WalletCardAngle` |
-| 6 | `Telegram/SourceFiles/wallet/wallet_card_angle.cpp` | `L1-L307` | `FollowEase`, `CardAngle::update` | `kFollowJump = 0.5`, `kFollowDuration = 100ms`, `kFollowRamp = 0.5`, `kAngleLimit = 16.0`, `kAngleStep = 0.25`, `kCenterSlack = 1.0`; `FollowEase(p, ramp)`: piecewise quadratic/linear easing | `WalletCardAngle` |
-| 7 | `Telegram/SourceFiles/wallet/wallet_card_colors.h` | `L1-L81` | `CollectibleRecord`, `CardColorCollections` | Color collections lookup, Star Gift color palette mappings | `WalletCardColors` |
-| 8 | `Telegram/SourceFiles/wallet/wallet_card_colors.cpp` | `L1-L283` | `CardColorCollections`, `CardColorToast` | `kResolveWait = 5000ms`, `kToastDuration = 8000ms`, slug parsing, pattern palette lookup | `WalletCardColors` |
-| 9 | `Telegram/SourceFiles/wallet/wallet_card_drag.h` | `L1-L118` | `DraggedGiftSource`, `DraggedGiftArgs`, `DraggedGift` | Drag source enum (`Square`, `Card`), flight pose, cursor delta tracking | `WalletCardDrag` |
-| 10 | `Telegram/SourceFiles/wallet/wallet_card_drag.cpp` | `L1-L502` | `PreparedFrame`, `DraggedGift::paint` | `kSquareLiftScale = 1.05`, `kSquareLiftDuration = 50ms`, `kSquareReturnDuration = 185ms`, `kCardLiftScale = 1.28`, `kCardLiftDuration = 100ms`, `kCardReturnDuration = 140ms`, `kSettleDuration = 110ms`, `kReturnFade = 0.5` | `WalletCardDrag` |
-| 11 | `Telegram/SourceFiles/wallet/wallet_card_editor.h` | `L1-L134` | `CardEditorArgs`, `CardStickerEditor` | Sticker editing, angle snapping, placement constraints | `WalletCardEditor` |
-| 12 | `Telegram/SourceFiles/wallet/wallet_card_editor.cpp` | `L1-L1097` | `CardStickerEditor::handleMousePress`, `CardStickerEditor::paint` | `kSnapAngle = 15.0°`, `kSamePose = 1e-4`, rotational magnetic snapping, hit test testing on card quadrilaterals | `WalletCardEditor` |
-| 13 | `Telegram/SourceFiles/wallet/wallet_card_flight.h` | `L1-L71` | `FlightPose`, `MarkTravelLayer`, `IsTravelLayer` | `FlightPose { center: QPointF, side: f64, rotation: f64 }`, `FlightEaseOut(progress)` | `WalletCardFlight` |
-| 14 | `Telegram/SourceFiles/wallet/wallet_card_flight.cpp` | `L1-L298` | `FlightEaseOut`, `RotationSpan`, `CardFlight` | `kTravelLayerProperty = "walletTravelLayer"`, `kFlightDuration = 250ms`, `kBend = 0.45`, `kBendSteps = 16`, `kWidestAngle = 45.0°`, `kQuarterTurn = 90.0°` | `WalletCardFlight` |
-| 15 | `Telegram/SourceFiles/wallet/wallet_card_float.h` | `L1-L78` | `CardFloatArgs`, `CardFloat` | Idle floating oscillations, entry slide in, departure slide out | `WalletCardFloat` |
-| 16 | `Telegram/SourceFiles/wallet/wallet_card_float.cpp` | `L1-L365` | `CardFloat::step`, `CardFloat::paint` | `kSlideDuration = 150ms`, `kSlideTimeConstant = 48ms`, `kLinger = 200ms`, `kOutDuration = 60ms`, `kOutTimeConstant = 15ms`, `kEntryScale = 0.9`, `kEntryRotation = 2.0°`, `kEntryLift = 0.175` | `WalletCardFloat` |
-| 17 | `Telegram/SourceFiles/wallet/wallet_card_foreground.h` | `L1-L60` | `CardForegroundHalo`, `CardForegroundArgs`, `CardForeground` | Facet highlights, secondary halo spread, card fold repaint triggers | `WalletCardForeground` |
-| 18 | `Telegram/SourceFiles/wallet/wallet_card_foreground.cpp` | `L1-L230` | `CardForeground::paint`, `SameFold` | `kSecondaryLift = 0.7`, `kHaloSpread = 8px`, dynamic highlight gradient generation | `WalletCardForeground` |
-| 19 | `Telegram/SourceFiles/wallet/wallet_card_gradient.h` | `L1-L43` | `CardBackground` | Conical sweep angle rendering, QR background plates, dynamic card tinting | `WalletCardGradient` |
-| 20 | `Telegram/SourceFiles/wallet/wallet_card_gradient.cpp` | `L1-L301` | `CardBackground::paint`, `CardBackground::setTint` | `kSweepStep = 15.0°`, 24-color sweep palette (`0x0773fe` .. `0x0d7dff`), `kQrPlateAngle = 119.72°`, `kQrPlateFrom = 0.0799`, `kQrPlateTill = 0.9201`, `kQrPlateAlpha = 0.08` | `WalletCardGradient` |
-| 21 | `Telegram/SourceFiles/wallet/wallet_card_look.h` | `L1-L74` | `CardLook`, `CardLookPainter` | Visual card theme descriptor: background colors, pattern documents, sticker assets | `WalletCardLook` |
-| 22 | `Telegram/SourceFiles/wallet/wallet_card_look.cpp` | `L1-L229` | `CardLookPainter::paint`, `ResolveCardLook` | `kPatternTop = 0.125`, `kPatternHeight = 0.79`, `kPatternInkAlpha = 153`, `CustomEmojiSizeTag::Large` pattern sizing | `WalletCardLook` |
-| 23 | `Telegram/SourceFiles/wallet/wallet_card_space.h` | `L1-L85` | `CardFold`, `CardTextLayout` | 3D planar folding geometry: `rest: QRect`, `quad: QPolygonF`, `transform: QTransform` | `WalletCardSpace` |
-| 24 | `Telegram/SourceFiles/wallet/wallet_card_space.cpp` | `L1-L1202` | `ComputeCardFold`, `CardFoldPolygon` | `kCardFoldMinHeight = 1.0`, `kOutlineRatio = 0.03`, `kAnchorX = 0.55`, `kAnchorY = 0.70`, `kPreferredSide = 0.21`, `kMinDropSide = 0.12`, `kPlaceTolerance = 1e-6`, `kParallelSine = 1e-12`, `kRootBisections = 40`, `kGridDivisions = 8` | `WalletCardSpace` |
-| 25 | `Telegram/SourceFiles/wallet/wallet_card_stickers.h` | `L1-L179` | `CardStickers`, `StickerPlayback`, `Entry` | Sticker playback instances, hit tests, settle animations, dynamic rings | `WalletCardStickers` |
-| 26 | `Telegram/SourceFiles/wallet/wallet_card_stickers.cpp` | `L1-L1450` | `CardStickers::paint`, `CardStickers::step` | `kOutlineSamples = 16`, `kSolidSpan = 0.2`, `kBlendSpan = 0.8`, `kSettleDuration = 120ms`, `kRingDelay = 80ms`, `kRingDuration = 350ms`, `kLandingDuration = 220ms` | `WalletCardStickers` |
-| 27 | `Telegram/SourceFiles/wallet/wallet_card_tint.h` | `L1-L57` | `CardTint`, `CardMarkTint` | Color tint pair (light, dark) and diamond mark tint hue/intensity | `WalletCardTint` |
-| 28 | `Telegram/SourceFiles/wallet/wallet_card_tint.cpp` | `L1-L333` | `ResolveCardTint`, `Luminance`, `ContrastRatio` | `kTextContrast = 3.1`, `kSurfaceContrast = 1.55`, `kStripDarker = 1.6`, `kStripLighter = 3.0`, `kInkSurroundContrast = 2.8`, `kMaxLuminance = 1.05 / 3.1 - 0.05`, `kLinearKnee = 0.03928`, `kMarkCast = 99. / 255.`, `kMarkHueStrength = 0.3` | `WalletCardTint` |
-| 29 | `Telegram/SourceFiles/wallet/wallet_card_transition.h` | `L1-L123` | `CardLookReveal`, `CardLookChange`, `CardLookTransition` | Reveal modes (`Instant`, `Wave`, `Fade`), origin point, transition frames | `WalletCardTransition` |
-| 30 | `Telegram/SourceFiles/wallet/wallet_card_transition.cpp` | `L1-L531` | `CardLookTransition::step`, `CardLookTransition::paint` | `kWaveDuration = 320ms`, `kFadeDuration = 460ms`, `kRimInside = 0.024`, `kRimOutside = 0.016`, `kRimAlpha = 0.10`, circular mask wave propagation | `WalletCardTransition` |
-| 31 | `Telegram/SourceFiles/wallet/wallet_card_view.h` | `L1-L27` | `ShowCardView` | TON Wallet card modal overlay presentation entry point | `WalletCardView` |
-| 32 | `Telegram/SourceFiles/wallet/wallet_card_view.cpp` | `L1-L1849` | `CardViewWidget`, `CardViewWidget::paintEvent` | `kButtonFillLevel = 0.12`, `kButtonRippleLevel = 0.25`, `kButtonRise = 4px`, `kButtonScale = 1.04`, `kInkSteps = 8`, `kPreferredContrast = 4.5`, `kRequiredContrast = 3.0`, `kPlateLevels = 3` | `WalletCardView` |
-| 33 | `Telegram/SourceFiles/wallet/wallet_card_view_motion.h` | `L1-L101` | `CardViewPose`, `CardViewPlaces`, `CardViewFrame`, `CardViewMotion` | Multi-target geometric choreography: pose centers, angles, scales, leans, opacities | `WalletCardViewMotion` |
-| 34 | `Telegram/SourceFiles/wallet/wallet_card_view_motion.cpp` | `L1-L530` | `CardViewMotion::step`, `ComputeMotionFrame` | `kLiftDuration = 100ms`, `kSlideDuration = 180ms`, `kTurnDuration = 370ms`, `kTurnPeak = 205ms`, `kGlideDuration = 205ms`, `kDimDuration = 350ms`, `kBlurDelay = 350ms`, `kBlurDuration = 290ms`, `kButtonDelay = 300ms`, `kButtonDuration = 300ms` | `WalletCardViewMotion` |
-| 35 | `Telegram/SourceFiles/wallet/wallet_chat_show.h` | `L1-L27` | `MakeChatShow` | Context bridge separating embedded wallet popups from parent chat navigation windows | `WalletChatShow` |
-| 36 | `Telegram/SourceFiles/wallet/wallet_chat_show.cpp` | `L1-L142` | `ChatShow::showOrHideBoxOrLayer`, `ChatShow::resolveWindow` | Intercepts box/toast displays within wallet panel boundary; delegates top-level external links to `Main::SessionShow` | `WalletChatShow` |
-| 37 | `Telegram/SourceFiles/wallet/wallet_collectible_media.h` | `L1-L148` | `CollectibleMedia`, `Entry`, `CollectibleView` | Asynchronous media loader for TON NFTs and Star Gifts with resolution budgeting | `WalletCollectibleMedia` |
-| 38 | `Telegram/SourceFiles/wallet/wallet_collectible_media.cpp` | `L1-L668` | `CollectibleMedia::load`, `CollectibleMedia::paint` | `kResolveBudget = 10`, `kChainTimeout = 60s`, progressive image decode pipeline, lottie asset prefetching | `WalletCollectibleMedia` |
-| 39 | `Telegram/SourceFiles/wallet/wallet_collectible_record.h` | `L1-L41` | `CollectibleRecord`, `SameServedGift`, `FillServedGift` | Collectible asset record binding `Gram::NftItem` with optional `Data::StarGift` | `WalletCollectibleRecord` |
-| 40 | `Telegram/SourceFiles/wallet/wallet_collectible_record.cpp` | `L1-L48` | `operator==`, `SameServedGift`, `FillServedGift` | Equality comparison matching NFT item attributes (`address`, `name`, `owner`) and gift data | `WalletCollectibleRecord` |
+| 1 | `Fabushi/SourceFiles/wallet/wallet_amount_painter.h` | `L1-L96` | `AmountParts`, `AmountStyle`, `AmountColors`, `AmountPainter` | `kGramDiamondLeft = 35. / 512.`, `kGramDiamondTop = 107. / 512.`, `kGramDiamondRight = 477. / 512.`, `kGramDiamondBottom = 489. / 512.` | `WalletAmountPainter` |
+| 2 | `Fabushi/SourceFiles/wallet/wallet_amount_painter.cpp` | `L1-L258` | `GlyphLefts`, `AmountPainter::paintRolling`, `AmountPainter::paint` | Figure glyph layout via `QTextLayout`, rolling vertical offsets `dy = (1. - progress) * height`, opacity fading `opacity = std::clamp(progress, 0., 1.)` | `WalletAmountPainter` |
+| 3 | `Fabushi/SourceFiles/wallet/wallet_api.h` | `L1-L60` | `Api`, `Sent` | Request token tracking, `cancelRequest(requestId)`, `requestStreamingUrl` | `WalletApi` |
+| 4 | `Fabushi/SourceFiles/wallet/wallet_api.cpp` | `L1-L225` | `ToncenterRequest`, `Api::request`, `Api::requestStreamingUrl` | `kKillSessionTimeout = 10s`, `kRequestTimeout = 30s`, `kTimeoutErrorMessage = "TIMEOUT"`, `kInvalidWebFileDcError = "WEBFILE_DC_INVALID"`, `kStreamingUrlEndpoint = "getStreamingUrl"` | `WalletApi` |
+| 5 | `Fabushi/SourceFiles/wallet/wallet_card_angle.h` | `L1-L73` | `CardAngle` | Dynamic card tilt angles around X and Y axes with follower spring mechanics | `WalletCardAngle` |
+| 6 | `Fabushi/SourceFiles/wallet/wallet_card_angle.cpp` | `L1-L307` | `FollowEase`, `CardAngle::update` | `kFollowJump = 0.5`, `kFollowDuration = 100ms`, `kFollowRamp = 0.5`, `kAngleLimit = 16.0`, `kAngleStep = 0.25`, `kCenterSlack = 1.0`; `FollowEase(p, ramp)`: piecewise quadratic/linear easing | `WalletCardAngle` |
+| 7 | `Fabushi/SourceFiles/wallet/wallet_card_colors.h` | `L1-L81` | `CollectibleRecord`, `CardColorCollections` | Color collections lookup, Star Gift color palette mappings | `WalletCardColors` |
+| 8 | `Fabushi/SourceFiles/wallet/wallet_card_colors.cpp` | `L1-L283` | `CardColorCollections`, `CardColorToast` | `kResolveWait = 5000ms`, `kToastDuration = 8000ms`, slug parsing, pattern palette lookup | `WalletCardColors` |
+| 9 | `Fabushi/SourceFiles/wallet/wallet_card_drag.h` | `L1-L118` | `DraggedGiftSource`, `DraggedGiftArgs`, `DraggedGift` | Drag source enum (`Square`, `Card`), flight pose, cursor delta tracking | `WalletCardDrag` |
+| 10 | `Fabushi/SourceFiles/wallet/wallet_card_drag.cpp` | `L1-L502` | `PreparedFrame`, `DraggedGift::paint` | `kSquareLiftScale = 1.05`, `kSquareLiftDuration = 50ms`, `kSquareReturnDuration = 185ms`, `kCardLiftScale = 1.28`, `kCardLiftDuration = 100ms`, `kCardReturnDuration = 140ms`, `kSettleDuration = 110ms`, `kReturnFade = 0.5` | `WalletCardDrag` |
+| 11 | `Fabushi/SourceFiles/wallet/wallet_card_editor.h` | `L1-L134` | `CardEditorArgs`, `CardStickerEditor` | Sticker editing, angle snapping, placement constraints | `WalletCardEditor` |
+| 12 | `Fabushi/SourceFiles/wallet/wallet_card_editor.cpp` | `L1-L1097` | `CardStickerEditor::handleMousePress`, `CardStickerEditor::paint` | `kSnapAngle = 15.0°`, `kSamePose = 1e-4`, rotational magnetic snapping, hit test testing on card quadrilaterals | `WalletCardEditor` |
+| 13 | `Fabushi/SourceFiles/wallet/wallet_card_flight.h` | `L1-L71` | `FlightPose`, `MarkTravelLayer`, `IsTravelLayer` | `FlightPose { center: QPointF, side: f64, rotation: f64 }`, `FlightEaseOut(progress)` | `WalletCardFlight` |
+| 14 | `Fabushi/SourceFiles/wallet/wallet_card_flight.cpp` | `L1-L298` | `FlightEaseOut`, `RotationSpan`, `CardFlight` | `kTravelLayerProperty = "walletTravelLayer"`, `kFlightDuration = 250ms`, `kBend = 0.45`, `kBendSteps = 16`, `kWidestAngle = 45.0°`, `kQuarterTurn = 90.0°` | `WalletCardFlight` |
+| 15 | `Fabushi/SourceFiles/wallet/wallet_card_float.h` | `L1-L78` | `CardFloatArgs`, `CardFloat` | Idle floating oscillations, entry slide in, departure slide out | `WalletCardFloat` |
+| 16 | `Fabushi/SourceFiles/wallet/wallet_card_float.cpp` | `L1-L365` | `CardFloat::step`, `CardFloat::paint` | `kSlideDuration = 150ms`, `kSlideTimeConstant = 48ms`, `kLinger = 200ms`, `kOutDuration = 60ms`, `kOutTimeConstant = 15ms`, `kEntryScale = 0.9`, `kEntryRotation = 2.0°`, `kEntryLift = 0.175` | `WalletCardFloat` |
+| 17 | `Fabushi/SourceFiles/wallet/wallet_card_foreground.h` | `L1-L60` | `CardForegroundHalo`, `CardForegroundArgs`, `CardForeground` | Facet highlights, secondary halo spread, card fold repaint triggers | `WalletCardForeground` |
+| 18 | `Fabushi/SourceFiles/wallet/wallet_card_foreground.cpp` | `L1-L230` | `CardForeground::paint`, `SameFold` | `kSecondaryLift = 0.7`, `kHaloSpread = 8px`, dynamic highlight gradient generation | `WalletCardForeground` |
+| 19 | `Fabushi/SourceFiles/wallet/wallet_card_gradient.h` | `L1-L43` | `CardBackground` | Conical sweep angle rendering, QR background plates, dynamic card tinting | `WalletCardGradient` |
+| 20 | `Fabushi/SourceFiles/wallet/wallet_card_gradient.cpp` | `L1-L301` | `CardBackground::paint`, `CardBackground::setTint` | `kSweepStep = 15.0°`, 24-color sweep palette (`0x0773fe` .. `0x0d7dff`), `kQrPlateAngle = 119.72°`, `kQrPlateFrom = 0.0799`, `kQrPlateTill = 0.9201`, `kQrPlateAlpha = 0.08` | `WalletCardGradient` |
+| 21 | `Fabushi/SourceFiles/wallet/wallet_card_look.h` | `L1-L74` | `CardLook`, `CardLookPainter` | Visual card theme descriptor: background colors, pattern documents, sticker assets | `WalletCardLook` |
+| 22 | `Fabushi/SourceFiles/wallet/wallet_card_look.cpp` | `L1-L229` | `CardLookPainter::paint`, `ResolveCardLook` | `kPatternTop = 0.125`, `kPatternHeight = 0.79`, `kPatternInkAlpha = 153`, `CustomEmojiSizeTag::Large` pattern sizing | `WalletCardLook` |
+| 23 | `Fabushi/SourceFiles/wallet/wallet_card_space.h` | `L1-L85` | `CardFold`, `CardTextLayout` | 3D planar folding geometry: `rest: QRect`, `quad: QPolygonF`, `transform: QTransform` | `WalletCardSpace` |
+| 24 | `Fabushi/SourceFiles/wallet/wallet_card_space.cpp` | `L1-L1202` | `ComputeCardFold`, `CardFoldPolygon` | `kCardFoldMinHeight = 1.0`, `kOutlineRatio = 0.03`, `kAnchorX = 0.55`, `kAnchorY = 0.70`, `kPreferredSide = 0.21`, `kMinDropSide = 0.12`, `kPlaceTolerance = 1e-6`, `kParallelSine = 1e-12`, `kRootBisections = 40`, `kGridDivisions = 8` | `WalletCardSpace` |
+| 25 | `Fabushi/SourceFiles/wallet/wallet_card_stickers.h` | `L1-L179` | `CardStickers`, `StickerPlayback`, `Entry` | Sticker playback instances, hit tests, settle animations, dynamic rings | `WalletCardStickers` |
+| 26 | `Fabushi/SourceFiles/wallet/wallet_card_stickers.cpp` | `L1-L1450` | `CardStickers::paint`, `CardStickers::step` | `kOutlineSamples = 16`, `kSolidSpan = 0.2`, `kBlendSpan = 0.8`, `kSettleDuration = 120ms`, `kRingDelay = 80ms`, `kRingDuration = 350ms`, `kLandingDuration = 220ms` | `WalletCardStickers` |
+| 27 | `Fabushi/SourceFiles/wallet/wallet_card_tint.h` | `L1-L57` | `CardTint`, `CardMarkTint` | Color tint pair (light, dark) and diamond mark tint hue/intensity | `WalletCardTint` |
+| 28 | `Fabushi/SourceFiles/wallet/wallet_card_tint.cpp` | `L1-L333` | `ResolveCardTint`, `Luminance`, `ContrastRatio` | `kTextContrast = 3.1`, `kSurfaceContrast = 1.55`, `kStripDarker = 1.6`, `kStripLighter = 3.0`, `kInkSurroundContrast = 2.8`, `kMaxLuminance = 1.05 / 3.1 - 0.05`, `kLinearKnee = 0.03928`, `kMarkCast = 99. / 255.`, `kMarkHueStrength = 0.3` | `WalletCardTint` |
+| 29 | `Fabushi/SourceFiles/wallet/wallet_card_transition.h` | `L1-L123` | `CardLookReveal`, `CardLookChange`, `CardLookTransition` | Reveal modes (`Instant`, `Wave`, `Fade`), origin point, transition frames | `WalletCardTransition` |
+| 30 | `Fabushi/SourceFiles/wallet/wallet_card_transition.cpp` | `L1-L531` | `CardLookTransition::step`, `CardLookTransition::paint` | `kWaveDuration = 320ms`, `kFadeDuration = 460ms`, `kRimInside = 0.024`, `kRimOutside = 0.016`, `kRimAlpha = 0.10`, circular mask wave propagation | `WalletCardTransition` |
+| 31 | `Fabushi/SourceFiles/wallet/wallet_card_view.h` | `L1-L27` | `ShowCardView` | TON Wallet card modal overlay presentation entry point | `WalletCardView` |
+| 32 | `Fabushi/SourceFiles/wallet/wallet_card_view.cpp` | `L1-L1849` | `CardViewWidget`, `CardViewWidget::paintEvent` | `kButtonFillLevel = 0.12`, `kButtonRippleLevel = 0.25`, `kButtonRise = 4px`, `kButtonScale = 1.04`, `kInkSteps = 8`, `kPreferredContrast = 4.5`, `kRequiredContrast = 3.0`, `kPlateLevels = 3` | `WalletCardView` |
+| 33 | `Fabushi/SourceFiles/wallet/wallet_card_view_motion.h` | `L1-L101` | `CardViewPose`, `CardViewPlaces`, `CardViewFrame`, `CardViewMotion` | Multi-target geometric choreography: pose centers, angles, scales, leans, opacities | `WalletCardViewMotion` |
+| 34 | `Fabushi/SourceFiles/wallet/wallet_card_view_motion.cpp` | `L1-L530` | `CardViewMotion::step`, `ComputeMotionFrame` | `kLiftDuration = 100ms`, `kSlideDuration = 180ms`, `kTurnDuration = 370ms`, `kTurnPeak = 205ms`, `kGlideDuration = 205ms`, `kDimDuration = 350ms`, `kBlurDelay = 350ms`, `kBlurDuration = 290ms`, `kButtonDelay = 300ms`, `kButtonDuration = 300ms` | `WalletCardViewMotion` |
+| 35 | `Fabushi/SourceFiles/wallet/wallet_chat_show.h` | `L1-L27` | `MakeChatShow` | Context bridge separating embedded wallet popups from parent chat navigation windows | `WalletChatShow` |
+| 36 | `Fabushi/SourceFiles/wallet/wallet_chat_show.cpp` | `L1-L142` | `ChatShow::showOrHideBoxOrLayer`, `ChatShow::resolveWindow` | Intercepts box/toast displays within wallet panel boundary; delegates top-level external links to `Main::SessionShow` | `WalletChatShow` |
+| 37 | `Fabushi/SourceFiles/wallet/wallet_collectible_media.h` | `L1-L148` | `CollectibleMedia`, `Entry`, `CollectibleView` | Asynchronous media loader for TON NFTs and Star Gifts with resolution budgeting | `WalletCollectibleMedia` |
+| 38 | `Fabushi/SourceFiles/wallet/wallet_collectible_media.cpp` | `L1-L668` | `CollectibleMedia::load`, `CollectibleMedia::paint` | `kResolveBudget = 10`, `kChainTimeout = 60s`, progressive image decode pipeline, lottie asset prefetching | `WalletCollectibleMedia` |
+| 39 | `Fabushi/SourceFiles/wallet/wallet_collectible_record.h` | `L1-L41` | `CollectibleRecord`, `SameServedGift`, `FillServedGift` | Collectible asset record binding `Gram::NftItem` with optional `Data::StarGift` | `WalletCollectibleRecord` |
+| 40 | `Fabushi/SourceFiles/wallet/wallet_collectible_record.cpp` | `L1-L48` | `operator==`, `SameServedGift`, `FillServedGift` | Equality comparison matching NFT item attributes (`address`, `name`, `owner`) and gift data | `WalletCollectibleRecord` |
 
 ---
 
@@ -101,7 +101,7 @@ The amount painter formats Toncoin/Gram numerical figures and animates digit tra
 
 ### 2.2 Wallet API Gateway & Session RPC Management (`wallet_api.cpp:L17-L45`)
 
-The `WalletApi` orchestrator handles direct RPC interactions with Telegram MTProto endpoints for Toncenter proxying:
+The `WalletApi` orchestrator handles direct RPC interactions with Fabushi MTProto endpoints for Toncenter proxying:
 - **Timeouts**: `kKillSessionTimeout = 10,000ms`, `kRequestTimeout = 30,000ms`.
 - **Error Constants**: `kTimeoutErrorMessage = "TIMEOUT"`, `kInvalidWebFileDcError = "WEBFILE_DC_INVALID"`.
 - **Streaming URL**: `kStreamingUrlEndpoint = "getStreamingUrl"`.
@@ -210,4 +210,4 @@ The composite view unites card rendering, balance display, and action buttons (R
 ### 2.12 Collectibles Media Engine & Star Gift Records (`wallet_collectible_media.cpp:L29-L35`, `wallet_collectible_record.cpp:L15-L35`)
 
 - **Asynchronous Resolution**: Concurrent resolution throttle `kResolveBudget = 10`, download chain timeout `kChainTimeout = 60,000ms`.
-- **Record Unification**: `CollectibleRecord` seamlessly integrates TON NFT metadata (`address`, `owner`, `name`, `attributes`) with Telegram `StarGift` properties (`gift_id`, `slug`, `limited_availability`).
+- **Record Unification**: `CollectibleRecord` seamlessly integrates TON NFT metadata (`address`, `owner`, `name`, `attributes`) with Fabushi `StarGift` properties (`gift_id`, `slug`, `limited_availability`).

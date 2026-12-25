@@ -1,12 +1,12 @@
 # Module 13: Payments & Subscriptions — Stripe & Payments UI Part 2 Specification
 
 ## Executive Summary
-This design document establishes the authoritative C++ to Rust/GPUI architectural mapping for **Module 13 (`payments & subscriptions`) Part 2**, encompassing exactly 27 upstream Telegram Desktop source and specification files (and 16 distinct target files across `crates/gpui_telegram_proto/src/payments/{stripe,ui}`).
+This design document establishes the authoritative C++ to Rust/GPUI architectural mapping for **Module 13 (`payments & subscriptions`) Part 2**, encompassing exactly 27 upstream Fabushi Desktop source and specification files (and 16 distinct target files across `crates/fabushi_proto/src/payments/{stripe,ui}`).
 
-The subsystem establishes the production payment gateway client, client-side cryptographic card validation, structured payment token encoding, checkout panel UI, and Telegram Stars paid reaction dialog:
+The subsystem establishes the production payment gateway client, client-side cryptographic card validation, structured payment token encoding, checkout panel UI, and Fabushi Stars paid reaction dialog:
 - **Stripe Client Pipeline & Cryptographic Validation**: BIN range brand determination (Visa, Mastercard, Amex, Discover, JCB, Diners Club, UnionPay, Mir), Luhn algorithmic checksum validation, expiration date parsing & validation, CVC length verification, and percent-encoded form serialization (`FormEncoder`).
 - **Payments Form & Checkout Panel UI**: Multi-step checkout state machine (`PaymentsPanel`), price breakdown computation (`FormSummary`), shipping address and identity input capture (`EditInformation`), card entry inputs with input masking and brand icon resolution (`EditCard`), and country code/phone formatting (`PaymentsField`).
-- **Telegram Stars Paid Reactions**: Interactive reaction slider (`PaidReactionBox`), custom star quantity discreter, top reactor leaderboard ranking (`PaidReactionTop`), anonymous reaction checkbox toggle, and server credit balance verification.
+- **Fabushi Stars Paid Reactions**: Interactive reaction slider (`PaidReactionBox`), custom star quantity discreter, top reactor leaderboard ranking (`PaidReactionTop`), anonymous reaction checkbox toggle, and server credit balance verification.
 
 ---
 
@@ -14,33 +14,33 @@ The subsystem establishes the production payment gateway client, client-side cry
 
 | Source Path | Line Range | Core Types & Symbols Extracted | Constants & Formulas | Target Rust / GPUI Path | Target Symbol |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `Telegram/SourceFiles/payments/stripe/stripe_card_validator.cpp` | L1-L304 | `BinRange`, `ValidateCard`, `ValidateExpireDate`, `ValidateCvc`, `CardNumberFormat` | `kMinCvcLength = 3`, Luhn formula: `sum += (n * 2 > 9 ? n * 2 - 9 : n * 2)`, BIN ranges | `crates/gpui_telegram_proto/src/payments/stripe/stripe_card_validator.rs` | `StripeCardValidatorStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_card_validator.h` | L1-L57 | `ValidationState`, `CardValidationResult`, `ExpireDateValidationResult`, `CvcValidationResult` | State enum: `Invalid = 0`, `Incomplete = 1`, `Valid = 2` | `crates/gpui_telegram_proto/src/payments/stripe/stripe_card_validator.rs` | `StripeCardValidatorStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_decode.cpp` | L1-L23 | `ContainsFields`, `QJsonObject::value` | Key validation: `object.value(key).isUndefined() == false` | `crates/gpui_telegram_proto/src/payments/stripe/stripe_decode.rs` | `StripeDecodeStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_decode.h` | L1-L19 | `ContainsFields`, `QStringView` | JSON schema validation contract | `crates/gpui_telegram_proto/src/payments/stripe/stripe_decode.rs` | `StripeDecodeStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_error.cpp` | L1-L107 | `Error::None`, `Error::DecodedObjectFromResponse`, `cardError` | Error code mapping: `JsonParse = -1`, `Connection = 40`, `Card = 70` | `crates/gpui_telegram_proto/src/payments/stripe/stripe_error.rs` | `StripeErrorStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_error.h` | L1-L66 | `Error`, `Code` | `InvalidRequest = 50`, `API = 60`, `Cancellation = 80`, `CheckoutUnknown = 5000` | `crates/gpui_telegram_proto/src/payments/stripe/stripe_error.rs` | `StripeErrorStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_form_encodable.h` | L1-L39 | `FormEncodable`, `MakeEncodable` | Root object name & key-value map serialization contract | `crates/gpui_telegram_proto/src/payments/stripe/stripe_form_encodable.rs` | `StripeFormEncodableStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_form_encoder.cpp` | L1-L41 | `FormEncoder::formEncodedDataForObject`, `QUrl::toPercentEncoding` | Format: `root[key]=value`, alphabetical key ordering, `&` delimiter | `crates/gpui_telegram_proto/src/payments/stripe/stripe_form_encoder.rs` | `StripeFormEncoderStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_form_encoder.h` | L1-L21 | `FormEncoder` | Static encoder method contract | `crates/gpui_telegram_proto/src/payments/stripe/stripe_form_encoder.rs` | `StripeFormEncoderStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_payment_configuration.h` | L1-L29 | `PaymentConfiguration` | `publishableKey: QString`, `companyName: QString` | `crates/gpui_telegram_proto/src/payments/stripe/stripe_payment_configuration.rs` | `StripePaymentConfigurationStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_pch.h` | L1-L13 | `QtCore/QString`, `QtCore/QJsonObject`, `QtCore/QDateTime` | Precompiled header imports for Stripe subsystem | `crates/gpui_telegram_proto/src/payments/stripe/stripe_pch.rs` | `StripePchStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_token.cpp` | L1-L65 | `Token::Empty`, `Token::DecodedObjectFromAPIResponse`, `livemode` | Keys: `"id"`, `"livemode"`, `"card"`, `"created"`, unix timestamp | `crates/gpui_telegram_proto/src/payments/stripe/stripe_token.rs` | `StripeTokenStripe` |
-| `Telegram/SourceFiles/payments/stripe/stripe_token.h` | L1-L49 | `Token`, `tokenId`, `livemode`, `card` | Token wrapper model definition | `crates/gpui_telegram_proto/src/payments/stripe/stripe_token.rs` | `StripeTokenStripe` |
-| `Telegram/SourceFiles/payments/ui/payments_edit_card.cpp` | L1-L439 | `EditCard`, `SimpleFieldState`, `ExtractYear`, `setupControls` | Year formula: `split('/')[1].toInt() + 2000`, CVC mask, brand icons | `crates/gpui_telegram_proto/src/payments/ui/payments_edit_card.rs` | `PaymentsEditCardUi` |
-| `Telegram/SourceFiles/payments/ui/payments_edit_card.h` | L1-L72 | `EditCard`, `ScrollArea`, `FadeShadow`, `RoundButton` | Card field editing widget contracts | `crates/gpui_telegram_proto/src/payments/ui/payments_edit_card.rs` | `PaymentsEditCardUi` |
-| `Telegram/SourceFiles/payments/ui/payments_edit_information.cpp` | L1-L284 | `EditInformation`, `setupControls`, `setupContent` | Field limits: `kMaxStreetSize = 64`, `kMaxPostcodeSize = 10`, `kMaxPhoneSize = 16` | `crates/gpui_telegram_proto/src/payments/ui/payments_edit_information.rs` | `PaymentsEditInformationUi` |
-| `Telegram/SourceFiles/payments/ui/payments_edit_information.h` | L1-L80 | `EditInformation`, `ScrollArea`, `RoundButton`, `MaskedInputField` | Shipping & contact information editor contract | `crates/gpui_telegram_proto/src/payments/ui/payments_edit_information.rs` | `PaymentsEditInformationUi` |
-| `Telegram/SourceFiles/payments/ui/payments_field.cpp` | L1-L746 | `Field`, `SimpleFieldState`, `setupMaskedGeometry`, `setupCountry` | Phone code regex extraction, country code groups, backspace handler | `crates/gpui_telegram_proto/src/payments/ui/payments_field.rs` | `PaymentsFieldUi` |
-| `Telegram/SourceFiles/payments/ui/payments_field.h` | L1-L143 | `Field`, `FieldType`, `FieldConfig`, `ValidateRequest`, `ValidateResult` | Field validation triggers and focus chaining signals | `crates/gpui_telegram_proto/src/payments/ui/payments_field.rs` | `PaymentsFieldUi` |
-| `Telegram/SourceFiles/payments/ui/payments_form_summary.cpp` | L1-L609 | `FormSummary`, `computeTotalAmount`, `formatAmount`, `setupPrices` | Sum formula: `price + shipping + tips`, tip percentages (5%, 10%, 15%, 20%) | `crates/gpui_telegram_proto/src/payments/ui/payments_form_summary.rs` | `PaymentsFormSummaryUi` |
-| `Telegram/SourceFiles/payments/ui/payments_form_summary.h` | L1-L84 | `FormSummary`, `setupCover`, `setupPrices`, `setupSuggestedTips` | Invoice summary scroll container & payment submission button | `crates/gpui_telegram_proto/src/payments/ui/payments_form_summary.rs` | `PaymentsFormSummaryUi` |
-| `Telegram/SourceFiles/payments/ui/payments_panel.cpp` | L1-L960 | `Panel`, `WebviewWithLifetime`, `Progress`, `setupProgressGeometry` | `kProgressDuration = 200ms`, `kProgressOpacity = 0.3`, radial spinner | `crates/gpui_telegram_proto/src/payments/ui/payments_panel.rs` | `PaymentsPanelUi` |
-| `Telegram/SourceFiles/payments/ui/payments_panel.h` | L1-L146 | `Panel`, `PanelDelegate`, `requestActivate`, `toggleProgress`, `showForm` | Modal drawer panel hosting checkout child views | `crates/gpui_telegram_proto/src/payments/ui/payments_panel.rs` | `PaymentsPanelUi` |
-| `Telegram/SourceFiles/payments/ui/payments_panel_data.h` | L1-L204 | `LabeledPrice`, `Cover`, `Receipt`, `ShippingOption`, `Address`, `RequestedInformation` | Invoice model hierarchies, address struct, payment method types | `crates/gpui_telegram_proto/src/payments/ui/payments_panel_data.rs` | `PaymentsPanelDataUi` |
-| `Telegram/SourceFiles/payments/ui/payments_panel_delegate.h` | L1-L69 | `PanelDelegate`, `panelRequestClose`, `panelSubmit`, `panelEditShippingInformation` | Checkout panel lifecycle & user action delegate trait | `crates/gpui_telegram_proto/src/payments/ui/payments_panel_delegate.rs` | `PaymentsPanelDelegateUi` |
-| `Telegram/SourceFiles/payments/ui/payments_reaction_box.cpp` | L1-L1030 | `TopReactorKey`, `PaidReactionBox`, `StarsColoringForCount`, `WhoReactedEntryData` | Reaction count formatter `FormatCountDecimal`, top reactors sort, slide wrap | `crates/gpui_telegram_proto/src/payments/ui/payments_reaction_box.rs` | `PaymentsReactionBoxUi` |
-| `Telegram/SourceFiles/payments/ui/payments_reaction_box.h` | L1-L120 | `PaidReactionTop`, `PaidReactionBoxArgs`, `StarSelectDiscreter` | Dialog arguments, reaction options, slider steps | `crates/gpui_telegram_proto/src/payments/ui/payments_reaction_box.rs` | `PaymentsReactionBoxUi` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_card_validator.cpp` | L1-L304 | `BinRange`, `ValidateCard`, `ValidateExpireDate`, `ValidateCvc`, `CardNumberFormat` | `kMinCvcLength = 3`, Luhn formula: `sum += (n * 2 > 9 ? n * 2 - 9 : n * 2)`, BIN ranges | `crates/fabushi_proto/src/payments/stripe/stripe_card_validator.rs` | `StripeCardValidatorStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_card_validator.h` | L1-L57 | `ValidationState`, `CardValidationResult`, `ExpireDateValidationResult`, `CvcValidationResult` | State enum: `Invalid = 0`, `Incomplete = 1`, `Valid = 2` | `crates/fabushi_proto/src/payments/stripe/stripe_card_validator.rs` | `StripeCardValidatorStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_decode.cpp` | L1-L23 | `ContainsFields`, `QJsonObject::value` | Key validation: `object.value(key).isUndefined() == false` | `crates/fabushi_proto/src/payments/stripe/stripe_decode.rs` | `StripeDecodeStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_decode.h` | L1-L19 | `ContainsFields`, `QStringView` | JSON schema validation contract | `crates/fabushi_proto/src/payments/stripe/stripe_decode.rs` | `StripeDecodeStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_error.cpp` | L1-L107 | `Error::None`, `Error::DecodedObjectFromResponse`, `cardError` | Error code mapping: `JsonParse = -1`, `Connection = 40`, `Card = 70` | `crates/fabushi_proto/src/payments/stripe/stripe_error.rs` | `StripeErrorStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_error.h` | L1-L66 | `Error`, `Code` | `InvalidRequest = 50`, `API = 60`, `Cancellation = 80`, `CheckoutUnknown = 5000` | `crates/fabushi_proto/src/payments/stripe/stripe_error.rs` | `StripeErrorStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_form_encodable.h` | L1-L39 | `FormEncodable`, `MakeEncodable` | Root object name & key-value map serialization contract | `crates/fabushi_proto/src/payments/stripe/stripe_form_encodable.rs` | `StripeFormEncodableStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_form_encoder.cpp` | L1-L41 | `FormEncoder::formEncodedDataForObject`, `QUrl::toPercentEncoding` | Format: `root[key]=value`, alphabetical key ordering, `&` delimiter | `crates/fabushi_proto/src/payments/stripe/stripe_form_encoder.rs` | `StripeFormEncoderStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_form_encoder.h` | L1-L21 | `FormEncoder` | Static encoder method contract | `crates/fabushi_proto/src/payments/stripe/stripe_form_encoder.rs` | `StripeFormEncoderStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_payment_configuration.h` | L1-L29 | `PaymentConfiguration` | `publishableKey: QString`, `companyName: QString` | `crates/fabushi_proto/src/payments/stripe/stripe_payment_configuration.rs` | `StripePaymentConfigurationStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_pch.h` | L1-L13 | `QtCore/QString`, `QtCore/QJsonObject`, `QtCore/QDateTime` | Precompiled header imports for Stripe subsystem | `crates/fabushi_proto/src/payments/stripe/stripe_pch.rs` | `StripePchStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_token.cpp` | L1-L65 | `Token::Empty`, `Token::DecodedObjectFromAPIResponse`, `livemode` | Keys: `"id"`, `"livemode"`, `"card"`, `"created"`, unix timestamp | `crates/fabushi_proto/src/payments/stripe/stripe_token.rs` | `StripeTokenStripe` |
+| `Fabushi/SourceFiles/payments/stripe/stripe_token.h` | L1-L49 | `Token`, `tokenId`, `livemode`, `card` | Token wrapper model definition | `crates/fabushi_proto/src/payments/stripe/stripe_token.rs` | `StripeTokenStripe` |
+| `Fabushi/SourceFiles/payments/ui/payments_edit_card.cpp` | L1-L439 | `EditCard`, `SimpleFieldState`, `ExtractYear`, `setupControls` | Year formula: `split('/')[1].toInt() + 2000`, CVC mask, brand icons | `crates/fabushi_proto/src/payments/ui/payments_edit_card.rs` | `PaymentsEditCardUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_edit_card.h` | L1-L72 | `EditCard`, `ScrollArea`, `FadeShadow`, `RoundButton` | Card field editing widget contracts | `crates/fabushi_proto/src/payments/ui/payments_edit_card.rs` | `PaymentsEditCardUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_edit_information.cpp` | L1-L284 | `EditInformation`, `setupControls`, `setupContent` | Field limits: `kMaxStreetSize = 64`, `kMaxPostcodeSize = 10`, `kMaxPhoneSize = 16` | `crates/fabushi_proto/src/payments/ui/payments_edit_information.rs` | `PaymentsEditInformationUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_edit_information.h` | L1-L80 | `EditInformation`, `ScrollArea`, `RoundButton`, `MaskedInputField` | Shipping & contact information editor contract | `crates/fabushi_proto/src/payments/ui/payments_edit_information.rs` | `PaymentsEditInformationUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_field.cpp` | L1-L746 | `Field`, `SimpleFieldState`, `setupMaskedGeometry`, `setupCountry` | Phone code regex extraction, country code groups, backspace handler | `crates/fabushi_proto/src/payments/ui/payments_field.rs` | `PaymentsFieldUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_field.h` | L1-L143 | `Field`, `FieldType`, `FieldConfig`, `ValidateRequest`, `ValidateResult` | Field validation triggers and focus chaining signals | `crates/fabushi_proto/src/payments/ui/payments_field.rs` | `PaymentsFieldUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_form_summary.cpp` | L1-L609 | `FormSummary`, `computeTotalAmount`, `formatAmount`, `setupPrices` | Sum formula: `price + shipping + tips`, tip percentages (5%, 10%, 15%, 20%) | `crates/fabushi_proto/src/payments/ui/payments_form_summary.rs` | `PaymentsFormSummaryUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_form_summary.h` | L1-L84 | `FormSummary`, `setupCover`, `setupPrices`, `setupSuggestedTips` | Invoice summary scroll container & payment submission button | `crates/fabushi_proto/src/payments/ui/payments_form_summary.rs` | `PaymentsFormSummaryUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_panel.cpp` | L1-L960 | `Panel`, `WebviewWithLifetime`, `Progress`, `setupProgressGeometry` | `kProgressDuration = 200ms`, `kProgressOpacity = 0.3`, radial spinner | `crates/fabushi_proto/src/payments/ui/payments_panel.rs` | `PaymentsPanelUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_panel.h` | L1-L146 | `Panel`, `PanelDelegate`, `requestActivate`, `toggleProgress`, `showForm` | Modal drawer panel hosting checkout child views | `crates/fabushi_proto/src/payments/ui/payments_panel.rs` | `PaymentsPanelUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_panel_data.h` | L1-L204 | `LabeledPrice`, `Cover`, `Receipt`, `ShippingOption`, `Address`, `RequestedInformation` | Invoice model hierarchies, address struct, payment method types | `crates/fabushi_proto/src/payments/ui/payments_panel_data.rs` | `PaymentsPanelDataUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_panel_delegate.h` | L1-L69 | `PanelDelegate`, `panelRequestClose`, `panelSubmit`, `panelEditShippingInformation` | Checkout panel lifecycle & user action delegate trait | `crates/fabushi_proto/src/payments/ui/payments_panel_delegate.rs` | `PaymentsPanelDelegateUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_reaction_box.cpp` | L1-L1030 | `TopReactorKey`, `PaidReactionBox`, `StarsColoringForCount`, `WhoReactedEntryData` | Reaction count formatter `FormatCountDecimal`, top reactors sort, slide wrap | `crates/fabushi_proto/src/payments/ui/payments_reaction_box.rs` | `PaymentsReactionBoxUi` |
+| `Fabushi/SourceFiles/payments/ui/payments_reaction_box.h` | L1-L120 | `PaidReactionTop`, `PaidReactionBoxArgs`, `StarSelectDiscreter` | Dialog arguments, reaction options, slider steps | `crates/fabushi_proto/src/payments/ui/payments_reaction_box.rs` | `PaymentsReactionBoxUi` |
 
 ---
 
@@ -70,7 +70,7 @@ The subsystem establishes the production payment gateway client, client-side cry
    - `Stripe::Error` decodes structured Stripe error payloads: `code`, `message`, `param`, and error categories (`card_error`, `invalid_request_error`, `api_error`).
    - `Stripe::Token` parses successful token creation responses containing token ID (`tok_...`), livemode flag, embedded card metadata, and creation timestamps.
 
-### Cluster 2: Telegram Checkout Panel & Payment UI Subsystem
+### Cluster 2: Fabushi Checkout Panel & Payment UI Subsystem
 1. **Invoice & Order Data Hierarchy (`payments_panel_data.h`, `payments_panel_delegate.h`)**:
    - Captures itemized invoice data: `LabeledPrice` entries (price in minimal currency units, e.g. cents), `Cover` (product title, markdown description, seller name, thumbnail), and total computation.
    - Shipping options support multi-tier deliveries with dynamic price adjustment.
@@ -86,9 +86,9 @@ The subsystem establishes the production payment gateway client, client-side cry
 4. **Checkout Drawer Panel (`payments_panel.{h,cpp}`)**:
    - Container component managing the active checkout step: Invoice Overview $\to$ Information Entry $\to$ Card Payment / Stripe 3DS Webview $\to$ Confirmation Receipt.
    - Smooth progress overlay with radial spinner and background dimming.
-### Cluster 3: Telegram Stars Paid Reactions Subsystem
+### Cluster 3: Fabushi Stars Paid Reactions Subsystem
 1. **Interactive Stars Slider & Discreter (`payments_reaction_box.{h,cpp}`)**:
-   - Allows users to allocate Telegram Stars to a message using continuous or discrete step values (e.g. 1, 5, 10, 25, 50, 100, 500, 1000, 2500, 5000, 10000 stars).
+   - Allows users to allocate Fabushi Stars to a message using continuous or discrete step values (e.g. 1, 5, 10, 25, 50, 100, 500, 1000, 2500, 5000, 10000 stars).
    - Dynamic coloring and particle effects based on star tier (`StarsColoringForCount`).
 2. **Top Reactors Leaderboard (`payments_reaction_box.{h,cpp}`)**:
    - Displays ranking of highest contributors sorted descending by star count.
@@ -102,7 +102,7 @@ The subsystem establishes the production payment gateway client, client-side cry
 ## 4-Layer Anti-Bluffing Verification (Mandate #18)
 
 1. **Exact C++ Source Range Verification**:
-   - Every file line range cited in the manifest matches physical `.cpp` and `.h` files under `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Telegram/SourceFiles/payments/`.
+   - Every file line range cited in the manifest matches physical `.cpp` and `.h` files under `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Fabushi/SourceFiles/payments/`.
    - Verified physical source line counts: `stripe_card_validator.cpp` (304), `stripe_card_validator.h` (57), `payments_reaction_box.cpp` (1030), `payments_panel.cpp` (960), `payments_field.cpp` (746), etc.
 2. **Symbol Parity & Ledger Cross-Check**:
    - Verified 100% compliance with `docs/specs/ledger/shards/payments.json` sorted targets 15 through 30.

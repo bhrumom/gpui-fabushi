@@ -14,11 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use chrono::Utc;
-use gpui_telegram_proto::computer_contracts::{
+use fabushi_proto::computer_contracts::{
     AgentCursorPresenceDto, ComputerWindowStreamEventDto, ComputerWindowStreamEventKind,
     CuaTrajectoryDto, TakeoverController, TrajectoryStepDto,
 };
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     StreamTargetKind, WindowStreamFrameDto, WindowStreamMode, WindowStreamTicketDto,
 };
 use parking_lot::{Mutex, RwLock};

@@ -461,7 +461,7 @@ def resolve_server_binary(explicit: Path | None = None) -> Path:
     target_bin = REPO_ROOT / "target" / "debug" / "gpui_telegram_server"
     if not target_bin.is_file():
         subprocess.run(
-            ["cargo", "build", "-p", "gpui_telegram_server", "--bin", "gpui_telegram_server"],
+            ["cargo", "build", "-p", "fabushi_server", "--bin", "gpui_telegram_server"],
             cwd=str(REPO_ROOT),
             check=True,
         )
@@ -484,7 +484,7 @@ def resolve_desktop_binary(explicit: Path | None = None) -> Path | None:
             return p
     candidates = [
         REPO_ROOT / "target" / "debug" / "gpui_telegram_desktop",
-        REPO_ROOT / "dist" / "GPUI Telegram.app" / "Contents" / "MacOS" / "gpui_telegram_desktop",
+        REPO_ROOT / "dist" / "Fabushi.app" / "Contents" / "MacOS" / "gpui_telegram_desktop",
         REPO_ROOT / "target" / "ci" / "gpui_telegram_desktop",
     ]
     for c in candidates:

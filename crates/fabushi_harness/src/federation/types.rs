@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use gpui_telegram_proto::miniapp_package_contracts::{
+use fabushi_proto::miniapp_package_contracts::{
     AppAuthorSpec, AppDistributionKind, AppPlatform, AppSourceTrack, AppStoreListingSpec,
     AppTrustTier, FABUSHI_APP_SCHEMA_V1, FabushiAppManifestV1, HostedWebAppSpec,
     HostedWebBridgeMode, HostedWebOwnershipMode, InteractiveAssetKind, InteractivePluginSpec,

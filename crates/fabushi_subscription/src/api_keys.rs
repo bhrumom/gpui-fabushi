@@ -1,4 +1,4 @@
-use gpui_telegram_proto::{ApiKeyPermissionLevel, ApiKeyResourceScope, ScopedApiKey};
+use fabushi_proto::{ApiKeyPermissionLevel, ApiKeyResourceScope, ScopedApiKey};
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 

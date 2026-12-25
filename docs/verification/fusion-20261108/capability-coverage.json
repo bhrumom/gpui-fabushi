@@ -3,14 +3,14 @@
   "campaign_id": "fusion-20261108",
   "spec_ref": "docs/specs/fusion-parity-evidence-stages-20261108.md",
   "status": "incomplete",
-  "note": "Wave 1-2 1:1 source parity, TelegramAssetSource (62 SVGs), 4 tdesktop themes + i18n, Axum + SQLite + Tantivy + HTTPS AI Gateway (https://api.ombhrum.com/api/ai/chat/stream), Live Cloud E2E (34.46.77.133:8080), and all 17/17 live native macOS GPUI PNG captures (docs/verification/fusion-20261108/ui-evidence/01..17.png via scripts/capture_live_ui_evidence.py against packaged dist/GPUI Telegram.app) verified (ui_evidence_captured 58/58). M6 ledger closure reconciled all 4 stale phantom shard references (webauthn.json, poll.json, overview.json, profile.json) and mapped all 7 previously unreferenced on-disk shards (iv.json, passport.json, payments.json, statistics.json, wallet.json, layout.json, main.json), achieving 28/28 on-disk tdesktop shard coverage (3,441/3,441 upstream files, 0 unreferenced shards) and 52/52 Telegram capabilities file_mapped=='verified'. 48/58 capabilities remain packaged_accepted=='verified' & state=='accepted' against dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop (staged on CI via scripts/package_release.py in .github/workflows/ci.yml ledger-parity-audit); top-level status remains 'incomplete' because TCG-N01/16/22/30 await M7 v2.2.0 packaged app verification and CAP-01..06 honestly retain file_mapped=='missing_shard' (inherited_{host,messaging,node}.json lie outside the frozen 28-shard tdesktop ledger).",
+  "note": "Wave 1-2 1:1 source parity, FabushiAssetSource (62 SVGs), 4 tdesktop themes + i18n, Axum + SQLite + Tantivy + HTTPS AI Gateway (https://api.ombhrum.com/api/ai/chat/stream), Live Cloud E2E (34.46.77.133:8080), and all 17/17 live native macOS GPUI PNG captures (docs/verification/fusion-20261108/ui-evidence/01..17.png via scripts/capture_live_ui_evidence.py against packaged dist/Fabushi.app) verified (ui_evidence_captured 58/58). M6 ledger closure reconciled all 4 stale phantom shard references (webauthn.json, poll.json, overview.json, profile.json) and mapped all 7 previously unreferenced on-disk shards (iv.json, passport.json, payments.json, statistics.json, wallet.json, layout.json, main.json), achieving 28/28 on-disk tdesktop shard coverage (3,441/3,441 upstream files, 0 unreferenced shards) and 52/52 Fabushi capabilities file_mapped=='verified'. 48/58 capabilities remain packaged_accepted=='verified' & state=='accepted' against dist/Fabushi.app/Contents/MacOS/fabushi_desktop (staged on CI via scripts/package_release.py in .github/workflows/ci.yml ledger-parity-audit); top-level status remains 'incomplete' because TCG-N01/16/22/30 await M7 v2.2.0 packaged app verification and CAP-01..06 honestly retain file_mapped=='missing_shard' (inherited_{host,messaging,node}.json lie outside the frozen 28-shard tdesktop ledger).",
   "upstream_telegram_revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
   "inherited_fabushi_baseline": "fabushi-unified-design-20261105",
   "stage_definitions": {
     "file_mapped": "Upstream C++ or inherited Fabushi files are mapped in existing on-disk ledger shards with pinned revision/SHA256. Does not prove reachability or runtime behavior.",
     "entrypoint_reachable": "Target Rust/GPUI symbols are wired into live AppShell or Axum router call graphs without dead-code suppression, static placeholder banners, or bare pub use * shims.",
     "behavior_tested": "Positive and negative behavioral tests against real durable state/storage pass with recorded candidate provenance.",
-    "ui_evidence_captured": "Actual running GPUI binary renders and interactive state transitions are captured and verified against upstream Telegram reference behavior.",
+    "ui_evidence_captured": "Actual running GPUI binary renders and interactive state transitions are captured and verified against upstream Fabushi reference behavior.",
     "packaged_accepted": "Packaged application passes end-to-end service flows, restart/reconnect durability, signing/update/rollback, and retained Fabushi regression checks."
   },
   "stage_summary": {
@@ -55,10 +55,10 @@
       "capability_id": "TCG-N01",
       "capability": "Auth & Registration",
       "upstream_anchors": "`api/`, `intro/`, `webauthn/`",
-      "candidate_owners": "`gpui_telegram_core`, `gpui_telegram_server`, `gpui_telegram_client`",
+      "candidate_owners": "`fabushi_core`, `fabushi_server`, `fabushi_client`",
       "ledger_shards": "`api.json`, `intro.json`, `platform.json`",
       "state": "requires_behavior_audit",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -80,9 +80,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/auth/session_manager.rs::SessionManager",
-            "crates/gpui_telegram_server/src/routes/auth_factors.rs::phone_send_code",
-            "crates/gpui_telegram_client/src/client_auth.rs::phone_verify"
+            "crates/fabushi_server/src/auth/session_manager.rs::SessionManager",
+            "crates/fabushi_server/src/routes/auth_factors.rs::phone_send_code",
+            "crates/fabushi_client/src/client_auth.rs::phone_verify"
           ],
           "blocking_findings": []
         },
@@ -91,13 +91,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
+              "suite": "fabushi_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
               "passed": 173,
               "total": 173
             },
@@ -134,7 +134,7 @@
         "packaged_accepted": {
           "status": "unverified",
           "artifacts": [],
-          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/GPUI Telegram.app verification."
+          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/Fabushi.app verification."
         }
       },
       "historical_claims": {
@@ -155,10 +155,10 @@
       "capability_id": "TCG-N02",
       "capability": "Sessions & Security (2FA)",
       "upstream_anchors": "`core/`, `settings/sections/`, `storage/`",
-      "candidate_owners": "`gpui_telegram_core`, `gpui_telegram_server`",
+      "candidate_owners": "`fabushi_core`, `fabushi_server`",
       "ledger_shards": "`core.json`, `settings.json`, `storage.json`, `passport.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -181,9 +181,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/auth/passkey_service.rs::PasskeyService",
-            "crates/gpui_telegram_core/src/core/core_cloud_password.rs::CoreCloudPassword",
-            "crates/gpui_telegram_desktop/src/views/settings/sections/settings_active_sessions.rs::SettingsActiveSessionsSections"
+            "crates/fabushi_server/src/auth/passkey_service.rs::PasskeyService",
+            "crates/fabushi_core/src/core/core_cloud_password.rs::CoreCloudPassword",
+            "crates/fabushi_desktop/src/views/settings/sections/settings_active_sessions.rs::SettingsActiveSessionsSections"
           ],
           "blocking_findings": []
         },
@@ -192,19 +192,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -229,13 +229,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png",
             "docs/verification/fusion-20261108/ui-evidence/14-settings-privacy.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (12-settings-main.png, 14-settings-privacy.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (12-settings-main.png, 14-settings-privacy.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -257,10 +257,10 @@
       "capability_id": "TCG-N03",
       "capability": "Dialogs & Folder Tabs",
       "upstream_anchors": "`dialogs/`, `boxes/filters/`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_client`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_client`",
       "ledger_shards": "`dialogs.json`, `boxes.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -281,9 +281,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/chat_sidebar.rs::ChatSidebar",
-            "crates/gpui_telegram_desktop/src/views/nav_rail.rs::NavRail",
-            "crates/gpui_telegram_desktop/src/views/app_shell/shell_panels_sync.rs::refresh_folders"
+            "crates/fabushi_desktop/src/views/chat_sidebar.rs::ChatSidebar",
+            "crates/fabushi_desktop/src/views/nav_rail.rs::NavRail",
+            "crates/fabushi_desktop/src/views/app_shell/shell_panels_sync.rs::refresh_folders"
           ],
           "blocking_findings": []
         },
@@ -292,19 +292,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T195234",
-              "suite": "gpui_telegram_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
+              "suite": "fabushi_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
               "passed": 7,
               "total": 7
             },
@@ -330,14 +330,14 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/08-main-menu-drawer.png",
             "docs/verification/fusion-20261108/ui-evidence/17-live-composer-roundtrip.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 08-main-menu-drawer.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 08-main-menu-drawer.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -358,10 +358,10 @@
       "capability_id": "TCG-N04",
       "capability": "Messages & Chat Bubbles",
       "upstream_anchors": "`history/`, `ui/chat/`, `data/`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_core`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_core`",
       "ledger_shards": "`history.json`, `ui.json`, `data.json`, `layout.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -384,9 +384,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/conversation_stage.rs::ConversationStage",
-            "crates/gpui_telegram_server/src/messaging/pipeline.rs::MessagePipeline",
-            "crates/gpui_telegram_server/src/routes/messages.rs::messages_send_clean"
+            "crates/fabushi_desktop/src/views/conversation_stage.rs::ConversationStage",
+            "crates/fabushi_server/src/messaging/pipeline.rs::MessagePipeline",
+            "crates/fabushi_server/src/routes/messages.rs::messages_send_clean"
           ],
           "blocking_findings": []
         },
@@ -401,13 +401,13 @@
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -444,13 +444,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/17-live-composer-roundtrip.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -472,10 +472,10 @@
       "capability_id": "TCG-N05",
       "capability": "Input Composer & IME Safety",
       "upstream_anchors": "`chat_helpers/compose/`, `history/view/controls/`",
-      "candidate_owners": "`gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_desktop`",
       "ledger_shards": "`chat_helpers.json`, `history.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -496,8 +496,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/canonical_composer.rs::CanonicalComposer",
-            "crates/gpui_telegram_desktop/src/views/app_shell/shell_composer_actions.rs::send_rich_text_options"
+            "crates/fabushi_desktop/src/views/canonical_composer.rs::CanonicalComposer",
+            "crates/fabushi_desktop/src/views/app_shell/shell_composer_actions.rs::send_rich_text_options"
           ],
           "blocking_findings": []
         },
@@ -506,19 +506,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T195234",
-              "suite": "gpui_telegram_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
+              "suite": "fabushi_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
               "passed": 7,
               "total": 7
             }
@@ -537,13 +537,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/17-live-composer-roundtrip.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -564,10 +564,10 @@
       "capability_id": "TCG-N06",
       "capability": "Media & Attachments Pipeline",
       "upstream_anchors": "`storage/`, `data/`, `ui/chat/attach/`",
-      "candidate_owners": "`gpui_telegram_media`, `gpui_telegram_server`",
+      "candidate_owners": "`fabushi_media`, `fabushi_server`",
       "ledger_shards": "`storage.json`, `data.json`, `ui.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -589,9 +589,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/media/cas_store.rs::CasStore",
-            "crates/gpui_telegram_client/src/client_features.rs::upload_media",
-            "crates/gpui_telegram_desktop/src/views/boxes/send_files_box.rs::SendFilesBox"
+            "crates/fabushi_server/src/media/cas_store.rs::CasStore",
+            "crates/fabushi_client/src/client_features.rs::upload_media",
+            "crates/fabushi_desktop/src/views/boxes/send_files_box.rs::SendFilesBox"
           ],
           "blocking_findings": []
         },
@@ -600,19 +600,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_agent+media+webrtc (31 binaries)",
+              "suite": "fabushi_agent+media+webrtc (31 binaries)",
               "passed": 298,
               "total": 298
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -643,13 +643,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/07-context-inspector.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -670,10 +670,10 @@
       "capability_id": "TCG-N07",
       "capability": "Voice Notes & 5-Bit Waveforms",
       "upstream_anchors": "`media/audio/`, `data/data_document.cpp`",
-      "candidate_owners": "`gpui_telegram_media`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_media`, `fabushi_desktop`",
       "ledger_shards": "`media.json`, `data.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -694,9 +694,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_media/src/media/audio/recorder.rs::RecordedVoiceNote",
-            "crates/gpui_telegram_desktop/src/views/canonical_composer.rs::start_voice_recording",
-            "crates/gpui_telegram_desktop/src/views/iv/media/iv_voice_note_player.rs::render"
+            "crates/fabushi_media/src/media/audio/recorder.rs::RecordedVoiceNote",
+            "crates/fabushi_desktop/src/views/canonical_composer.rs::start_voice_recording",
+            "crates/fabushi_desktop/src/views/iv/media/iv_voice_note_player.rs::render"
           ],
           "blocking_findings": []
         },
@@ -705,19 +705,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_agent+media+webrtc (31 binaries)",
+              "suite": "fabushi_agent+media+webrtc (31 binaries)",
               "passed": 298,
               "total": 298
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             }
@@ -735,12 +735,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -761,10 +761,10 @@
       "capability_id": "TCG-N08",
       "capability": "Audio Player Floating Bar",
       "upstream_anchors": "`media/player/`, `history/view/controls/`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_media`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_media`",
       "ledger_shards": "`media.json`, `history.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -785,8 +785,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_media/src/media/player/media_player_panel.rs::MediaPlayerPanelPlayer",
-            "crates/gpui_telegram_desktop/src/theme/media/media_player_style.rs::MediaPlayerPlayerStyleSheet"
+            "crates/fabushi_media/src/media/player/media_player_panel.rs::MediaPlayerPanelPlayer",
+            "crates/fabushi_desktop/src/theme/media/media_player_style.rs::MediaPlayerPlayerStyleSheet"
           ],
           "blocking_findings": []
         },
@@ -795,19 +795,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_agent+media+webrtc (31 binaries)",
+              "suite": "fabushi_agent+media+webrtc (31 binaries)",
               "passed": 298,
               "total": 298
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -825,12 +825,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -851,10 +851,10 @@
       "capability_id": "TCG-N09",
       "capability": "Round Video Notes",
       "upstream_anchors": "`media/clip/`, `editor/video/`",
-      "candidate_owners": "`gpui_telegram_media`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_media`, `fabushi_desktop`",
       "ledger_shards": "`media.json`, `editor.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -875,8 +875,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_media/src/media/player/media_player_float.rs::MediaPlayerFloatPlayer",
-            "crates/gpui_telegram_desktop/src/views/stage/view/media/history_view_video_message_seek.rs::HistoryViewVideoMessageSeekViewMedia"
+            "crates/fabushi_media/src/media/player/media_player_float.rs::MediaPlayerFloatPlayer",
+            "crates/fabushi_desktop/src/views/stage/view/media/history_view_video_message_seek.rs::HistoryViewVideoMessageSeekViewMedia"
           ],
           "blocking_findings": []
         },
@@ -885,13 +885,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_agent+media+webrtc (31 binaries)",
+              "suite": "fabushi_agent+media+webrtc (31 binaries)",
               "passed": 298,
               "total": 298
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -909,12 +909,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -934,10 +934,10 @@
       "capability_id": "TCG-N10",
       "capability": "Media Viewer Lightbox",
       "upstream_anchors": "`media/view/`, `media/stories/`",
-      "candidate_owners": "`gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_desktop`",
       "ledger_shards": "`media.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -957,8 +957,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/media_viewer.rs::MediaViewer",
-            "crates/gpui_telegram_media/src/media/view/media_view_pip.rs::clamp_to_edges"
+            "crates/fabushi_desktop/src/views/media_viewer.rs::MediaViewer",
+            "crates/fabushi_media/src/media/view/media_view_pip.rs::clamp_to_edges"
           ],
           "blocking_findings": []
         },
@@ -967,19 +967,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_agent+media+webrtc (31 binaries)",
+              "suite": "fabushi_agent+media+webrtc (31 binaries)",
               "passed": 298,
               "total": 298
             }
@@ -998,13 +998,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/07-context-inspector.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -1024,10 +1024,10 @@
       "capability_id": "TCG-N11",
       "capability": "Groups & Supergroups",
       "upstream_anchors": "`data/`, `boxes/peers/`, `api/`",
-      "candidate_owners": "`gpui_telegram_client`, `gpui_telegram_server`",
+      "candidate_owners": "`fabushi_client`, `fabushi_server`",
       "ledger_shards": "`data.json`, `boxes.json`, `api.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -1049,9 +1049,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/routes/chat_lifecycle.rs::chats_create_strict",
-            "crates/gpui_telegram_server/src/routes/chat_extras.rs::invites_create",
-            "crates/gpui_telegram_client/src/client_messaging.rs::get_chat_messages"
+            "crates/fabushi_server/src/routes/chat_lifecycle.rs::chats_create_strict",
+            "crates/fabushi_server/src/routes/chat_extras.rs::invites_create",
+            "crates/fabushi_client/src/client_messaging.rs::get_chat_messages"
           ],
           "blocking_findings": []
         },
@@ -1066,13 +1066,13 @@
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
+              "suite": "fabushi_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
               "passed": 173,
               "total": 173
             },
@@ -1104,14 +1104,14 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/07-context-inspector.png",
             "docs/verification/fusion-20261108/ui-evidence/09-modal-new-group.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 07-context-inspector.png, 09-modal-new-group.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 07-context-inspector.png, 09-modal-new-group.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -1133,10 +1133,10 @@
       "capability_id": "TCG-N12",
       "capability": "Channels & Broadcasts",
       "upstream_anchors": "`data/`, `info/channel_statistics/`, `api/`",
-      "candidate_owners": "`gpui_telegram_client`, `gpui_telegram_server`",
+      "candidate_owners": "`fabushi_client`, `fabushi_server`",
       "ledger_shards": "`data.json`, `info.json`, `api.json`, `statistics.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -1159,8 +1159,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/routes/chat_lifecycle.rs::chats_list_clean",
-            "crates/gpui_telegram_proto/src/api/api_updates.rs::ChannelDifferenceRequest"
+            "crates/fabushi_server/src/routes/chat_lifecycle.rs::chats_list_clean",
+            "crates/fabushi_proto/src/api/api_updates.rs::ChannelDifferenceRequest"
           ],
           "blocking_findings": []
         },
@@ -1175,13 +1175,13 @@
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
@@ -1213,14 +1213,14 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/08-main-menu-drawer.png",
             "docs/verification/fusion-20261108/ui-evidence/09-modal-new-group.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 08-main-menu-drawer.png, 09-modal-new-group.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 08-main-menu-drawer.png, 09-modal-new-group.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -1242,10 +1242,10 @@
       "capability_id": "TCG-N13",
       "capability": "Forum Topics & Threads",
       "upstream_anchors": "`data/data_forum_topic.cpp`, `dialogs/ui/`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_server`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_server`",
       "ledger_shards": "`data.json`, `dialogs.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -1266,8 +1266,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/sidebar/ui/dialogs_topics_view.rs::DialogsTopicsViewUi",
-            "crates/gpui_telegram_desktop/src/views/boxes/peers/edit_forum_topic_box.rs::EditForumTopicBoxPeers"
+            "crates/fabushi_desktop/src/views/sidebar/ui/dialogs_topics_view.rs::DialogsTopicsViewUi",
+            "crates/fabushi_desktop/src/views/boxes/peers/edit_forum_topic_box.rs::EditForumTopicBoxPeers"
           ],
           "blocking_findings": []
         },
@@ -1276,13 +1276,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             }
@@ -1301,13 +1301,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/07-context-inspector.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -1328,10 +1328,10 @@
       "capability_id": "TCG-N14",
       "capability": "Reactions & Emoji Popups",
       "upstream_anchors": "`history/view/reactions/`, `ui/controls/`",
-      "candidate_owners": "`gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_desktop`",
       "ledger_shards": "`history.json`, `ui.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -1352,8 +1352,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/routes/sync_polls.rs::messages_reaction_path",
-            "crates/gpui_telegram_desktop/src/views/stage/view/media/history_view_custom_emoji.rs::HistoryViewCustomEmojiViewMedia"
+            "crates/fabushi_server/src/routes/sync_polls.rs::messages_reaction_path",
+            "crates/fabushi_desktop/src/views/stage/view/media/history_view_custom_emoji.rs::HistoryViewCustomEmojiViewMedia"
           ],
           "blocking_findings": []
         },
@@ -1362,13 +1362,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
@@ -1392,12 +1392,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -1418,10 +1418,10 @@
       "capability_id": "TCG-N15",
       "capability": "Stickers & Lottie Animations",
       "upstream_anchors": "`chat_helpers/`, `data/stickers/`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_media`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_media`",
       "ledger_shards": "`chat_helpers.json`, `data.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -1442,8 +1442,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/routes/social.rs::stickers_sets",
-            "crates/gpui_telegram_desktop/src/views/boxes/stickers_box.rs::StickersBox"
+            "crates/fabushi_server/src/routes/social.rs::stickers_sets",
+            "crates/fabushi_desktop/src/views/boxes/stickers_box.rs::StickersBox"
           ],
           "blocking_findings": []
         },
@@ -1452,19 +1452,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
+              "suite": "fabushi_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
               "passed": 173,
               "total": 173
             }
@@ -1482,12 +1482,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -1508,10 +1508,10 @@
       "capability_id": "TCG-N16",
       "capability": "Polls & Quizzes",
       "upstream_anchors": "`poll/`, `boxes/polls.style`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_proto`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_proto`",
       "ledger_shards": "`boxes.json`, `history.json`, `info.json`, `data.json`, `api.json`",
       "state": "requires_behavior_audit",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -1535,9 +1535,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_proto/src/cards/poll.rs::PollCard",
-            "crates/gpui_telegram_desktop/src/views/boxes/create_poll_box.rs::CreatePollBox",
-            "crates/gpui_telegram_desktop/src/views/app_shell/modal_container.rs::ModalContainer"
+            "crates/fabushi_proto/src/cards/poll.rs::PollCard",
+            "crates/fabushi_desktop/src/views/boxes/create_poll_box.rs::CreatePollBox",
+            "crates/fabushi_desktop/src/views/app_shell/modal_container.rs::ModalContainer"
           ],
           "blocking_findings": []
         },
@@ -1546,19 +1546,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             }
@@ -1577,7 +1577,7 @@
         "packaged_accepted": {
           "status": "unverified",
           "artifacts": [],
-          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/GPUI Telegram.app verification."
+          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/Fabushi.app verification."
         }
       },
       "historical_claims": {
@@ -1597,10 +1597,10 @@
       "capability_id": "TCG-N17",
       "capability": "Pinned Messages Banner",
       "upstream_anchors": "`history/view/history_view_pinned_bar.cpp`",
-      "candidate_owners": "`gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_desktop`",
       "ledger_shards": "`history.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -1620,8 +1620,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/boxes/pin_messages_box.rs::PinMessagesBox",
-            "crates/gpui_telegram_server/src/routes/sync_polls.rs::messages_edit_path"
+            "crates/fabushi_desktop/src/views/boxes/pin_messages_box.rs::PinMessagesBox",
+            "crates/fabushi_server/src/routes/sync_polls.rs::messages_edit_path"
           ],
           "blocking_findings": []
         },
@@ -1630,13 +1630,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             }
@@ -1654,12 +1654,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -1679,10 +1679,10 @@
       "capability_id": "TCG-N18",
       "capability": "Scheduled & Silent Send",
       "upstream_anchors": "`history/view/controls/history_view_send_button.cpp`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_server`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_server`",
       "ledger_shards": "`history.json`, `chat_helpers.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -1703,8 +1703,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_proto/src/api/api_sending.rs::ApiSending",
-            "crates/gpui_telegram_desktop/src/views/app_shell/shell_stage_actions.rs::handle_stage_pending_actions"
+            "crates/fabushi_proto/src/api/api_sending.rs::ApiSending",
+            "crates/fabushi_desktop/src/views/app_shell/shell_stage_actions.rs::handle_stage_pending_actions"
           ],
           "blocking_findings": []
         },
@@ -1713,19 +1713,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             }
@@ -1744,13 +1744,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/17-live-composer-roundtrip.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -1771,10 +1771,10 @@
       "capability_id": "TCG-N19",
       "capability": "Edit, Delete & Tombstones",
       "upstream_anchors": "`history/history_item.cpp`, `api/api_sending.cpp`",
-      "candidate_owners": "`gpui_telegram_proto`, `gpui_telegram_server`",
+      "candidate_owners": "`fabushi_proto`, `fabushi_server`",
       "ledger_shards": "`history.json`, `api.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -1795,8 +1795,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_proto/src/message/tombstone.rs::DeleteTombstone",
-            "crates/gpui_telegram_server/src/routes/sync_polls.rs::messages_delete_path"
+            "crates/fabushi_proto/src/message/tombstone.rs::DeleteTombstone",
+            "crates/fabushi_server/src/routes/sync_polls.rs::messages_delete_path"
           ],
           "blocking_findings": []
         },
@@ -1805,13 +1805,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
@@ -1842,13 +1842,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/17-live-composer-roundtrip.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -1869,10 +1869,10 @@
       "capability_id": "TCG-N20",
       "capability": "PTS Sequence Sync Engine",
       "upstream_anchors": "`api/api_updates.cpp`, `storage/storage_account.cpp`",
-      "candidate_owners": "`gpui_telegram_proto`, `gpui_telegram_server`",
+      "candidate_owners": "`fabushi_proto`, `fabushi_server`",
       "ledger_shards": "`api.json`, `storage.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -1893,8 +1893,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_proto/src/sync/pts.rs::PtsUpdate",
-            "crates/gpui_telegram_proto/src/ws/frames.rs::SendMessageRequest"
+            "crates/fabushi_proto/src/sync/pts.rs::PtsUpdate",
+            "crates/fabushi_proto/src/ws/frames.rs::SendMessageRequest"
           ],
           "blocking_findings": []
         },
@@ -1909,13 +1909,13 @@
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
@@ -1946,13 +1946,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/17-live-composer-roundtrip.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -1973,10 +1973,10 @@
       "capability_id": "TCG-N21",
       "capability": "Full-Text Search Engine",
       "upstream_anchors": "`storage/storage_databases.cpp`, `dialogs/`",
-      "candidate_owners": "`gpui_telegram_server`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_server`, `fabushi_desktop`",
       "ledger_shards": "`storage.json`, `dialogs.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -1997,8 +1997,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/search/tantivy_indexer.rs::TantivyIndexer",
-            "crates/gpui_telegram_server/src/routes/analytics_wallet.rs::search_unified"
+            "crates/fabushi_server/src/search/tantivy_indexer.rs::TantivyIndexer",
+            "crates/fabushi_server/src/routes/analytics_wallet.rs::search_unified"
           ],
           "blocking_findings": []
         },
@@ -2007,13 +2007,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -2044,13 +2044,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/11-modal-contacts.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 11-modal-contacts.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 11-modal-contacts.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -2071,10 +2071,10 @@
       "capability_id": "TCG-N22",
       "capability": "Shared Media Archive Tabs",
       "upstream_anchors": "`info/media/`, `overview/`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_client`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_client`",
       "ledger_shards": "`info.json`",
       "state": "requires_behavior_audit",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -2094,8 +2094,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/drawer/media/info_media_widget.rs::InfoMediaWidgetMedia",
-            "crates/gpui_telegram_desktop/src/views/context_inspector.rs::ContextInspector"
+            "crates/fabushi_desktop/src/views/drawer/media/info_media_widget.rs::InfoMediaWidgetMedia",
+            "crates/fabushi_desktop/src/views/context_inspector.rs::ContextInspector"
           ],
           "blocking_findings": []
         },
@@ -2104,19 +2104,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
+              "suite": "fabushi_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
               "passed": 173,
               "total": 173
             }
@@ -2134,7 +2134,7 @@
         "packaged_accepted": {
           "status": "unverified",
           "artifacts": [],
-          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/GPUI Telegram.app verification."
+          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/Fabushi.app verification."
         }
       },
       "historical_claims": {
@@ -2154,10 +2154,10 @@
       "capability_id": "TCG-N23",
       "capability": "Context Inspector Drawer",
       "upstream_anchors": "`info/`, `info/profile/`, `info/members/`",
-      "candidate_owners": "`gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_desktop`",
       "ledger_shards": "`info.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -2177,8 +2177,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/context_inspector.rs::ContextInspector",
-            "crates/gpui_telegram_desktop/src/views/app_shell/shell_stage_actions.rs::sync_selected_chat_inspector_and_stage"
+            "crates/fabushi_desktop/src/views/context_inspector.rs::ContextInspector",
+            "crates/fabushi_desktop/src/views/app_shell/shell_stage_actions.rs::sync_selected_chat_inspector_and_stage"
           ],
           "blocking_findings": []
         },
@@ -2187,19 +2187,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T195234",
-              "suite": "gpui_telegram_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
+              "suite": "fabushi_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
               "passed": 7,
               "total": 7
             }
@@ -2217,12 +2217,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/07-context-inspector.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -2242,10 +2242,10 @@
       "capability_id": "TCG-N24",
       "capability": "1-on-1 VoIP Audio/Video",
       "upstream_anchors": "`calls/`, `calls/ui/`, `calls/group/`",
-      "candidate_owners": "`gpui_telegram_webrtc`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_webrtc`, `fabushi_desktop`",
       "ledger_shards": "`calls.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -2265,9 +2265,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_webrtc/src/calls/engine.rs::WebRtcCallEngine",
-            "crates/gpui_telegram_server/src/webrtc/signaling_hub.rs::SignalingHub",
-            "crates/gpui_telegram_desktop/src/views/call_overlay.rs::CallOverlay"
+            "crates/fabushi_webrtc/src/calls/engine.rs::WebRtcCallEngine",
+            "crates/fabushi_server/src/webrtc/signaling_hub.rs::SignalingHub",
+            "crates/fabushi_desktop/src/views/call_overlay.rs::CallOverlay"
           ],
           "blocking_findings": []
         },
@@ -2276,19 +2276,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_agent+media+webrtc (31 binaries)",
+              "suite": "fabushi_agent+media+webrtc (31 binaries)",
               "passed": 298,
               "total": 298
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -2313,13 +2313,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/15-calls-workspace.png",
             "docs/verification/fusion-20261108/ui-evidence/07-context-inspector.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (15-calls-workspace.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (15-calls-workspace.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -2339,10 +2339,10 @@
       "capability_id": "TCG-N25",
       "capability": "Group Voice/Video Chats",
       "upstream_anchors": "`calls/group/`, `calls/group/ui/`",
-      "candidate_owners": "`gpui_telegram_webrtc`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_webrtc`, `fabushi_desktop`",
       "ledger_shards": "`calls.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -2362,8 +2362,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_webrtc/src/calls/group/calls_group_call.rs::CallState",
-            "crates/gpui_telegram_webrtc/src/sfu/bridge.rs::SfuBridge"
+            "crates/fabushi_webrtc/src/calls/group/calls_group_call.rs::CallState",
+            "crates/fabushi_webrtc/src/sfu/bridge.rs::SfuBridge"
           ],
           "blocking_findings": []
         },
@@ -2372,19 +2372,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_agent+media+webrtc (31 binaries)",
+              "suite": "fabushi_agent+media+webrtc (31 binaries)",
               "passed": 298,
               "total": 298
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -2403,13 +2403,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/15-calls-workspace.png",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (15-calls-workspace.png, 03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (15-calls-workspace.png, 03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -2429,10 +2429,10 @@
       "capability_id": "TCG-N26",
       "capability": "Low-Latency Screen Share",
       "upstream_anchors": "`calls/group/ui/desktop_capture_choose_source.cpp`",
-      "candidate_owners": "`gpui_telegram_webrtc`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_webrtc`, `fabushi_desktop`",
       "ledger_shards": "`calls.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -2452,8 +2452,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_webrtc/src/calls/group/ui/desktop_capture_choose_source.rs::DesktopCaptureChooseSourceGroupUi",
-            "crates/gpui_telegram_desktop/src/views/app_shell/shell_calls_rtc.rs::start_webrtc_call"
+            "crates/fabushi_webrtc/src/calls/group/ui/desktop_capture_choose_source.rs::DesktopCaptureChooseSourceGroupUi",
+            "crates/fabushi_desktop/src/views/app_shell/shell_calls_rtc.rs::start_webrtc_call"
           ],
           "blocking_findings": []
         },
@@ -2462,19 +2462,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_agent+media+webrtc (31 binaries)",
+              "suite": "fabushi_agent+media+webrtc (31 binaries)",
               "passed": 298,
               "total": 298
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             }
@@ -2492,12 +2492,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/15-calls-workspace.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (15-calls-workspace.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (15-calls-workspace.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -2517,10 +2517,10 @@
       "capability_id": "TCG-N27",
       "capability": "Inline Keyboards & Bots",
       "upstream_anchors": "`inline_bots/`, `boxes/compose_ai_box.cpp`",
-      "candidate_owners": "`gpui_telegram_proto`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_proto`, `fabushi_desktop`",
       "ledger_shards": "`inline_bots.json`, `boxes.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -2541,8 +2541,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_proto/src/message/inline_keyboard.rs::InlineKeyboardButton",
-            "crates/gpui_telegram_desktop/src/views/boxes/peers/add_bot_to_chat_box.rs::AddBotToChatBoxPeers"
+            "crates/fabushi_proto/src/message/inline_keyboard.rs::InlineKeyboardButton",
+            "crates/fabushi_desktop/src/views/boxes/peers/add_bot_to_chat_box.rs::AddBotToChatBoxPeers"
           ],
           "blocking_findings": []
         },
@@ -2551,13 +2551,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -2576,13 +2576,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/16-global-tasks-workspace.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 16-global-tasks-workspace.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 16-global-tasks-workspace.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -2603,10 +2603,10 @@
       "capability_id": "TCG-N28",
       "capability": "Mini Apps Sandboxed Frame",
       "upstream_anchors": "`boxes/url_auth_box_content.cpp`, `ui/`",
-      "candidate_owners": "`gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_desktop`",
       "ledger_shards": "`boxes.json`, `ui.json`, `payments.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -2628,8 +2628,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/iv/iv_viewer.rs::IvViewer",
-            "crates/gpui_telegram_core/src/core/sandbox.rs::Sandbox"
+            "crates/fabushi_desktop/src/views/iv/iv_viewer.rs::IvViewer",
+            "crates/fabushi_core/src/core/sandbox.rs::Sandbox"
           ],
           "blocking_findings": []
         },
@@ -2638,19 +2638,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             }
@@ -2669,13 +2669,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/16-global-tasks-workspace.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 16-global-tasks-workspace.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 16-global-tasks-workspace.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -2695,10 +2695,10 @@
       "capability_id": "TCG-N29",
       "capability": "Contacts & Address Book",
       "upstream_anchors": "`boxes/add_contact_box.cpp`, `data/`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_client`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_client`",
       "ledger_shards": "`boxes.json`, `data.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -2719,8 +2719,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/routes/users.rs::contacts_list_all",
-            "crates/gpui_telegram_desktop/src/views/boxes/add_contact_box.rs::AddContactBox"
+            "crates/fabushi_server/src/routes/users.rs::contacts_list_all",
+            "crates/fabushi_desktop/src/views/boxes/add_contact_box.rs::AddContactBox"
           ],
           "blocking_findings": []
         },
@@ -2729,19 +2729,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
+              "suite": "fabushi_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
               "passed": 173,
               "total": 173
             },
@@ -2766,13 +2766,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/11-modal-contacts.png",
             "docs/verification/fusion-20261108/ui-evidence/08-main-menu-drawer.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (11-modal-contacts.png, 08-main-menu-drawer.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (11-modal-contacts.png, 08-main-menu-drawer.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -2793,10 +2793,10 @@
       "capability_id": "TCG-N30",
       "capability": "User Profile & Presence",
       "upstream_anchors": "`profile/`, `info/profile/`, `data/`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_proto`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_proto`",
       "ledger_shards": "`info.json`, `data.json`",
       "state": "requires_behavior_audit",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -2817,8 +2817,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/routes/users.rs::get_me_profile",
-            "crates/gpui_telegram_desktop/src/views/settings/sections/settings_main.rs::SettingsMainSections"
+            "crates/fabushi_server/src/routes/users.rs::get_me_profile",
+            "crates/fabushi_desktop/src/views/settings/sections/settings_main.rs::SettingsMainSections"
           ],
           "blocking_findings": []
         },
@@ -2827,13 +2827,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -2859,7 +2859,7 @@
         "packaged_accepted": {
           "status": "unverified",
           "artifacts": [],
-          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/GPUI Telegram.app verification."
+          "notes": "file_mapped reconciled to verified against consolidated on-disk shards; packaged_accepted awaits M7 v2.2.0 packaged dist/Fabushi.app verification."
         }
       },
       "historical_claims": {
@@ -2880,10 +2880,10 @@
       "capability_id": "TCG-N31",
       "capability": "Chat Settings & Theme Engine",
       "upstream_anchors": "`settings/`, `window/themes/`",
-      "candidate_owners": "`gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_desktop`",
       "ledger_shards": "`settings.json`, `window.json`, `wallet.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -2905,9 +2905,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/theme/tdesktop_palette.rs::TdesktopThemePalette",
-            "crates/gpui_telegram_desktop/src/theme/assets.rs::TelegramAssetSource",
-            "crates/gpui_telegram_desktop/src/views/app_shell/shell_theme.rs::propagate_theme_and_locale"
+            "crates/fabushi_desktop/src/theme/tdesktop_palette.rs::TdesktopThemePalette",
+            "crates/fabushi_desktop/src/theme/assets.rs::FabushiAssetSource",
+            "crates/fabushi_desktop/src/views/app_shell/shell_theme.rs::propagate_theme_and_locale"
           ],
           "blocking_findings": []
         },
@@ -2916,19 +2916,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T195234",
-              "suite": "gpui_telegram_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
+              "suite": "fabushi_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
               "passed": 7,
               "total": 7
             }
@@ -2950,7 +2950,7 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
@@ -2959,7 +2959,7 @@
             "docs/verification/fusion-20261108/ui-evidence/06-theme-classic.png",
             "docs/verification/fusion-20261108/ui-evidence/13-settings-chat.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 04-theme-tinted.png, 05-theme-day.png, 06-theme-classic.png, 13-settings-chat.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 04-theme-tinted.png, 05-theme-day.png, 06-theme-classic.png, 13-settings-chat.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -2980,10 +2980,10 @@
       "capability_id": "TCG-N32",
       "capability": "System Notifications & Badges",
       "upstream_anchors": "`platform/mac/`, `data/notify/`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_client`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_client`",
       "ledger_shards": "`platform.json`, `data.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3004,8 +3004,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/platform/mac/notifications_manager_mac.rs::NotificationsManagerMacMac",
-            "crates/gpui_telegram_desktop/src/views/settings/sections/settings_notifications.rs::SettingsNotificationsSections"
+            "crates/fabushi_desktop/src/platform/mac/notifications_manager_mac.rs::NotificationsManagerMacMac",
+            "crates/fabushi_desktop/src/views/settings/sections/settings_notifications.rs::SettingsNotificationsSections"
           ],
           "blocking_findings": []
         },
@@ -3014,13 +3014,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -3039,13 +3039,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -3066,10 +3066,10 @@
       "capability_id": "TCG-N33",
       "capability": "Privacy & Security Controls",
       "upstream_anchors": "`settings/sections/settings_privacy_controllers.cpp`",
-      "candidate_owners": "`gpui_telegram_server`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_server`, `fabushi_desktop`",
       "ledger_shards": "`settings.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3089,8 +3089,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/settings/sections/settings_privacy_security.rs::SettingsPrivacySecuritySections",
-            "crates/gpui_telegram_desktop/src/views/settings/privacy_settings.rs::PrivacySettingsView"
+            "crates/fabushi_desktop/src/views/settings/sections/settings_privacy_security.rs::SettingsPrivacySecuritySections",
+            "crates/fabushi_desktop/src/views/settings/privacy_settings.rs::PrivacySettingsView"
           ],
           "blocking_findings": []
         },
@@ -3099,13 +3099,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             }
@@ -3124,13 +3124,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/14-settings-privacy.png",
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (14-settings-privacy.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (14-settings-privacy.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -3150,10 +3150,10 @@
       "capability_id": "TCG-N34",
       "capability": "Storage & Cache Management",
       "upstream_anchors": "`settings/sections/settings_local_storage.cpp`",
-      "candidate_owners": "`gpui_telegram_client`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_client`, `fabushi_desktop`",
       "ledger_shards": "`settings.json`, `storage.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3174,8 +3174,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_client/src/cache/sqlite_cache.rs::SqliteClientCache",
-            "crates/gpui_telegram_desktop/src/views/settings/sections/settings_local_storage.rs::SettingsLocalStorageSections"
+            "crates/fabushi_client/src/cache/sqlite_cache.rs::SqliteClientCache",
+            "crates/fabushi_desktop/src/views/settings/sections/settings_local_storage.rs::SettingsLocalStorageSections"
           ],
           "blocking_findings": []
         },
@@ -3184,19 +3184,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
+              "suite": "fabushi_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
               "passed": 173,
               "total": 173
             },
             {
               "run_id": "20261114T195234",
-              "suite": "gpui_telegram_client --lib",
+              "suite": "fabushi_client --lib",
               "passed": 11,
               "total": 11
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -3214,12 +3214,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -3240,10 +3240,10 @@
       "capability_id": "TCG-N35",
       "capability": "Proxy & Network Diagnostics",
       "upstream_anchors": "`boxes/connection_box.cpp`, `mtproto/`",
-      "candidate_owners": "`gpui_telegram_client`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_client`, `fabushi_desktop`",
       "ledger_shards": "`boxes.json`, `mtproto.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3264,8 +3264,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_core/src/core/core_settings_proxy.rs::ProxyEntry",
-            "crates/gpui_telegram_desktop/src/views/boxes/connection_box.rs::ConnectionBox"
+            "crates/fabushi_core/src/core/core_settings_proxy.rs::ProxyEntry",
+            "crates/fabushi_desktop/src/views/boxes/connection_box.rs::ConnectionBox"
           ],
           "blocking_findings": []
         },
@@ -3274,13 +3274,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -3305,13 +3305,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/01-login-night-zh.png",
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (01-login-night-zh.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (01-login-night-zh.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -3332,10 +3332,10 @@
       "capability_id": "TCG-N36",
       "capability": "Draft Sync & Realtime Preview",
       "upstream_anchors": "`dialogs/ui/dialogs_layout.cpp`, `data/`",
-      "candidate_owners": "`gpui_telegram_client`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_client`, `fabushi_desktop`",
       "ledger_shards": "`dialogs.json`, `data.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3356,8 +3356,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_client/src/client_messaging.rs::send_ws_typing",
-            "crates/gpui_telegram_desktop/src/views/shell.rs::AppShell"
+            "crates/fabushi_client/src/client_messaging.rs::send_ws_typing",
+            "crates/fabushi_desktop/src/views/shell.rs::AppShell"
           ],
           "blocking_findings": []
         },
@@ -3366,13 +3366,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
+              "suite": "fabushi_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
               "passed": 173,
               "total": 173
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -3397,13 +3397,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/17-live-composer-roundtrip.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -3424,10 +3424,10 @@
       "capability_id": "TCG-N37",
       "capability": "Archive & Custom Filter Tabs",
       "upstream_anchors": "`dialogs/`, `boxes/filters/`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_client`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_client`",
       "ledger_shards": "`dialogs.json`, `boxes.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3448,9 +3448,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_proto/src/api/api_chat_filters.rs::ApiChatFilters",
-            "crates/gpui_telegram_desktop/src/views/settings/sections/settings_folders.rs::SettingsFoldersSections",
-            "crates/gpui_telegram_desktop/src/views/boxes/filters/edit_filter_box.rs::EditFilterBox"
+            "crates/fabushi_proto/src/api/api_chat_filters.rs::ApiChatFilters",
+            "crates/fabushi_desktop/src/views/settings/sections/settings_folders.rs::SettingsFoldersSections",
+            "crates/fabushi_desktop/src/views/boxes/filters/edit_filter_box.rs::EditFilterBox"
           ],
           "blocking_findings": []
         },
@@ -3459,19 +3459,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             }
@@ -3490,13 +3490,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -3517,10 +3517,10 @@
       "capability_id": "TCG-N38",
       "capability": "Stories Top Strip & Viewer",
       "upstream_anchors": "`media/stories/`, `data/data_stories.cpp`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_media`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_media`",
       "ledger_shards": "`media.json`, `data.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3541,8 +3541,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/routes/social.rs::stories_list",
-            "crates/gpui_telegram_desktop/src/views/sidebar/ui/dialogs_stories_list.rs::StoryElement"
+            "crates/fabushi_server/src/routes/social.rs::stories_list",
+            "crates/fabushi_desktop/src/views/sidebar/ui/dialogs_stories_list.rs::StoryElement"
           ],
           "blocking_findings": []
         },
@@ -3551,13 +3551,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -3582,13 +3582,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/08-main-menu-drawer.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 08-main-menu-drawer.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 08-main-menu-drawer.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -3609,10 +3609,10 @@
       "capability_id": "TCG-N39",
       "capability": "Secret Chats & E2EE Ratchet",
       "upstream_anchors": "`storage/details/storage_file_utilities.cpp`",
-      "candidate_owners": "`gpui_telegram_core`, `gpui_telegram_proto`",
+      "candidate_owners": "`fabushi_core`, `fabushi_proto`",
       "ledger_shards": "`storage.json`, `core.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3633,8 +3633,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_core/src/core/tde2e_api.rs::Tde2ePublicKey",
-            "crates/gpui_telegram_core/src/core/tde2e_integration.rs::Tde2eIntegration"
+            "crates/fabushi_core/src/core/tde2e_api.rs::Tde2ePublicKey",
+            "crates/fabushi_core/src/core/tde2e_integration.rs::Tde2eIntegration"
           ],
           "blocking_findings": []
         },
@@ -3643,13 +3643,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -3668,13 +3668,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/14-settings-privacy.png",
             "docs/verification/fusion-20261108/ui-evidence/07-context-inspector.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (14-settings-privacy.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (14-settings-privacy.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -3695,10 +3695,10 @@
       "capability_id": "TCG-N40",
       "capability": "Self-Destruct Timers (TTL)",
       "upstream_anchors": "`ui/controls/ttl_media.style`, `history/`",
-      "candidate_owners": "`gpui_telegram_core`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_core`, `fabushi_desktop`",
       "ledger_shards": "`ui.json`, `history.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3719,8 +3719,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_proto/src/api/api_self_destruct.rs::ApiSelfDestruct",
-            "crates/gpui_telegram_desktop/src/views/settings/sections/settings_global_ttl.rs::SettingsGlobalTtlSections"
+            "crates/fabushi_proto/src/api/api_self_destruct.rs::ApiSelfDestruct",
+            "crates/fabushi_desktop/src/views/settings/sections/settings_global_ttl.rs::SettingsGlobalTtlSections"
           ],
           "blocking_findings": []
         },
@@ -3729,13 +3729,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -3753,12 +3753,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/14-settings-privacy.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (14-settings-privacy.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (14-settings-privacy.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -3779,10 +3779,10 @@
       "capability_id": "TCG-N41",
       "capability": "Location & Live Location",
       "upstream_anchors": "`ui/controls/location_picker.style`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_proto`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_proto`",
       "ledger_shards": "`ui.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3802,8 +3802,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_core/src/core/current_geo_location.rs::CurrentGeoLocation",
-            "crates/gpui_telegram_desktop/src/views/stage/view/media/history_view_location.rs::HistoryViewLocationViewMedia"
+            "crates/fabushi_core/src/core/current_geo_location.rs::CurrentGeoLocation",
+            "crates/fabushi_desktop/src/views/stage/view/media/history_view_location.rs::HistoryViewLocationViewMedia"
           ],
           "blocking_findings": []
         },
@@ -3812,13 +3812,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -3836,12 +3836,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -3861,10 +3861,10 @@
       "capability_id": "TCG-N42",
       "capability": "Web Link Previews (OpenGraph)",
       "upstream_anchors": "`history/view/history_view_webpage.cpp`",
-      "candidate_owners": "`gpui_telegram_server`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_server`, `fabushi_desktop`",
       "ledger_shards": "`history.json`, `iv.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3885,8 +3885,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/stage/media/web_page.rs::WebPageType",
-            "crates/gpui_telegram_server/src/routes/messages.rs::messages_send_clean"
+            "crates/fabushi_desktop/src/views/stage/media/web_page.rs::WebPageType",
+            "crates/fabushi_server/src/routes/messages.rs::messages_send_clean"
           ],
           "blocking_findings": []
         },
@@ -3895,13 +3895,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             }
@@ -3919,12 +3919,12 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -3944,10 +3944,10 @@
       "capability_id": "TCG-N43",
       "capability": "Export Chat History (JSON)",
       "upstream_anchors": "`export/`, `export/view/`, `export/output/`",
-      "candidate_owners": "`gpui_telegram_client`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_client`, `fabushi_desktop`",
       "ledger_shards": "`export.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -3967,8 +3967,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/routes/analytics_wallet.rs::chat_export",
-            "crates/gpui_telegram_desktop/src/theme/export/export_style.rs::ExportViewStyleSheet"
+            "crates/fabushi_server/src/routes/analytics_wallet.rs::chat_export",
+            "crates/fabushi_desktop/src/theme/export/export_style.rs::ExportViewStyleSheet"
           ],
           "blocking_findings": []
         },
@@ -3977,13 +3977,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -4008,13 +4008,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/07-context-inspector.png",
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (07-context-inspector.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (07-context-inspector.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -4034,10 +4034,10 @@
       "capability_id": "TCG-N44",
       "capability": "Language & Localization",
       "upstream_anchors": "`lang/`, `lang/lang_keys.h`",
-      "candidate_owners": "`gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_desktop`",
       "ledger_shards": "`lang.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -4057,8 +4057,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/i18n/lang_pack.rs::tr_str",
-            "crates/gpui_telegram_desktop/src/views/boxes/language_box.rs::LanguageBox"
+            "crates/fabushi_desktop/src/i18n/lang_pack.rs::tr_str",
+            "crates/fabushi_desktop/src/views/boxes/language_box.rs::LanguageBox"
           ],
           "blocking_findings": []
         },
@@ -4067,13 +4067,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -4093,14 +4093,14 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/01-login-night-zh.png",
             "docs/verification/fusion-20261108/ui-evidence/02-login-day-en.png",
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (01-login-night-zh.png, 02-login-day-en.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (01-login-night-zh.png, 02-login-day-en.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -4118,12 +4118,12 @@
     },
     {
       "capability_id": "TCG-N45",
-      "capability": "Telegram Keybindings",
+      "capability": "Fabushi Keybindings",
       "upstream_anchors": "`settings/settings_key_navigation.cpp`",
-      "candidate_owners": "`gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_desktop`",
       "ledger_shards": "`settings.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -4143,8 +4143,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_core/src/core/shortcuts.rs::Shortcuts",
-            "crates/gpui_telegram_desktop/src/views/settings/sections/settings_shortcuts.rs::SettingsShortcutsSections"
+            "crates/fabushi_core/src/core/shortcuts.rs::Shortcuts",
+            "crates/fabushi_desktop/src/views/settings/sections/settings_shortcuts.rs::SettingsShortcutsSections"
           ],
           "blocking_findings": []
         },
@@ -4153,13 +4153,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -4181,7 +4181,7 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/02-login-day-en.png",
@@ -4190,7 +4190,7 @@
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png",
             "docs/verification/fusion-20261108/ui-evidence/17-live-composer-roundtrip.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (02-login-day-en.png, 07-context-inspector.png, 08-main-menu-drawer.png, 12-settings-main.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (02-login-day-en.png, 07-context-inspector.png, 08-main-menu-drawer.png, 12-settings-main.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -4210,10 +4210,10 @@
       "capability_id": "TCG-N46",
       "capability": "Custom Window Frame (Metal)",
       "upstream_anchors": "`window/window_main_menu.cpp`, `platform/mac/`",
-      "candidate_owners": "`gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_desktop`",
       "ledger_shards": "`window.json`, `platform.json`, `main.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -4235,8 +4235,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/app_shell/window_controller.rs::WindowController",
-            "crates/gpui_telegram_desktop/src/window/mod.rs::WindowSubsystemRuntime"
+            "crates/fabushi_desktop/src/views/app_shell/window_controller.rs::WindowController",
+            "crates/fabushi_desktop/src/window/mod.rs::WindowSubsystemRuntime"
           ],
           "blocking_findings": []
         },
@@ -4245,19 +4245,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T195234",
-              "suite": "gpui_telegram_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
+              "suite": "fabushi_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
               "passed": 7,
               "total": 7
             }
@@ -4279,7 +4279,7 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/01-login-night-zh.png",
@@ -4288,7 +4288,7 @@
             "docs/verification/fusion-20261108/ui-evidence/05-theme-day.png",
             "docs/verification/fusion-20261108/ui-evidence/06-theme-classic.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (01-login-night-zh.png, 03-workspace-night.png, 04-theme-tinted.png, 05-theme-day.png, 06-theme-classic.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (01-login-night-zh.png, 03-workspace-night.png, 04-theme-tinted.png, 05-theme-day.png, 06-theme-classic.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -4309,10 +4309,10 @@
       "capability_id": "TCG-N47",
       "capability": "Drag-and-Drop & Clipboard",
       "upstream_anchors": "`boxes/send_files_box.cpp`, `window/`",
-      "candidate_owners": "`gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_desktop`",
       "ledger_shards": "`boxes.json`, `window.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -4333,9 +4333,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/app_shell/window_text_drop.rs::WindowTextDrop",
-            "crates/gpui_telegram_desktop/src/views/stage/history_drag_area.rs::HistoryDragArea",
-            "crates/gpui_telegram_desktop/src/views/iv/editor/iv_editor_clipboard.rs::ClipboardBlockData"
+            "crates/fabushi_desktop/src/views/app_shell/window_text_drop.rs::WindowTextDrop",
+            "crates/fabushi_desktop/src/views/stage/history_drag_area.rs::HistoryDragArea",
+            "crates/fabushi_desktop/src/views/iv/editor/iv_editor_clipboard.rs::ClipboardBlockData"
           ],
           "blocking_findings": []
         },
@@ -4344,13 +4344,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -4369,13 +4369,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/17-live-composer-roundtrip.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -4396,10 +4396,10 @@
       "capability_id": "TCG-N48",
       "capability": "Auto-Download Policy Rules",
       "upstream_anchors": "`settings/sections/settings_data_and_storage.cpp`",
-      "candidate_owners": "`gpui_telegram_client`",
+      "candidate_owners": "`fabushi_client`",
       "ledger_shards": "`settings.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -4419,8 +4419,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/boxes/auto_download_box.rs::AutoDownloadSource",
-            "crates/gpui_telegram_client/src/net/http_client.rs::HttpClientError"
+            "crates/fabushi_desktop/src/views/boxes/auto_download_box.rs::AutoDownloadSource",
+            "crates/fabushi_client/src/net/http_client.rs::HttpClientError"
           ],
           "blocking_findings": []
         },
@@ -4429,13 +4429,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
+              "suite": "fabushi_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
               "passed": 173,
               "total": 173
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             }
@@ -4454,13 +4454,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png",
             "docs/verification/fusion-20261108/ui-evidence/13-settings-chat.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (12-settings-main.png, 13-settings-chat.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (12-settings-main.png, 13-settings-chat.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -4480,10 +4480,10 @@
       "capability_id": "TCG-N49",
       "capability": "Multi-Account Switching",
       "upstream_anchors": "`window/window_main_menu.cpp`, `core/`",
-      "candidate_owners": "`gpui_telegram_desktop`, `gpui_telegram_client`",
+      "candidate_owners": "`fabushi_desktop`, `fabushi_client`",
       "ledger_shards": "`window.json`, `core.json`, `main.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -4505,8 +4505,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_desktop/src/views/main_menu_drawer.rs::MainMenuDrawer",
-            "crates/gpui_telegram_desktop/src/views/app_shell/shell_modals.rs::handle_main_menu_command"
+            "crates/fabushi_desktop/src/views/main_menu_drawer.rs::MainMenuDrawer",
+            "crates/fabushi_desktop/src/views/app_shell/shell_modals.rs::handle_main_menu_command"
           ],
           "blocking_findings": []
         },
@@ -4515,19 +4515,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --lib",
+              "suite": "fabushi_desktop --lib",
               "passed": 164,
               "total": 164
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T195234",
-              "suite": "gpui_telegram_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
+              "suite": "fabushi_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
               "passed": 7,
               "total": 7
             }
@@ -4546,13 +4546,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/08-main-menu-drawer.png",
             "docs/verification/fusion-20261108/ui-evidence/12-settings-main.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (08-main-menu-drawer.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (08-main-menu-drawer.png, 12-settings-main.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -4573,10 +4573,10 @@
       "capability_id": "TCG-N50",
       "capability": "Account Scope Generation Fencing",
       "upstream_anchors": "`data/data_session.cpp`, `core/`",
-      "candidate_owners": "`gpui_telegram_core`, `gpui_telegram_client`",
+      "candidate_owners": "`fabushi_core`, `fabushi_client`",
       "ledger_shards": "`data.json`, `core.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -4597,8 +4597,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_core/src/auth/generation_fence.rs::GenerationFence",
-            "crates/gpui_telegram_desktop/src/views/app_shell/shell_truth.rs::SessionRequestFence"
+            "crates/fabushi_core/src/auth/generation_fence.rs::GenerationFence",
+            "crates/fabushi_desktop/src/views/app_shell/shell_truth.rs::SessionRequestFence"
           ],
           "blocking_findings": []
         },
@@ -4607,25 +4607,25 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T195234",
-              "suite": "gpui_telegram_client --lib",
+              "suite": "fabushi_client --lib",
               "passed": 11,
               "total": 11
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T195234",
-              "suite": "gpui_telegram_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
+              "suite": "fabushi_test_harness (incl. tier3_headless_gpui_tests & tier4_e2e_telegram_tests)",
               "passed": 7,
               "total": 7
             }
@@ -4645,14 +4645,14 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/01-login-night-zh.png",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/17-live-composer-roundtrip.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (01-login-night-zh.png, 03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (01-login-night-zh.png, 03-workspace-night.png, 17-live-composer-roundtrip.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -4673,10 +4673,10 @@
       "capability_id": "TCG-N51",
       "capability": "Chunked Media Upload Pipeline",
       "upstream_anchors": "`storage/file_upload.cpp`",
-      "candidate_owners": "`gpui_telegram_media`, `gpui_telegram_server`",
+      "candidate_owners": "`fabushi_media`, `fabushi_server`",
       "ledger_shards": "`storage.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -4696,8 +4696,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_media/src/chunked_upload.rs::recommend_part_size",
-            "crates/gpui_telegram_server/src/routes/media.rs::media_upload_init_clean"
+            "crates/fabushi_media/src/chunked_upload.rs::recommend_part_size",
+            "crates/fabushi_server/src/routes/media.rs::media_upload_init_clean"
           ],
           "blocking_findings": []
         },
@@ -4706,13 +4706,13 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_agent+media+webrtc (31 binaries)",
+              "suite": "fabushi_agent+media+webrtc (31 binaries)",
               "passed": 298,
               "total": 298
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
@@ -4737,13 +4737,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/07-context-inspector.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 07-context-inspector.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -4763,10 +4763,10 @@
       "capability_id": "TCG-N52",
       "capability": "Range-Request Media Stream",
       "upstream_anchors": "`data/data_streaming.cpp`",
-      "candidate_owners": "`gpui_telegram_server`, `gpui_telegram_media`",
+      "candidate_owners": "`fabushi_server`, `fabushi_media`",
       "ledger_shards": "`data.json`, `media.json`",
       "state": "accepted",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "upstream_tdesktop",
         "revision": "f985723b552b30fe1c17d377d57f44e61a15a8c4",
@@ -4787,8 +4787,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_server/src/media/streaming.rs::stream_cas_file",
-            "crates/gpui_telegram_client/src/client_features.rs::download_media_range"
+            "crates/fabushi_server/src/media/streaming.rs::stream_cas_file",
+            "crates/fabushi_client/src/client_features.rs::download_media_range"
           ],
           "blocking_findings": []
         },
@@ -4797,19 +4797,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_agent+media+webrtc (31 binaries)",
+              "suite": "fabushi_agent+media+webrtc (31 binaries)",
               "passed": 298,
               "total": 298
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
+              "suite": "fabushi_client --lib --tests (--skip test_live_cloud_, 19 binaries)",
               "passed": 173,
               "total": 173
             },
@@ -4834,13 +4834,13 @@
         "packaged_accepted": {
           "status": "verified",
           "artifacts": [
-            "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+            "dist/Fabushi.app/Contents/MacOS/fabushi_desktop",
             "scripts/package_release.py",
             "scripts/capture_live_ui_evidence.py",
             "docs/verification/fusion-20261108/ui-evidence/03-workspace-night.png",
             "docs/verification/fusion-20261108/ui-evidence/15-calls-workspace.png"
           ],
-          "notes": "Verified against packaged dist/GPUI Telegram.app v1.0.0 (03-workspace-night.png, 15-calls-workspace.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
+          "notes": "Verified against packaged dist/Fabushi.app v1.0.0 (03-workspace-night.png, 15-calls-workspace.png) + Cloud server http://34.46.77.133:8080 with single-bubble composer roundtrip and clean process/temp cleanup."
         }
       },
       "historical_claims": {
@@ -4861,10 +4861,10 @@
       "capability_id": "CAP-01",
       "capability": "AI Multi-Agent ACP Runner",
       "upstream_anchors": "`source/host` (ACP runner, thinking loop)",
-      "candidate_owners": "`gpui_telegram_agent`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_agent`, `fabushi_desktop`",
       "ledger_shards": "`inherited_host.json`",
       "state": "requires_behavior_audit",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "inherited_fabushi",
         "revision": "fabushi-unified-design-20261105",
@@ -4884,8 +4884,8 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_agent/src/acp/runner.rs::AcpRunner",
-            "crates/gpui_telegram_desktop/src/views/conversation_stage.rs::ConversationStage"
+            "crates/fabushi_agent/src/acp/runner.rs::AcpRunner",
+            "crates/fabushi_desktop/src/views/conversation_stage.rs::ConversationStage"
           ],
           "blocking_findings": []
         },
@@ -4894,7 +4894,7 @@
           "verified_runs": [
             {
               "run_id": "20261114T193741",
-              "suite": "gpui_telegram_agent (all 6 targets)",
+              "suite": "fabushi_agent (all 6 targets)",
               "passed": 43,
               "total": 43
             },
@@ -4963,10 +4963,10 @@
       "capability_id": "CAP-02",
       "capability": "Global Task Center & Cron FSM",
       "upstream_anchors": "`source/host` (7-state task FSM, 5-field cron)",
-      "candidate_owners": "`gpui_telegram_agent`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_agent`, `fabushi_desktop`",
       "ledger_shards": "`inherited_host.json`",
       "state": "requires_behavior_audit",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "inherited_fabushi",
         "revision": "fabushi-unified-design-20261105",
@@ -4986,9 +4986,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_agent/src/tasks/fsm.rs::TaskFsm",
-            "crates/gpui_telegram_desktop/src/views/global_tasks_workspace.rs::GlobalTasksWorkspace",
-            "crates/gpui_telegram_server/src/routes/acp.rs::tasks_list"
+            "crates/fabushi_agent/src/tasks/fsm.rs::TaskFsm",
+            "crates/fabushi_desktop/src/views/global_tasks_workspace.rs::GlobalTasksWorkspace",
+            "crates/fabushi_server/src/routes/acp.rs::tasks_list"
           ],
           "blocking_findings": []
         },
@@ -4997,19 +4997,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T193741",
-              "suite": "gpui_telegram_agent (all 6 targets)",
+              "suite": "fabushi_agent (all 6 targets)",
               "passed": 43,
               "total": 43
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -5053,10 +5053,10 @@
       "capability_id": "CAP-03",
       "capability": "MCP & Plugin Tools Ecosystem",
       "upstream_anchors": "`source/host` (Stdio/SSE MCP, PermissionDock)",
-      "candidate_owners": "`gpui_telegram_agent`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_agent`, `fabushi_desktop`",
       "ledger_shards": "`inherited_host.json`",
       "state": "requires_behavior_audit",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "inherited_fabushi",
         "revision": "fabushi-unified-design-20261105",
@@ -5076,9 +5076,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_agent/src/mcp/registry.rs::McpRegistry",
-            "crates/gpui_telegram_desktop/src/views/global_tasks_workspace.rs::McpServerEntry",
-            "crates/gpui_telegram_server/src/routes/acp.rs::mcp_servers_list"
+            "crates/fabushi_agent/src/mcp/registry.rs::McpRegistry",
+            "crates/fabushi_desktop/src/views/global_tasks_workspace.rs::McpServerEntry",
+            "crates/fabushi_server/src/routes/acp.rs::mcp_servers_list"
           ],
           "blocking_findings": []
         },
@@ -5087,19 +5087,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T193741",
-              "suite": "gpui_telegram_agent (all 6 targets)",
+              "suite": "fabushi_agent (all 6 targets)",
               "passed": 43,
               "total": 43
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -5144,10 +5144,10 @@
       "capability_id": "CAP-04",
       "capability": "Remote Computer Control (CUA)",
       "upstream_anchors": "`source/node-agent-coordinator` (VNC frame stream)",
-      "candidate_owners": "`gpui_telegram_agent`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_agent`, `fabushi_desktop`",
       "ledger_shards": "`inherited_node.json`",
       "state": "requires_behavior_audit",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "inherited_fabushi",
         "revision": "fabushi-unified-design-20261105",
@@ -5167,9 +5167,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_agent/src/computer/cua_executor.rs::CuaExecutor",
-            "crates/gpui_telegram_desktop/src/views/computer_workbench.rs::ComputerWorkbench",
-            "crates/gpui_telegram_server/src/routes/acp.rs::computer_lease_acquire"
+            "crates/fabushi_agent/src/computer/cua_executor.rs::CuaExecutor",
+            "crates/fabushi_desktop/src/views/computer_workbench.rs::ComputerWorkbench",
+            "crates/fabushi_server/src/routes/acp.rs::computer_lease_acquire"
           ],
           "blocking_findings": []
         },
@@ -5178,19 +5178,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T193741",
-              "suite": "gpui_telegram_agent (all 6 targets)",
+              "suite": "fabushi_agent (all 6 targets)",
               "passed": 43,
               "total": 43
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -5235,10 +5235,10 @@
       "capability_id": "CAP-05",
       "capability": "Full-Duplex Talk Mode & Energy",
       "upstream_anchors": "`source/host` (realtime audio VAD, barge-in)",
-      "candidate_owners": "`gpui_telegram_media`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_media`, `fabushi_desktop`",
       "ledger_shards": "`inherited_host.json`",
       "state": "requires_behavior_audit",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "inherited_fabushi",
         "revision": "fabushi-unified-design-20261105",
@@ -5258,9 +5258,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_agent/src/talk/coordinator.rs::TalkCoordinator",
-            "crates/gpui_telegram_desktop/src/views/call_overlay.rs::CallOverlay",
-            "crates/gpui_telegram_webrtc/src/calls/engine.rs::AudioLevelMeter"
+            "crates/fabushi_agent/src/talk/coordinator.rs::TalkCoordinator",
+            "crates/fabushi_desktop/src/views/call_overlay.rs::CallOverlay",
+            "crates/fabushi_webrtc/src/calls/engine.rs::AudioLevelMeter"
           ],
           "blocking_findings": []
         },
@@ -5269,19 +5269,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T193741",
-              "suite": "gpui_telegram_agent (all 6 targets)",
+              "suite": "fabushi_agent (all 6 targets)",
               "passed": 43,
               "total": 43
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_agent+media+webrtc (31 binaries)",
+              "suite": "fabushi_agent+media+webrtc (31 binaries)",
               "passed": 298,
               "total": 298
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
@@ -5326,10 +5326,10 @@
       "capability_id": "CAP-06",
       "capability": "A2UI Declarative Cards",
       "upstream_anchors": "`native/mahayana-messaging` (rich cards)",
-      "candidate_owners": "`gpui_telegram_proto`, `gpui_telegram_desktop`",
+      "candidate_owners": "`fabushi_proto`, `fabushi_desktop`",
       "ledger_shards": "`inherited_messaging.json`",
       "state": "requires_behavior_audit",
-      "scope_source": "docs/specs/01-telegram-1to1-feature-inventory.md",
+      "scope_source": "docs/specs/01-fabushi-1to1-feature-inventory.md",
       "source_oracle": {
         "kind": "inherited_fabushi",
         "revision": "fabushi-unified-design-20261105",
@@ -5349,9 +5349,9 @@
         "entrypoint_reachable": {
           "status": "verified",
           "verified_entrypoints": [
-            "crates/gpui_telegram_proto/src/cards/poll.rs::PollCard",
-            "crates/gpui_telegram_proto/src/cards/todo.rs::TodoCard",
-            "crates/gpui_telegram_desktop/src/views/conversation_stage.rs::ConversationStage"
+            "crates/fabushi_proto/src/cards/poll.rs::PollCard",
+            "crates/fabushi_proto/src/cards/todo.rs::TodoCard",
+            "crates/fabushi_desktop/src/views/conversation_stage.rs::ConversationStage"
           ],
           "blocking_findings": []
         },
@@ -5360,19 +5360,19 @@
           "verified_runs": [
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_core+proto+server (42 binaries)",
+              "suite": "fabushi_core+proto+server (42 binaries)",
               "passed": 272,
               "total": 272
             },
             {
               "run_id": "20261114T174551",
-              "suite": "gpui_telegram_desktop --tests (--skip live_cloud, 74 binaries)",
+              "suite": "fabushi_desktop --tests (--skip live_cloud, 74 binaries)",
               "passed": 742,
               "total": 742
             },
             {
               "run_id": "20261114T191201",
-              "suite": "gpui_telegram_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
+              "suite": "fabushi_server --tests (19 targets incl. server_routes_auth_tests 18/18, search_media_webrtc_tests 17/17)",
               "passed": 117,
               "total": 117
             }

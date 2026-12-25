@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: gpui-telegram-warm-release-cache-${{ github.ref }}
+  group: fabushi-warm-release-cache-${{ github.ref }}
   cancel-in-progress: true
 
 env:

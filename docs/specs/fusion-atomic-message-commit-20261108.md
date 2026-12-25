@@ -1,6 +1,6 @@
 # FUS-S002: atomic durable message commit
 
-Status: authorized, pending implementation and acceptance. Full Telegram/Fabushi scope remains unchanged.
+Status: authorized, pending implementation and acceptance. Full Fabushi/Fabushi scope remains unchanged.
 
 ## Evidence and goal
 
@@ -8,7 +8,7 @@ Status: authorized, pending implementation and acceptance. Full Telegram/Fabushi
 
 ## Exclusive worker boundary
 
-Modify only `crates/gpui_telegram_server/src/messaging/pipeline.rs`, `crates/gpui_telegram_server/src/sync/pts_engine.rs`, and new `crates/gpui_telegram_server/tests/fusion_atomic_message_commit.rs`. No db/mod.rs, schema, server.rs, manifests or other tests (another worker owns chat routes). Reuse ServerDatabase.pool transaction and current SQL tables. A transaction-aware helper in PtsEngine is allowed; preserve existing public advance_pts behavior and signatures. No parallel store/new schema or broad refactor.
+Modify only `crates/fabushi_server/src/messaging/pipeline.rs`, `crates/fabushi_server/src/sync/pts_engine.rs`, and new `crates/fabushi_server/tests/fusion_atomic_message_commit.rs`. No db/mod.rs, schema, server.rs, manifests or other tests (another worker owns chat routes). Reuse ServerDatabase.pool transaction and current SQL tables. A transaction-aware helper in PtsEngine is allowed; preserve existing public advance_pts behavior and signatures. No parallel store/new schema or broad refactor.
 
 ## Required invariants
 

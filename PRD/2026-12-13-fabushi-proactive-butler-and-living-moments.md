@@ -87,6 +87,6 @@ Registered 5 tools under scene `"proactive_butler"` in `FabushiToolCatalog`:
 ## 4. Verification & Integration Contract
 
 - **Downstream Integration Points**:
-  - **Layer 2 (`gpui_telegram_agent`)**: Implement `ProactiveProbeBackend` & `ProactiveTurnExecutor` over `HermesEngine`/`WatchRuntime`/`ProviderRouter`; inject `build_butler_system_prompt_hint(bot_id)` into system prompt; forward `WorkflowEventSink` → `ingest_workflow_event`.
-  - **Layer 3 (`gpui_telegram_server` & `gpui_telegram_desktop` & `gpui_telegram_cli`)**: Mount one `FabushiProactiveService` on `FabushiLocalHarness` and per-user `FabushiHarnessService`; expose `/api/v1/fabushi/proactive/*`; subscribe at login to `ProactiveEvent` + `FeedEvent`.
+  - **Layer 2 (`fabushi_agent`)**: Implement `ProactiveProbeBackend` & `ProactiveTurnExecutor` over `HermesEngine`/`WatchRuntime`/`ProviderRouter`; inject `build_butler_system_prompt_hint(bot_id)` into system prompt; forward `WorkflowEventSink` → `ingest_workflow_event`.
+  - **Layer 3 (`fabushi_server` & `fabushi_desktop` & `fabushi_cli`)**: Mount one `FabushiProactiveService` on `FabushiLocalHarness` and per-user `FabushiHarnessService`; expose `/api/v1/fabushi/proactive/*`; subscribe at login to `ProactiveEvent` + `FeedEvent`.
 - **Guardrails**: All new/edited files verified strictly `<= 800` lines (H1), zero `#![allow(dead_code)]`/`#![allow(unused)]`/`simulate_*` in production code (R1/H2), and full unit/integration test coverage in `proactive/tests.rs`.

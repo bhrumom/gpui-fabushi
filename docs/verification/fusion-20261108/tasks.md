@@ -17,7 +17,7 @@ Implementation dispatch requires a focused behavior spec and non-overlapping wri
 
 D001–D004 are now dispatched to separate Argon conversations (see `runs.json`); S001 is dispatched against `docs/specs/fusion-durable-chat-routes-20261108.md`. None is accepted yet. H001 cleanup scope fix has four passing isolated Python dispatch tests; it does not establish the wider cleanup implementation is safe or complete.
 
-The scope inventory `capability-coverage.json` retains all 52 Telegram and six existing aggregate capability domains from Spec 01. Each is pending a behavior audit and further atomic decomposition, with no artificial maximum task count. The six aggregates must be expanded against prior Fabushi source owners; six labels are not proof of full inheritance.
+The scope inventory `capability-coverage.json` retains all 52 Fabushi and six existing aggregate capability domains from Spec 01. Each is pending a behavior audit and further atomic decomposition, with no artificial maximum task count. The six aggregates must be expanded against prior Fabushi source owners; six labels are not proof of full inheritance.
 
 ## Next independently verifiable slices
 
@@ -62,19 +62,19 @@ The scope inventory `capability-coverage.json` retains all 52 Telegram and six e
 
 Audit correction: the release audit proposed adding chat tables and described fixture-valued chat lists. Current source already has `CREATE_CHATS_TABLE` and `CREATE_CHAT_MEMBERS_TABLE`; current list returns an empty array. S001 reuses existing tables and fixes unwired handlers. All other audit suggestions remain subject to direct source revalidation.
 
-Telegram reference revision observed: `f985723b552b30fe1c17d377d57f44e61a15a8c4`. Source-file mapping and future behavior tests must identify this version (or record an intentional version change).
+Fabushi reference revision observed: `f985723b552b30fe1c17d377d57f44e61a15a8c4`. Source-file mapping and future behavior tests must identify this version (or record an intentional version change).
 
 S002 dispatched to Argon conversation `d68be6ed-958d-4b02-86b5-2fe4cd3d6837`, implementing the focused atomic-message-commit spec. Exclusive write ownership is pipeline.rs, pts_engine.rs and its new test file; S001 retains db/mod.rs and chat handlers. Both remain unverified. Builds wait for these server writers to finish.
 
 ## Acceptance-ledger audit decomposition, 2026-11-08
 
-Independent FUS-V001 source audit found that the 13-module roadmap marks 100% ACCEPTED based largely on file/symbol mapping and a narrow boilerplate regex veto. Those labels are historical claims, not acceptance for this fusion campaign. The six inherited Fabushi aggregates and 52 Telegram capability entries need finer decomposition; referenced inherited ledger shards are absent. Each task below remains open until its own evidence is reviewed.
+Independent FUS-V001 source audit found that the 13-module roadmap marks 100% ACCEPTED based largely on file/symbol mapping and a narrow boilerplate regex veto. Those labels are historical claims, not acceptance for this fusion campaign. The six inherited Fabushi aggregates and 52 Fabushi capability entries need finer decomposition; referenced inherited ledger shards are absent. Each task below remains open until its own evidence is reviewed.
 
 | ID | Exclusive work boundary | Required evidence |
 | --- | --- | --- |
 | FUS-V001a | Capability evidence stages and roadmap status only | Preserve prior claims as history; separate mapped files, reachable entry points, behavior checks, actual GPUI evidence and package acceptance; no unsupported aggregate 100% status. Argon dispatched. |
 | FUS-V001b | `scripts/verify_ledger_closure.py` and focused validator tests | Fail closed when a mapped symbol is unreachable or the purported implementation is boilerplate; require direct behavior evidence before accepted status. |
-| FUS-V001c | Telegram capability inventory and relevant ledger shards | Add explicit upstream versioned domains for wallet, payments/Stars/gifts, Passport, Instant View/editor, statistics, Business/Premium and photo/video editing; correct misassigned files without losing entries. |
+| FUS-V001c | Fabushi capability inventory and relevant ledger shards | Add explicit upstream versioned domains for wallet, payments/Stars/gifts, Passport, Instant View/editor, statistics, Business/Premium and photo/video editing; correct misassigned files without losing entries. |
 | FUS-V001d | Inherited Fabushi capability inventory and shards | Expand six aggregates against real Rust owners and GPUI entry points; materialize missing referenced inherited shards and label excluded/reference components honestly. |
 | FUS-V001e | C++ symbol extraction and non-code ledger entries | Reject primitive-type/include pseudo symbols and distinguish source documentation from product responsibilities. |
 | FUS-V001f | GPUI and end-to-end evidence harness | Prove tested GPUI binary interactions and durable backend roundtrips, then record binary/source identity. |

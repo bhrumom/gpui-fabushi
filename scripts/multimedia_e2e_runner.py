@@ -399,7 +399,7 @@ RunLoop.main.run()
             "",
             "## 1. Executive Summary",
             "",
-            "- **Target System**: GPUI Telegram Desktop (`crates/gpui_telegram_desktop`)",
+            "- **Target System**: Fabushi Desktop (`crates/fabushi_desktop`)",
             "- **Reference Upstream**: Telegram Desktop (`com.tdesktop.Telegram 7.4.1` / Qt Ground Truth)",
             "- **Test Framework**: `scripts/multimedia_e2e_runner.py` & `tests/e2e/test_multimedia_ui_comparison.py`",
             f"- **Execution Timestamp**: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
@@ -497,7 +497,7 @@ RunLoop.main.run()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="GPUI Telegram Multimedia E2E Automation Runner")
+    parser = argparse.ArgumentParser(description="Fabushi Multimedia E2E Automation Runner")
     parser.add_argument("--artifacts-dir", default="artifacts/multimedia_e2e", help="Artifacts directory")
     parser.add_argument("--report-path", default="docs/verification/MULTIMEDIA_E2E_VERIFICATION.md", help="Markdown report path")
     parser.add_argument("--server-url", default="http://34.46.77.133:8080", help="Telegram server URL")

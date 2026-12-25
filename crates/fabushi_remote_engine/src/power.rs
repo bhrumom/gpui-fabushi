@@ -1,6 +1,6 @@
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::is_headless_test_env;
-use gpui_telegram_proto::remote_control_contracts::PowerActionKind;
+use fabushi_proto::remote_control_contracts::PowerActionKind;
 use std::net::UdpSocket;
 
 /// Builds a standard 102-byte Wake-on-LAN magic packet (`6 x 0xFF` + `16 x 6-byte MAC`).

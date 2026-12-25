@@ -8,7 +8,7 @@
 //! - Constant-time HMAC-SHA256 merchant webhook & `pre_checkout` signing/verification with
 //!   replay window protection.
 
-pub use gpui_telegram_proto::miniapp_auth_payments_contracts::{
+pub use fabushi_proto::miniapp_auth_payments_contracts::{
     MiniAppGoodsType, MiniAppOrderStatus, MiniAppPaymentRail, MiniAppPlatform,
 };
 use ring::hmac;

@@ -94,7 +94,7 @@
     "status": "resumed_without_denied_source_read",
     "builds_allowed": false,
     "initial_worker_terminal_status": "SUCCESS_EMPTY_AFTER_DENIED_UPSTREAM_READ",
-    "denied_resource": "Telegram/SourceFiles/api/api_sending.cpp",
+    "denied_resource": "Fabushi/SourceFiles/api/api_sending.cpp",
     "resumed_events": "/Users/bhrum/Documents/Codex/2026-11-08/new-chat/work/argon-audits/S003-resume.events.jsonl"
   }
 ]

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use gpui_telegram_proto::{
+use fabushi_proto::{
     BillingPlanId, HostedModelDescriptor, OpenCodeTokenBreakdown, PlanCatalogEntry,
 };
 use serde::{Deserialize, Serialize};

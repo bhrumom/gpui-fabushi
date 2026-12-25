@@ -1,4 +1,4 @@
-# Fabushi (`gpui-telegram`) 工程治理与代理开发规范 (`AGENTS.md`)
+# Fabushi (`fabushi`) 工程治理与代理开发规范 (`AGENTS.md`)
 
 > 本文件为仓库根目录唯一权威工程纪律，适用于所有人类开发者与 AI 编程代理。任何代码提交、重构、多代理并行协作与发布流程均必须无条件遵守。
 
@@ -12,14 +12,14 @@
 |---|---|---|
 | **Layer 0（纯底座）** | `crates/browser-policy`、`crates/opencode_core`、`crates/fabushi_ui_specs` | URL/SSRF/CDP/本地路径策略；`#![forbid(unsafe_code)]` 状态机/排队/流式原语；零 GPUI 依赖的头像/主题/UI 探针纯逻辑 |
 | **Layer 1（唯一内核）** | **`crates/fabushi_harness`** + 唯一浏览器栈 **`crates/bot-browser`** | 统一品牌解析、安全策略/沙盒/值绑定审批、两级渐进工具目录、统一 MCP Hub & Loopback Relay、Skills 事务管理、3-Tier Memory、响应式事件驱动调度、OS Keyring Vault、版本化 SQLite 状态库、真 Git Worktree 隔离编排、宿主权威 `BrowserHostFacts` |
-| **Layer 2（薄适配层）** | `gpui_telegram_agent`、`openbot_runtime`、`orca_bots`、`orca_ide`、`gpui_telegram_coding` | 仅做方案 A 向后兼容薄转发与账本/Gate 6.7 入口保留，**严禁承载独立业务逻辑或第二套实现** |
-| **Layer 3（统一接入面）** | `gpui_telegram_desktop`、`gpui_telegram_server`、`gpui_telegram_cli`、`gpui_telegram_proto` | Desktop 收口至单一本地 Harness；Server 收口至单一 `FabushiHarnessService` + `/api/v1/fabushi/*`；**CLI 严禁反向依赖 `gpui_telegram_desktop`** |
+| **Layer 2（薄适配层）** | `fabushi_agent`、`openbot_runtime`、`orca_bots`、`orca_ide`、`fabushi_coding` | 仅做方案 A 向后兼容薄转发与账本/Gate 6.7 入口保留，**严禁承载独立业务逻辑或第二套实现** |
+| **Layer 3（统一接入面）** | `fabushi_desktop`、`fabushi_server`、`fabushi_cli`、`fabushi_proto` | Desktop 收口至单一本地 Harness；Server 收口至单一 `FabushiHarnessService` + `/api/v1/fabushi/*`；**CLI 严禁反向依赖 `fabushi_desktop`** |
 
 **架构绝对禁令**：
 - **严禁新增**任何平行 Agent Runtime、独立工具循环或平行桌面工作台入口。
 - **严禁新增**假浏览器（纯内存拼图/硬编码假 DOM/假截图）、假 LLM Stub（如生产路径静默拼接 `synthesize_turn_answer`）、假 AX 节点（如硬编码 `default_app_ax_nodes`）。
 - **严禁新增**重复的 MCP 管理器、Skills 加载器、Memory/Vault 引擎、Worktree 管理器或轮询调度器；新能力必须内聚演进于 `crates/fabushi_harness`（浏览器能力归口 `crates/bot-browser` + `crates/browser-policy`）。
-- **禁止 CLI 反向依赖 Desktop**：`crates/gpui_telegram_cli/Cargo.toml` 不得依赖 `gpui_telegram_desktop`；CLI 与 Desktop 共享的纯逻辑规格必须下沉至零 GPUI 依赖的 `crates/fabushi_ui_specs`。
+- **禁止 CLI 反向依赖 Desktop**：`crates/fabushi_cli/Cargo.toml` 不得依赖 `fabushi_desktop`；CLI 与 Desktop 共享的纯逻辑规格必须下沉至零 GPUI 依赖的 `crates/fabushi_ui_specs`。
 
 ---
 
@@ -35,7 +35,7 @@
 | **环境变量主前缀** | `FABUSHI_*` | 只读回退 `OPENBOT_*`、`HERMES_*`、`GPUI_TELEGRAM_*`、`ORCA_*` |
 | **OS Keyring 服务 ID** | `com.fabushi.*`（默认 `com.fabushi.harness`） | 只读双读回退 `com.gpui-telegram.*` 并按需非破坏性迁移至主服务 |
 
-> **密码学兼容性例外**：存量加密域分隔符（如 `gpui_telegram_proto/src/user_vault.rs` 中的 `DEVICE_SYNC_CODE_DOMAIN_V1`）严禁修改字节串，避免破坏历史密文解密。
+> **密码学兼容性例外**：存量加密域分隔符（如 `fabushi_proto/src/user_vault.rs` 中的 `DEVICE_SYNC_CODE_DOMAIN_V1`）严禁修改字节串，避免破坏历史密文解密。
 
 ---
 
@@ -46,15 +46,15 @@
 1. **`inherited/` 原样不动**
    - 严格保持 `inherited/` 下 194 条账本锁定路径原样不动；保留 6 个 workspace crate 对 `fabushi-messaging-core`、`mahayana-node-agent-coordinator`、`mahayana-host-runtime` 的依赖声明及 5 个 crate 的 `use` 引用（`verify_ledger_closure.py` Gate 6.1a / 6.4 / 6.5）。
 2. **3,441 条 tdesktop Ledger 零破坏**
-   - 严禁删除、重命名或破坏 28 个 ledger shard 映射的 1,897 个目标 `.rs` 文件与导出 `pub` 符号（包括 `gpui_telegram_agent/src/wallet/*` + `assets/*`、`gpui_telegram_server/src/statistics/*` 等，Gate 1–6.2 / 6.6）。
+   - 严禁删除、重命名或破坏 28 个 ledger shard 映射的 1,897 个目标 `.rs` 文件与导出 `pub` 符号（包括 `fabushi_agent/src/wallet/*` + `assets/*`、`fabushi_server/src/statistics/*` 等，Gate 1–6.2 / 6.6）。
 3. **Gate 6.7 (`CAP-01..05`) 严禁裸 `pub use` 转发**
-   - `gpui_telegram_agent/src/{acp/runner.rs, tasks/fsm.rs, mcp/registry.rs, computer/cua_executor.rs, talk/coordinator.rs}` 与 `gpui_telegram_server/src/routes/acp.rs`（`tasks_list`、`mcp_servers_list`、`computer_lease_acquire`）等 capability 入口必须保留真实 Rust `pub struct`/`pub fn` 包装实现（严禁 `bare_pub_use_shim`）并维持从 `lib.rs` 的 `mod` 可达性。
-   - 发布打包保留 `gpui_telegram_desktop` 内部二进制名与 `dist/GPUI Telegram.app` 兼容锚点（`scripts/package_release.py`）。
+   - `fabushi_agent/src/{acp/runner.rs, tasks/fsm.rs, mcp/registry.rs, computer/cua_executor.rs, talk/coordinator.rs}` 与 `fabushi_server/src/routes/acp.rs`（`tasks_list`、`mcp_servers_list`、`computer_lease_acquire`）等 capability 入口必须保留真实 Rust `pub struct`/`pub fn` 包装实现（严禁 `bare_pub_use_shim`）并维持从 `lib.rs` 的 `mod` 可达性。
+   - 发布打包保留 `fabushi_desktop` 内部二进制名与 `dist/Fabushi.app` 兼容锚点（`scripts/package_release.py`）。
 4. **`scripts/check_opencode_guardrails.py` 6 条不变式全绿（含 R3 / R5）**
    - **R1**：全仓 `crates/*/src/**/*.rs` 零 `#![allow(dead_code)]` / `#![allow(unused)]`。
    - **R2**：纯 Rust 核心 crate（`opencode_core` 及 `fabushi_subscription`）强制 `#![forbid(unsafe_code)]`。
-   - **R3**：零账单/鉴权绕过与 P0 稳定性回归——`crates/gpui_telegram_server/src/server.rs` 必须保留带 `AuthBearer` 的 `alipay_create_order` / `alipay_query_order`，禁 `UserId(10001)` 回退、`sign_mock`、`sign == "invalid"`/`"tampered"`、`.expect("Failed to initialize user-isolated Orca`；桌面端保留 `shell_observers.rs`（禁 `dto.is_premium = true`）与 `shell_orca.rs` 薄壳（禁 `.expect("open OrcaDesktopRuntime")`）。
-   - **R4**：全仓生产代码零 Telegram 运行时域名/IP/外发 `https://t.me/` 回归（仅允许本地入站深链解析白名单）。
+   - **R3**：零账单/鉴权绕过与 P0 稳定性回归——`crates/fabushi_server/src/server.rs` 必须保留带 `AuthBearer` 的 `alipay_create_order` / `alipay_query_order`，禁 `UserId(10001)` 回退、`sign_mock`、`sign == "invalid"`/`"tampered"`、`.expect("Failed to initialize user-isolated Orca`；桌面端保留 `shell_observers.rs`（禁 `dto.is_premium = true`）与 `shell_orca.rs` 薄壳（禁 `.expect("open OrcaDesktopRuntime")`）。
+   - **R4**：全仓生产代码零 Fabushi 运行时域名/IP/外发 `https://t.me/` 回归（仅允许本地入站深链解析白名单）。
    - **R5**：6 个桌面文件中的 9 个导出 `pub const` 布局契约（路径 + 精确值）不可篡改：`NAV_RAIL_WIDTH = 52.0`、`chat_sidebar::DEFAULT_WIDTH = 288.0`、`ROW_HEIGHT = 62.0`、`context_inspector::DRAWER_WIDTH = 320.0`、`MSG_MIN_WIDTH = 160.0`、`MSG_MAX_WIDTH = 430.0`、`apple_sidebar::OPENBOT_PAGE_RAIL_WIDTH = 52.0`。
    - **R6**：纯 Rust 新 crate（`opencode_core` 等）单文件 ≤ 800 行。
 5. **`TEST_INFRA.md` 与 `TEST_READY.md` 严格 append-only**

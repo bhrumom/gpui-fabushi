@@ -11,7 +11,7 @@
 
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::is_headless_test_env;
-use gpui_telegram_proto::{
+use fabushi_proto::{
     AgentCursorPresenceDto, NativeCursorOverlayConfigDto, NativeCursorOverlayStyle,
 };
 use parking_lot::RwLock;
@@ -1094,8 +1094,8 @@ pub struct NativeCursorOverlayManager {
 /// Live HUD chips & target-window border glow metadata tracked alongside the native cursor overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CursorHudChipsSnapshot {
-    pub cursor_shape: gpui_telegram_proto::CursorShape,
-    pub motion_style: gpui_telegram_proto::CursorMotionStyle,
+    pub cursor_shape: fabushi_proto::CursorShape,
+    pub motion_style: fabushi_proto::CursorMotionStyle,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_combo_chip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1145,7 +1145,7 @@ impl NativeCursorOverlayManager {
             ..CursorOverlayRenderState::default()
         };
         let initial_chips = CursorHudChipsSnapshot {
-            cursor_shape: gpui_telegram_proto::CursorShape::Arrow,
+            cursor_shape: fabushi_proto::CursorShape::Arrow,
             motion_style: config.style.to_motion_style(),
             ..CursorHudChipsSnapshot::default()
         };
@@ -1269,8 +1269,8 @@ impl NativeCursorOverlayManager {
             .unwrap_or_else(|| cfg.style.to_motion_style());
         let cursor_shape = cursor
             .cursor_shape
-            .or_else(|| gpui_telegram_proto::CursorShape::parse_opt(&cursor.shape))
-            .unwrap_or(gpui_telegram_proto::CursorShape::Arrow);
+            .or_else(|| fabushi_proto::CursorShape::parse_opt(&cursor.shape))
+            .unwrap_or(fabushi_proto::CursorShape::Arrow);
 
         // Compose rich HUD label carrying optional key-combo chip (e.g. `Agent · ⌘C`).
         let mut display_label = cursor.label.clone();

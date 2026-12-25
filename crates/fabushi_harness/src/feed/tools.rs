@@ -39,7 +39,7 @@ pub fn is_feed_tool(name: &str) -> bool {
     FEED_TOOL_NAMES.contains(&name.trim())
 }
 
-/// Canonical schema descriptor shared between `FabushiToolCatalog` and `gpui_telegram_agent`.
+/// Canonical schema descriptor shared between `FabushiToolCatalog` and `fabushi_agent`.
 #[derive(Debug, Clone)]
 pub struct FeedToolSpec {
     pub name: &'static str,

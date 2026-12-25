@@ -2,7 +2,7 @@
 //! and deterministic cross-platform sub-seed derivation for Layer 0 (`browser-policy`).
 //!
 //! All types in this module are pure Rust with zero runtime/workspace dependencies so both
-//! the workspace (`bot-browser`, `fabushi_harness`, `gpui_telegram_desktop`, `gpui_telegram_cli`)
+//! the workspace (`bot-browser`, `fabushi_harness`, `gpui_telegram_desktop`, `fabushi_cli`)
 //! and the standalone `apps/browser-engine` sidecar compile identically against them.
 
 use serde::{Deserialize, Serialize};

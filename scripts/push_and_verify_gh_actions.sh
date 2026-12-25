@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ==============================================================================
-# GPUI-Telegram: One-Command Git Commit, Push & GitHub Actions Live Verifier
+# Fabushi: One-Command Git Commit, Push & GitHub Actions Live Verifier
 # Usage:
 #   bash scripts/push_and_verify_gh_actions.sh [optional_remote_url] [optional_branch]
 # ==============================================================================
@@ -11,7 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-DEFAULT_REMOTE_URL="${GITHUB_REPO_URL:-git@github.com:bhrumom/gpui-telegram.git}"
+DEFAULT_REMOTE_URL="${GITHUB_REPO_URL:-git@github.com:bhrumom/gpui-fabushi.git}"
 REMOTE_URL="${1:-${DEFAULT_REMOTE_URL}}"
 COMMIT_MSG="${COMMIT_MSG:-feat(desktop): migrate 1:1 telegramdesktop features, GPUI UI/UX & GitHub Actions CI}"
 

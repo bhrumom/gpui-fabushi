@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Unified agentic workspace/snapshot/permission/tool-IO/LSP/formatter/workflow primitives
-//! absorbed into `fabushi_harness` (formerly scattered in `gpui_telegram_agent::opencode`).
+//! absorbed into `fabushi_harness` (formerly scattered in `fabushi_agent::opencode`).
 
 pub mod agents_config;
 pub mod browser_policy;

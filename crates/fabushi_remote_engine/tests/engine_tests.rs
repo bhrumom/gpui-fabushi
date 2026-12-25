@@ -20,12 +20,12 @@ use fabushi_remote_engine::terminal::{
     PtyMuxServer, FABUSHI_IN_MUX_ENV,
 };
 use fabushi_remote_engine::RemoteEngineError;
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     ClipboardPayloadDto, ColorSubsampling, FileConflictPolicy, FileTransferStatus, LocalIpcRequest,
     LocalIpcResponse, PowerActionKind, RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
     RemoteStreamSettingsDto, StreamCodec, StreamQuality,
 };
-use gpui_telegram_proto::tailnet_contracts::TailnetRelayMode;
+use fabushi_proto::tailnet_contracts::TailnetRelayMode;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1027,7 +1027,7 @@ fn test_file_transfer_bounds_chunk_len_crash_zeroing_and_corrupt_quarantine() {
 
 #[test]
 fn test_file_transfer_algorithmic_speedup_proof_over_100x() {
-    use gpui_telegram_proto::remote_control_contracts::{
+    use fabushi_proto::remote_control_contracts::{
         FileTransferDirection, FileTransferTaskDto,
     };
     use serde::Serialize;
@@ -1535,7 +1535,7 @@ fn test_file_transfer_skip_completed_and_failed_never_overwrite_disk() {
 #[test]
 fn test_normalized_multi_monitor_coordinate_mapping_and_clamping() {
     use fabushi_remote_engine::input::{effective_logical_dimensions, map_normalized_to_display};
-    use gpui_telegram_proto::remote_control_contracts::DisplayInfoDto;
+    use fabushi_proto::remote_control_contracts::DisplayInfoDto;
 
     // 1. macOS Retina 2x primary monitor
     let retina_primary = DisplayInfoDto {

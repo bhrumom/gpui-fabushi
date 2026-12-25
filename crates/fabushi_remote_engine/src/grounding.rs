@@ -10,7 +10,7 @@
 use crate::capture::{CaptureFormat, downscale_rgba_if_needed, encode_rgba_image};
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::is_headless_test_env;
-use gpui_telegram_proto::{AccessibilityNodeDto, WindowStateSnapshotDto};
+use fabushi_proto::{AccessibilityNodeDto, WindowStateSnapshotDto};
 use image::{Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;

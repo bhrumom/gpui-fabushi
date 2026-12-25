@@ -31,7 +31,7 @@ use fabushi_remote_engine::snapshot_store::{
 use fabushi_remote_engine::verify_state::{
     VerifyStateEngine, VerifyStateProbe, VerifyStateRequest, kleene_and, kleene_negate,
 };
-use gpui_telegram_proto::{
+use fabushi_proto::{
     AccessibilityNodeDto, ActionTarget, AgentCursorPresenceDto, InputDeliveryMode,
     RemoteControlMode, RemoteControllerKind, RemoteSessionDto, StatePredicateDto,
     StatePredicateKind, VerifyOutcome, WindowCaptureMode, WindowInfoDto,
@@ -1623,7 +1623,7 @@ fn cua_2_0_parity_pacing_scale_motion_diff_cjk_marker_and_shapes() {
     use fabushi_remote_engine::trajectory::{
         FastForwardSegmentKind, plan_recording_fast_forward, render_click_marker_rgba,
     };
-    use gpui_telegram_proto::{
+    use fabushi_proto::{
         AccessibilityNodeDto, CursorMotionStyle, CursorShape, TrajectoryStepDto,
     };
     use image::{Rgba, RgbaImage};
@@ -1795,7 +1795,7 @@ fn cursor_overlay_occlusion_gate_dedup_human_guard_and_hide_now() {
         CursorOverlayBackend, CursorOverlayCapabilities, CursorOverlayRenderCommand,
         NativeCursorOverlayManager,
     };
-    use gpui_telegram_proto::NativeCursorOverlayConfigDto;
+    use fabushi_proto::NativeCursorOverlayConfigDto;
     use std::sync::atomic::AtomicBool;
 
     struct MockOccludingOverlayBackend {

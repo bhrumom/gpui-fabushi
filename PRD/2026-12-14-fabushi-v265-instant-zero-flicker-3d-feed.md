@@ -2,7 +2,7 @@
 
 - **Date**: 2026-12-14
 - **Release**: `v2.65.0` (cleanly based atop `v2.64.1` [`15e38f07`])
-- **Scope**: `vendor/gpui-0.2.2`, `crates/bot-browser`, `crates/fabushi_harness`, `crates/gpui_telegram_server`, `crates/gpui_telegram_desktop`
+- **Scope**: `vendor/gpui-0.2.2`, `crates/bot-browser`, `crates/fabushi_harness`, `crates/fabushi_server`, `crates/fabushi_desktop`
 
 ---
 
@@ -27,7 +27,7 @@ Deep auditing across GPUI, macOS AppKit/WebKit, WebGL2 runtime injection, and th
 
 ## 2. `v2.65.0` Architecture & Implementation
 
-### Track A — GPUI Zero-Copy `32BGRA` `Surface` & Atlas VRAM Leak Fix (`vendor/gpui-0.2.2`, `crates/bot-browser`, `crates/gpui_telegram_desktop`)
+### Track A — GPUI Zero-Copy `32BGRA` `Surface` & Atlas VRAM Leak Fix (`vendor/gpui-0.2.2`, `crates/bot-browser`, `crates/fabushi_desktop`)
 - **Main-Window VRAM Leak & Atlas Reclaim**: `defer_drop_exclusive_images` (`ui/mod.rs`) passes `Some(win)` to `cx.drop_image`; `MetalAtlas`, `BladeAtlas`, and `DirectXAtlas` `remove()` call `texture.allocator.deallocate(tile.tile_id.into())` prior to ref-count decrement.
 - **Zero-Copy macOS `32BGRA` Metal Surface**: Added `bgra_surface_fragment` (`shaders.metal`), premultiplied `bgra_surfaces_pipeline_state` + per-frame `core_video_texture_cache.flush(0)` (`metal_renderer.rs`), and `SurfaceSource::from_iosurface_ptr` (`elements/surface.rs`).
 - **Zero-Copy CEF `IOSurface` Transport**: Added RAII `RetainedIoSurface` + lazy `readback_bgra_pixels()` (`bot-browser/src/engine/frame.rs`); wired `engine_surface.rs` to `gpui::surface(...)` with `RenderImage` fallback, retained previous-tab frames across warm switches, and added `has_rendered_frame()` for `browser/workspace.rs`.
@@ -36,7 +36,7 @@ Deep auditing across GPUI, macOS AppKit/WebKit, WebGL2 runtime injection, and th
 - **`FabushiSceneDeckView` / `MacSceneDeck`**: Single native host `NSView` managing hardware `coverLayer` (`z = 10`, opaque `#05060B`, `CGImageSource` poster decode + GPU shimmer fallback), atomic `CATransaction` slot roles (`Active z=0`, `Prewarming z=-10`, `Parked hidden z=-20` + `WKInactiveSchedulingPolicySuspend`), 90ms `CABasicAnimation` cover crossfade, and 120Hz WindowServer `CASpringAnimation` (`stiffness=420, damping=38, mass=1`) vertical swipes.
 - **Persistent Per-Slot `WKWebsiteDataStore` & Sub-ms XPC**: Switched `WkWebViewConfig::scene_slot_isolated(slot_idx)` to persistent per-slot UUID stores (`fabushi:scenes-slot-v2-{slot_idx}`), preserving HTTP, JSC bytecode, and ANGLE Metal shader caches; added hardened main-frame loopback-only `WKScriptMessageHandler` (`fabushiScene`) emitting `WkWebViewEvent::SceneBridgeJson`.
 
-### Track C — Static-at-Boot AOT WebGL2 Governor, Poster Cache & Zero-Stall Pipeline (`crates/fabushi_harness`, `crates/gpui_telegram_server`)
+### Track C — Static-at-Boot AOT WebGL2 Governor, Poster Cache & Zero-Stall Pipeline (`crates/fabushi_harness`, `crates/fabushi_server`)
 - **Removed Synthetic `world_engine`**: Deleted `crates/fabushi_harness/src/world_engine/` and `/world-meta` / `/fbworld` loopback routes.
 - **AOT Scene Profiler & Zero-Flicker Governor (`scene_profiler.rs`, `webgl_governor_js.rs`, `tour_bridge*.rs`)**: Zero-alloc byte profiler classifies `.fapp` HTML once (`heavy >= 55 -> 1.0x DPR / 1024 shadow`, `medium -> 1.25x`, `light -> 1.5x`) and locks `window.devicePixelRatio` before Three.js boots (`WEBGL_GOVERNOR_CACHE_EPOCH = "webgl-gov-v2-static-aot"`). Removed `desynchronized: true`, PID canvas resize, shadow-pass skipping, and synchronous `COMPILE_STATUS` flushes; mapped `gl.finish() -> gl.flush()`.
 - **Auto First-Frame Poster Cache (`poster_cache.rs`)**: Lazy-opened `ScenePosterCache` (64 MiB RAM LRU + 256 MiB atomic disk LRU under `~/.fabushi/cache/scene_posters`).
@@ -51,6 +51,6 @@ Deep auditing across GPUI, macOS AppKit/WebKit, WebGL2 runtime injection, and th
 
 ## 3. Verification & Guardrail Summary
 
-- **Automated Tests**: `fabushi_harness --lib scenes` (36/36), `bot-browser --lib engine::frame` (5/5), `gpui_telegram_server --test fabushi_scenes_routes_tests` (1/1), `gpui_telegram_desktop --test fabushi_scenes_desktop_tests` (18/18), `gpui_telegram_desktop --lib views::browser::engine_surface + components::bots` (89/89), `gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests` (12/12), `cargo check -p gpui --lib` & `cargo check -p gpui_telegram_desktop --all-targets` PASS.
+- **Automated Tests**: `fabushi_harness --lib scenes` (36/36), `bot-browser --lib engine::frame` (5/5), `fabushi_server --test fabushi_scenes_routes_tests` (1/1), `fabushi_desktop --test fabushi_scenes_desktop_tests` (18/18), `fabushi_desktop --lib views::browser::engine_surface + components::bots` (89/89), `fabushi_desktop --test browser_task_spaces_and_overlay_tests` (12/12), `cargo check -p gpui --lib` & `cargo check -p fabushi_desktop --all-targets` PASS.
 - **Adversarial macOS Arm64 Review**: Line-by-line Rust Edition 2024, ObjC ARC/CoreAnimation, and Metal shader sign-off verified with all 3 Critical & 5 Moderate findings fixed before tagging.
 - **Repo Guardrails**: `check_opencode_guardrails.py` (6/6), `check_fabushi_harness_guardrails.py` (7/7 strict), `verify_ledger_closure.py --ci-without-upstream --skip-cargo` (Gates 1–6.6 PASS, 0 non-`dist/` Gate 6.7 violations), `clean_build_garbage.py` PASS.

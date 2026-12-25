@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-gpui_telegram_core = { workspace = true }
-gpui_telegram_proto = { workspace = true }
+fabushi_core = { workspace = true }
+fabushi_proto = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -3,7 +3,7 @@
 //!
 //! Enforces:
 //! - Strict per-`app_id` namespace isolation (cross-app read/write impossible).
-//! - 1:1 Telegram CloudStorage quotas on `storage.sync` (1024 keys, 128B key, 4096B value, 5 MiB total).
+//! - 1:1 Fabushi CloudStorage quotas on `storage.sync` (1024 keys, 128B key, 4096B value, 5 MiB total).
 //! - Monotonic per-app revision clock + delete tombstones + deterministic LWW conflict resolution.
 //! - SQLite WAL mode with `0600` owner-only file permissions via `atomic_io::harden_sqlite_permissions`.
 

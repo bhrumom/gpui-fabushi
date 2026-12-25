@@ -3,7 +3,7 @@
 Adversarial Verification Suite for Unit Test Idempotency, In-Memory Isolation,
 and Zero Residual Test Databases (AGENTS.md Rule 3).
 
-Target: crates/gpui_telegram_server
+Target: crates/fabushi_server
 Author: challenger_cloud_m2_iter3_1
 """
 
@@ -17,7 +17,7 @@ import tempfile
 import time
 
 PROJECT_ROOT = "/Users/bhrum/teamwork_projects/gpui_telegram"
-SERVER_CRATE_DIR = os.path.join(PROJECT_ROOT, "crates", "gpui_telegram_server")
+SERVER_CRATE_DIR = os.path.join(PROJECT_ROOT, "crates", "fabushi_server")
 
 GREEN = "\033[92m"
 RED = "\033[91m"
@@ -59,12 +59,12 @@ def check_residuals():
     """Check for residual database files and temporary test directories."""
     residuals = []
 
-    # 1. crates/gpui_telegram_server/data
+    # 1. crates/fabushi_server/data
     server_data_dir = os.path.join(SERVER_CRATE_DIR, "data")
     if os.path.exists(server_data_dir):
         residuals.append(f"Directory exists: {server_data_dir}")
 
-    # 2. Any .db, .db-wal, .db-shm under crates/gpui_telegram_server
+    # 2. Any .db, .db-wal, .db-shm under crates/fabushi_server
     for pattern in ["*.db", "*.db-wal", "*.db-shm"]:
         for match in glob.glob(f"{SERVER_CRATE_DIR}/**/{pattern}", recursive=True):
             residuals.append(f"Residual DB file: {match}")
@@ -81,7 +81,7 @@ def check_residuals():
 
 def test_consecutive_runs():
     print(f"\n{BOLD}{CYAN}=== 1. Stress Testing 3 Consecutive Test Executions ==={RESET}")
-    cmd = "cargo test -p gpui_telegram_server --test server_routes_auth_tests"
+    cmd = "cargo test -p fabushi_server --test server_routes_auth_tests"
 
     for run_idx in range(1, 4):
         print(f"\n---> Executing Run #{run_idx}: `{cmd}`")
@@ -140,7 +140,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::thread;
 
-/// Exact implementation from crates/gpui_telegram_server/tests/server_routes_auth_tests.rs
+/// Exact implementation from crates/fabushi_server/tests/server_routes_auth_tests.rs
 #[allow(dead_code)]
 struct TempDbGuard {
     dir: std::path::PathBuf,

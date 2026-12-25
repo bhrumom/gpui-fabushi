@@ -8,7 +8,7 @@ use crate::is_headless_test_env;
 use crate::snapshot_store::{
     SnapshotElementInput, SnapshotElementRecord, SnapshotInsertRequest, SnapshotStore,
 };
-use gpui_telegram_proto::{
+use fabushi_proto::{
     AccessibilityNodeDto, AppInfoDto, WindowInfoDto, WindowStateSnapshotDto,
 };
 use parking_lot::RwLock;

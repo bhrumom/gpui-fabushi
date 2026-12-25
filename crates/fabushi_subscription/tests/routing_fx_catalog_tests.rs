@@ -16,7 +16,7 @@ use fabushi_subscription::routing::{
     COOLDOWN_STEP_1_MS, COOLDOWN_STEP_2_MS, COOLDOWN_STEP_3_MS, COOLDOWN_STEP_MAX_MS,
     HostedRoutingPool, HostedUpstreamKind, UpstreamHealthTracker,
 };
-use gpui_telegram_proto::{
+use fabushi_proto::{
     BillingInvoice, BillingPaymentRail, BillingPlanId, BillingSummary, CheckoutRequest,
     CheckoutResponse, HostedModelDescriptor, OrderStatusResponse, PaymentRailAvailability,
 };

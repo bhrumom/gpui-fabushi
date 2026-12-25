@@ -1861,7 +1861,7 @@ impl MessagingEngine {
                         }
                     }
                     Some(ConversationChildIdentity::SavedSublist { participant_id }) => {
-                        // Telegram SavedSublist is owned either by self Saved Messages or by
+                        // Fabushi SavedSublist is owned either by self Saved Messages or by
                         // an explicit monoforum parent chat. Fabushi does not yet model the
                         // monoforum parent relation, so accept only the canonical self
                         // SavedMessages parent and fail closed for all other parent kinds.
@@ -2006,7 +2006,7 @@ impl MessagingEngine {
                         }
                     }
                     Some(ConversationChildIdentity::SavedSublist { participant_id }) => {
-                        // Telegram SavedSublist is owned either by self Saved Messages or by
+                        // Fabushi SavedSublist is owned either by self Saved Messages or by
                         // an explicit monoforum parent chat. Fabushi does not yet model the
                         // monoforum parent relation, so accept only the canonical self
                         // SavedMessages parent and fail closed for all other parent kinds.

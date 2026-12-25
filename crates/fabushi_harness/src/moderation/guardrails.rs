@@ -8,7 +8,7 @@
 //! - Domain minimum overall score (`>= 85` / `>= 80`), safety dimension (`>= 90`),
 //!   and confidence (`>= 0.80` publish / `>= 0.75` takedown) enforcement.
 
-use gpui_telegram_proto::{
+use fabushi_proto::{
     ModerationContentDomain, ModerationDimensionScoreDto, ModerationOutcomeStatus,
     ModerationVerdictDto, ModerationViolationDto,
 };

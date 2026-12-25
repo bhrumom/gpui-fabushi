@@ -23,7 +23,7 @@ COVERAGE_PATH = REPO_ROOT / "docs/verification/fusion-20261108/capability-covera
 ROADMAP_PATH = REPO_ROOT / "docs/specs/MODULE_BY_MODULE_ROADMAP.md"
 INDEX_PATH = REPO_ROOT / "docs/specs/ledger/index.json"
 SHARDS_DIR = REPO_ROOT / "docs/specs/ledger/shards"
-PACKAGED_APP_BIN = REPO_ROOT / "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop"
+PACKAGED_APP_BIN = REPO_ROOT / "dist/Fabushi.app/Contents/MacOS/gpui_telegram_desktop"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MIN_PNG_BYTES = 10_240
 INCOMPLETE_FILE_MAPPED_CAP_IDS = frozenset({
@@ -300,7 +300,7 @@ class TestFusionEvidenceStages(unittest.TestCase):
                 self.assertEqual(cap["state"], "accepted", f"{cid}: expected state=accepted")
                 self.assertEqual(pa["status"], "verified", f"{cid}: expected packaged_accepted=verified")
                 self.assertIn(
-                    "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+                    "dist/Fabushi.app/Contents/MacOS/gpui_telegram_desktop",
                     pa.get("artifacts", []),
                     f"{cid}: packaged_accepted must reference packaged binary",
                 )

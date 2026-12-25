@@ -147,10 +147,10 @@ mod tests {
     use fabushi_remote_engine::control_lease::RemoteControlHub;
     use fabushi_remote_engine::ipc::{LocalIpcClient, LocalIpcHandler, LocalIpcServer};
     use fabushi_remote_engine::{EngineResult, RemoteEngineError};
-    use gpui_telegram_proto::remote_control_contracts::{
+    use fabushi_proto::remote_control_contracts::{
         LocalIpcEnvelope, RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
     };
-    use gpui_telegram_proto::tailnet_contracts::TailnetRelayMode;
+    use fabushi_proto::tailnet_contracts::TailnetRelayMode;
     use std::sync::Arc;
     use std::time::Duration;
 

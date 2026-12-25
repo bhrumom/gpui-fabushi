@@ -2,7 +2,7 @@
 
 - **文档日期**：2026-12-07
 - **目标发布基线**：`bhrumom/gpui-fabushi` `v2.15.0` → **`v2.16.0`**
-- **涵盖层级**：Layer 0（`fabushi_subscription`、`gpui_telegram_proto`）、Layer 1（`fabushi_harness::apps`）、Layer 3（`gpui_telegram_server`、`gpui_telegram_client`、`gpui_telegram_desktop`、Mobile UniFFI）与开发者双栈 SDK（`sdk/typescript` `@fabushi/app-sdk` + `sdk/rust` `fabushi_app_sdk`）
+- **涵盖层级**：Layer 0（`fabushi_subscription`、`fabushi_proto`）、Layer 1（`fabushi_harness::apps`）、Layer 3（`fabushi_server`、`fabushi_client`、`fabushi_desktop`、Mobile UniFFI）与开发者双栈 SDK（`sdk/typescript` `@fabushi/app-sdk` + `sdk/rust` `fabushi_app_sdk`）
 - **状态**：架构契约已锁定，全面实施并交付验收
 - **治理依据**：严格遵守根目录 [`AGENTS.md`](../AGENTS.md) 四层统一内核架构、品牌铁律（统一 `Fabushi`）与 6 条工程保护红线；承接 [`PRD/2026-12-06-fabushi-installable-miniapp-ecosystem.md`](2026-12-06-fabushi-installable-miniapp-ecosystem.md) 与 [`PRD/2026-12-06-fabushi-ai-native-miniapp-ecosystem.md`](2026-12-06-fabushi-ai-native-miniapp-ecosystem.md)
 
@@ -41,9 +41,9 @@
 ```mermaid
 flowchart TB
     subgraph L3["Layer 3 — 统一接入面与原生宿主"]
-        Desktop["gpui_telegram_desktop\n(Native Auth Consent Modal\nNative Payment Sheet + QR\nfapp_auth_payments.rs / bot_attach_web_view.rs)"]
-        Client["gpui_telegram_client\n(miniapp_auth_payments.rs\n认证与支付 HTTP 客户端)"]
-        Server["gpui_telegram_server\n(/api/v1/fabushi/apps/{app_id}/credentials\n/api/v1/fabushi/apps/auth/*\n/api/v1/fabushi/apps/payments/*\n/api/v1/fabushi/merchants/*\n/.well-known/jwks.json\nMIGRATION_V60_MINIAPP_AUTH_PAYMENTS)"]
+        Desktop["fabushi_desktop\n(Native Auth Consent Modal\nNative Payment Sheet + QR\nfapp_auth_payments.rs / bot_attach_web_view.rs)"]
+        Client["fabushi_client\n(miniapp_auth_payments.rs\n认证与支付 HTTP 客户端)"]
+        Server["fabushi_server\n(/api/v1/fabushi/apps/{app_id}/credentials\n/api/v1/fabushi/apps/auth/*\n/api/v1/fabushi/apps/payments/*\n/api/v1/fabushi/merchants/*\n/.well-known/jwks.json\nMIGRATION_V60_MINIAPP_AUTH_PAYMENTS)"]
         Mobile["Mobile Native Host (iOS / Android)\n(UniFFI fabushi_app_core.udl\napprove_once_payment / approve_once_rpc)"]
         SDKs["Dual-Stack Developer SDKs\n(sdk/typescript @fabushi/app-sdk\nsdk/rust fabushi_app_sdk)"]
     end
@@ -57,7 +57,7 @@ flowchart TB
     subgraph L0["Layer 0 — 纯底座 (#![forbid(unsafe_code)])"]
         SubAuth["fabushi_subscription::miniapp_auth\n(openid/unionid HMAC-SHA256\nES256 id_token + PKCE S256\nauth_date 时效 + 常量时间核验)"]
         SubPay["fabushi_subscription::miniapp_payments\n(合规支付轨路由 + 整数分账\nES256 pay_token JWS\nWebhook HMAC-SHA256 签验)"]
-        Proto["gpui_telegram_proto::miniapp_auth_payments_contracts\n(全量 REST / Webhook / Ledger DTO)"]
+        Proto["fabushi_proto::miniapp_auth_payments_contracts\n(全量 REST / Webhook / Ledger DTO)"]
         Policy["browser-policy / security::ssrf\n(DNS-Pinned 无重定向 SSRF 护栏)"]
     end
 
@@ -83,7 +83,7 @@ flowchart TB
   - `crates/fabushi_subscription/src/{miniapp_auth,miniapp_payments}.rs` 强制 `#![forbid(unsafe_code)]` 且单文件 **≤ 800 行**；
   - `crates/fabushi_harness/src/apps/*.rs` 每文件严格 **≤ 800 行**；
   - 全仓零 `#![allow(dead_code)]` / `#![allow(unused)]`；
-  - 完整保留 `crates/gpui_telegram_server/src/server.rs` 中带 `AuthBearer` 的 `alipay_create_order` / `alipay_query_order`（R3）与桌面端 9 个布局 `pub const`（R5）；
+  - 完整保留 `crates/fabushi_server/src/server.rs` 中带 `AuthBearer` 的 `alipay_create_order` / `alipay_query_order`（R3）与桌面端 9 个布局 `pub const`（R5）；
   - `ord_mapp_*` 法币回调仅在 `billing_cn.rs` / `billing_stripe.rs` 真实加密验签与防重放校验通过后接入，绝不引入 `sign_mock` 或 `UserId(10001)` 回退。
 - **红线 5 & 6**：`TEST_INFRA.md` / `TEST_READY.md` 严格 append-only；不改动 `crates/browser-policy/Cargo.toml`。
 
@@ -328,7 +328,7 @@ sequenceDiagram
 | 事件 `host.invoiceClosed` | — | — | `{ orderId?, url?, slug?, status: "paid"\|"cancelled"\|"failed"\|"pending", rail?, receiptId? }` |
 | 事件 `host.authScopeChanged` | — | — | `{ appId, grantedScopes, revokedScopes? }` |
 
-- **`Telegram.WebApp` 向后兼容**：`installTelegramWebAppShim` 与 `/js/telegram-web-app.js` 均新增 `openInvoice(urlOrToken, cb?)`，自动解析直接 `pay_token` 或 `?pay_token=...&rail=...` 链接，优先转发至 `payments.requestPayment`（并在旧宿主环境下回退 `web_app_open_invoice`），统一触发回调与 `invoiceClosed` 事件。
+- **`Fabushi.WebApp` 向后兼容**：`installFabushiWebAppShim` 与 `/js/fabushi-web-app.js` 均新增 `openInvoice(urlOrToken, cb?)`，自动解析直接 `pay_token` 或 `?pay_token=...&rail=...` 链接，优先转发至 `payments.requestPayment`（并在旧宿主环境下回退 `web_app_open_invoice`），统一触发回调与 `invoiceClosed` 事件。
 
 ### 5.3 服务端规范 REST API（`/api/v1/fabushi/*` & `.well-known/*`）
 
@@ -355,7 +355,7 @@ sequenceDiagram
 
 ### 5.4 SQLite 数据模型（`MIGRATION_V60_MINIAPP_AUTH_PAYMENTS`）
 
-在 `crates/gpui_telegram_server/src/db/migrations.rs` 幂等新增 v60 迁移（全 `STRICT` 表）：
+在 `crates/fabushi_server/src/db/migrations.rs` 幂等新增 v60 迁移（全 `STRICT` 表）：
 - `miniapp_merchants`：商户 ID、所属用户/组织、展示名称、结算费率（`fee_bps`）、默认 `notify_url`、状态；
 - `miniapp_app_credentials`：应用凭据（`app_id`、`merchant_id`、`developer_org_id`、`app_secret_hash`、`webhook_secret_enc`、轮换时间）；
 - `miniapp_auth_codes`：一次性授权码哈希（`code_hash`）、`app_id`、`user_id`、`code_challenge`、`state`、`expires_at_ms`、`consumed_at_ms`；
@@ -374,10 +374,10 @@ sequenceDiagram
 
 | 组件 | 路径 | 交付要点 |
 |---|---|---|
-| **TypeScript SDK** | `sdk/typescript/src/{manifest,bridge,index}.ts` | 新增 3 项身份能力、`CANONICAL_APP_CAPABILITIES`/`HIGH_RISK_CAPABILITIES`、`-32010..-32014` 错误码与谓词、`FabushiHostClient`/`FabushiHostBridge` 的 `auth.*` 与 `payments.*` 白名单方法、`host.invoiceClosed`/`host.authScopeChanged` 事件、`Telegram.WebApp.openInvoice` 兼容层 |
+| **TypeScript SDK** | `sdk/typescript/src/{manifest,bridge,index}.ts` | 新增 3 项身份能力、`CANONICAL_APP_CAPABILITIES`/`HIGH_RISK_CAPABILITIES`、`-32010..-32014` 错误码与谓词、`FabushiHostClient`/`FabushiHostBridge` 的 `auth.*` 与 `payments.*` 白名单方法、`host.invoiceClosed`/`host.authScopeChanged` 事件、`Fabushi.WebApp.openInvoice` 兼容层 |
 | **Rust SDK** | `sdk/rust/src/{manifest,bridge,lib}.rs` | 与 TS SDK 1:1 对齐的 26 项能力常量、`HostErrorCode` 新变体、`MiniAppAuthScope`/`MiniAppPaymentRail`/`MiniAppGoodsType`/`MiniAppOrderStatus`、类型化请求/响应/事件结构体（兼容 camelCase 与 snake_case）、`HostRpcBuilder` 7 个新构建方法 |
 | **Mobile UniFFI** | `crates/fabushi_harness/src/apps/mobile_ffi.rs`<br>`sdk/mobile/uniffi/fabushi_app_core.udl` | 暴露 `approve_once_payment` 与 `approve_once_rpc`，供 iOS SwiftUI 与 Android Compose 原生收银台签发单次值绑定审批 |
-| **Desktop 原生宿主 UI** | `crates/gpui_telegram_desktop/src/components/bots/{fapp_auth_payments,fapp_host,fapp_host_ui,bot_attach_web_view}.rs` | 原生 Scope Consent 弹窗 + 原生 Payment Sheet（权威金额、支付轨选择、法币二维码、单次 `ApproveOnce`）+ `web_app_open_invoice` 统一路由 + 零 `AuthBearer` 泄漏 |
+| **Desktop 原生宿主 UI** | `crates/fabushi_desktop/src/components/bots/{fapp_auth_payments,fapp_host,fapp_host_ui,bot_attach_web_view}.rs` | 原生 Scope Consent 弹窗 + 原生 Payment Sheet（权威金额、支付轨选择、法币二维码、单次 `ApproveOnce`）+ `web_app_open_invoice` 统一路由 + 零 `AuthBearer` 泄漏 |
 
 ### 6.2 发布验收门禁（Release Gate for `v2.16.0`）
 

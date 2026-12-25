@@ -10,7 +10,7 @@ use fabushi_subscription::catalog::{
     calculate_topup_fee_micros, lookup_model, model_catalog, model_go_monthly_cap_micros,
     plan_catalog, plan_entry, subscription_price_usd_micros,
 };
-use gpui_telegram_proto::{BillingPlanId, OpenCodeTokenBreakdown};
+use fabushi_proto::{BillingPlanId, OpenCodeTokenBreakdown};
 
 #[test]
 fn plan_catalog_prices_seats_and_processing_fees() {

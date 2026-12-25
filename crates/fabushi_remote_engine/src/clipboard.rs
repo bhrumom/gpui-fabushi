@@ -1,6 +1,6 @@
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::is_headless_test_env;
-use gpui_telegram_proto::remote_control_contracts::ClipboardPayloadDto;
+use fabushi_proto::remote_control_contracts::ClipboardPayloadDto;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};

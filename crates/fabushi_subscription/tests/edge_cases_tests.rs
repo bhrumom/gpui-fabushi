@@ -11,7 +11,7 @@ use fabushi_subscription::budgets::{
     policy_matches_model,
 };
 use fabushi_subscription::payments::iap::{IapVerificationKey, verify_apple_storekit2_jws};
-use gpui_telegram_proto::{
+use fabushi_proto::{
     ApiKeyAccountKind, ApiKeyPermissionLevel, BudgetAudienceType, BudgetCoverage, BudgetPer,
     BudgetPolicy, BudgetScope, ScopedApiKey,
 };

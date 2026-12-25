@@ -9,7 +9,7 @@
 //! mapped back to exact OS logical coordinates, preventing HiDPI overshoot and stale-frame clicks.
 
 use crate::error::{EngineResult, RemoteEngineError};
-use gpui_telegram_proto::ActionTarget;
+use fabushi_proto::ActionTarget;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};

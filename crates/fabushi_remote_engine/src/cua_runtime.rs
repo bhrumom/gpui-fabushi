@@ -42,7 +42,7 @@ use crate::snapshot_store::{
 };
 use crate::trajectory::{RecordStepInput, TrajectoryRecorder};
 use crate::verify_state::{VerifyStateEngine, VerifyStateRequest};
-use gpui_telegram_proto::{
+use fabushi_proto::{
     ActionTarget, AgentCursorPresenceDto, AppInfoDto, CuaTrajectoryDto, CursorShape,
     HostCapabilitiesDto, InputDeliveryMode, NativeCursorOverlayConfigDto, RemoteControllerKind,
     RichCuaAction, VerifyStateResultDto, WindowCaptureMode, WindowInfoDto, WindowStateSnapshotDto,
@@ -3591,7 +3591,7 @@ fn format_action_target_summary(
 mod parity_tests {
     use super::*;
     use crate::accessibility::reset_headless_fixture_state;
-    use gpui_telegram_proto::remote_control_contracts::{
+    use fabushi_proto::remote_control_contracts::{
         RemoteControlMode, RemoteControllerKind, RemoteSessionDto,
     };
 

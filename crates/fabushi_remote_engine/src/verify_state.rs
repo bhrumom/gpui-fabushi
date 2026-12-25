@@ -9,7 +9,7 @@ use crate::capture::{CaptureFormat, ScreenCaptureEngine};
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::is_headless_test_env;
 use crate::snapshot_store::SnapshotStore;
-use gpui_telegram_proto::{
+use fabushi_proto::{
     AccessibilityNodeDto, PredicateEvalDto, StatePredicateDto, StatePredicateKind, VerifyOutcome,
     VerifyStateResultDto, WindowInfoDto,
 };

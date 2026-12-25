@@ -119,7 +119,7 @@ def t4_w03_rapid_50_swipe_tiktok_burst_and_momentum_workload(ctx: RunContext) ->
     check(storm["timerLeakDelta"] <= 0 and storm["intervalLeakDelta"] <= 0 and storm["listenerLeakDelta"] <= 0, f"T4-W03: 50-swipe storm leaked resources: {storm}")
     br = run_node_vm_probe("bridge_fast_ready_and_lifecycle", repo_root=ctx.repo_root)
     check(br["hostScrollBlockedJsWheel"] and br["swipeLockBlockedMomentum"], "T4-W03: momentum double-jump protection failed")
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
     check_in("scrollWheel:", wk, "T4-W03: macOS native scrollWheel: missing")
     check_in("momentumPhase", wk, "T4-W03: macOS momentumPhase guard missing")
 
@@ -142,7 +142,7 @@ def t4_w05_cloud_feed_entry_etag304_single_hash_and_active_first(ctx: RunContext
     fleet = get_fleet_summary(ctx, verify_node=False)
     iot = fleet["by_slug"]["inside-one-token"]
     check(iot["size_bytes"] > 7_000_000, "T4-W05: inside-one-token.fapp (8.2MB) present & verified")
-    ss = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs")
+    ss = ctx.read_repo_file("crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs")
     ws = _desktop_scenes_joined(ctx)
     harness = _harness_joined(ctx) + "\n" + _apps_harness_joined(ctx)
     check_in("list_fapp_catalog_if_modified", ss, "T4-W05: ETag 304 catalog sync missing")
@@ -173,15 +173,15 @@ def t4_w06_complete_106_fapp_fleet_integrity_dpr_and_syntax(ctx: RunContext) -> 
 def t4_w07_headless_gpui_stress_render_budget_and_cef_recycler(ctx: RunContext) -> None:
     """T4-W07: Headless GPUI ScenesWorkspace Stress, Render-Budget & Cross-Platform CEF Recycler Workload."""
     ws = _desktop_scenes_joined(ctx)
-    surf = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
     check_regex(r"cef_pool\.recycle_outside|cef_pool\.take_recycled_handle", ws, "T4-W07: CEF recycler missing")
     check_in("swipe_browse_passthrough", surf, "T4-W07: CEF swipe_browse_passthrough missing")
     rc1, o1, e1 = run_cargo_serialized(
-        ctx, ["test", "--offline", "-p", "gpui_telegram_desktop", "--test", "fabushi_scenes_desktop_tests", "--", "--test-threads=1"]
+        ctx, ["test", "--offline", "-p", "fabushi_desktop", "--test", "fabushi_scenes_desktop_tests", "--", "--test-threads=1"]
     )
     check_eq(rc1, 0, f"T4-W07: fabushi_scenes_desktop_tests failed:\n{o1[-600:]}\n{e1[-600:]}")
     rc2, o2, e2 = run_cargo_serialized(
-        ctx, ["test", "--offline", "-p", "gpui_telegram_desktop", "--test", "fabushi_scenes_perf_tests", "--", "--test-threads=1"]
+        ctx, ["test", "--offline", "-p", "fabushi_desktop", "--test", "fabushi_scenes_perf_tests", "--", "--test-threads=1"]
     )
     check_eq(rc2, 0, f"T4-W07: fabushi_scenes_perf_tests failed:\n{o2[-600:]}\n{e2[-600:]}")
 
@@ -216,14 +216,14 @@ def t4_w08_end_to_end_v269_release_and_guardrails_certification(ctx: RunContext)
     cargo = ctx.read_repo_file("Cargo.toml")
     check_eq(read_workspace_version(cargo), "2.69.0", "T4-W08: Cargo.toml workspace version != 2.69.0")
     lock = ctx.read_repo_file("Cargo.lock")
-    for pkg in ("fabushi_harness", "gpui_telegram_desktop", "gpui_telegram_server"):
+    for pkg in ("fabushi_harness", "fabushi_desktop", "fabushi_server"):
         m = re.search(rf'name\s*=\s*"{pkg}"\s*\nversion\s*=\s*"([^"]+)"', lock)
         check(m is not None, f"T4-W08: package `{pkg}` missing from Cargo.lock")
         check_eq(m.group(1), "2.69.0", f"T4-W08: Cargo.lock version for `{pkg}` != 2.69.0")
     check_in('"2.69.0"', ctx.read_repo_file("scripts/macos/FabushiInstaller.swift"), "T4-W08: FabushiInstaller.swift != 2.69.0")
     check_in('version: str = "2.69.0"', ctx.read_repo_file("scripts/macos/generate_dmg_background.py"), "T4-W08: generate_dmg_background.py != 2.69.0")
     check_in('#define AppVersion "2.69.0"', ctx.read_repo_file("scripts/windows/FabushiSetup.iss"), "T4-W08: FabushiSetup.iss != 2.69.0")
-    wn = json.loads(ctx.read_repo_file("crates/gpui_telegram_desktop/assets/whats_new_releases.json"))[0]
+    wn = json.loads(ctx.read_repo_file("crates/fabushi_desktop/assets/whats_new_releases.json"))[0]
     check_eq(wn.get("version"), "2.69.0", "T4-W08: whats_new top version != 2.69.0")
     wn_str = json.dumps(wn, ensure_ascii=False)
     for legacy in LEGACY_BRAND_STRINGS:

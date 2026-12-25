@@ -1,7 +1,7 @@
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::ipc::LocalIpcClient;
 use crate::terminal::is_inside_mux;
-use gpui_telegram_proto::remote_control_contracts::TerminalSessionDto;
+use fabushi_proto::remote_control_contracts::TerminalSessionDto;
 use std::io::Write;
 use std::time::Duration;
 

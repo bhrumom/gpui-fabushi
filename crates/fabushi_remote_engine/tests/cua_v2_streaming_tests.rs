@@ -36,7 +36,7 @@ use fabushi_remote_engine::trajectory::{
     probe_ffmpeg_availability,
 };
 use fabushi_remote_engine::verify_state::VerifyStateRequest;
-use gpui_telegram_proto::{
+use fabushi_proto::{
     AccessibilityNodeDto, ActionTarget, AgentCursorPresenceDto, CuaTrajectoryDto, DisplayInfoDto,
     InputDeliveryMode, NativeCursorOverlayConfigDto, NativeCursorOverlayStyle, PredicateEvalDto,
     RemoteControlMode, RemoteControllerKind, RemoteSessionDto, StatePredicateDto,
@@ -868,7 +868,7 @@ fn cursor_overlay_plans_120hz_trajectory_and_tracks_chips_and_stream_liveness() 
                 active_action: Some("move".to_string()),
                 is_human: false,
                 updated_at_ms: t0,
-                cursor_shape: Some(gpui_telegram_proto::CursorShape::Arrow),
+                cursor_shape: Some(fabushi_proto::CursorShape::Arrow),
                 ..Default::default()
             },
             t0,
@@ -886,7 +886,7 @@ fn cursor_overlay_plans_120hz_trajectory_and_tracks_chips_and_stream_liveness() 
                 active_action: Some("click".to_string()),
                 is_human: false,
                 updated_at_ms: t0 + 120,
-                cursor_shape: Some(gpui_telegram_proto::CursorShape::Pointer),
+                cursor_shape: Some(fabushi_proto::CursorShape::Pointer),
                 key_combo_chip: Some("⌘C".to_string()),
                 delivery_chip: Some("bg".to_string()),
                 target_chip: Some("som".to_string()),
@@ -902,7 +902,7 @@ fn cursor_overlay_plans_120hz_trajectory_and_tracks_chips_and_stream_liveness() 
         .expect("120Hz trajectory planned on move");
     assert!(traj.samples.len() >= 20);
     let chips = overlay.chips_snapshot();
-    assert_eq!(chips.cursor_shape, gpui_telegram_proto::CursorShape::Pointer);
+    assert_eq!(chips.cursor_shape, fabushi_proto::CursorShape::Pointer);
     assert_eq!(chips.key_combo_chip.as_deref(), Some("⌘C"));
     assert_eq!(chips.delivery_chip.as_deref(), Some("bg"));
     assert_eq!(chips.target_chip.as_deref(), Some("som"));

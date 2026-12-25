@@ -2270,19 +2270,19 @@ dependencies = [
  "chacha20poly1305",
  "chrono",
  "ed25519-dalek",
+ "fabushi_agent",
+ "fabushi_client",
+ "fabushi_community",
+ "fabushi_core",
+ "fabushi_desktop",
+ "fabushi_media",
  "fabushi_miniapp",
+ "fabushi_proto",
+ "fabushi_server",
+ "fabushi_test_harness",
+ "fabushi_webrtc",
  "futures",
  "gpui",
- "gpui_telegram_agent",
- "gpui_telegram_client",
- "gpui_telegram_community",
- "gpui_telegram_core",
- "gpui_telegram_desktop",
- "gpui_telegram_media",
- "gpui_telegram_proto",
- "gpui_telegram_server",
- "gpui_telegram_test_harness",
- "gpui_telegram_webrtc",
  "hkdf",
  "image",
  "parking_lot",
@@ -2576,11 +2576,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabushi_agent"
+version = "3.0.0-beta.4"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bot-browser",
+ "browser-policy",
+ "chacha20poly1305",
+ "chrono",
+ "fabushi-messaging-core",
+ "fabushi_community",
+ "fabushi_core",
+ "fabushi_harness",
+ "fabushi_media",
+ "fabushi_proto",
+ "getrandom 0.2.17",
+ "hkdf",
+ "libc",
+ "mahayana-host-protocol",
+ "mahayana-host-runtime",
+ "mahayana-node-agent-coordinator",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "fabushi_app"
 version = "3.0.0-beta.4"
 dependencies = [
- "gpui_telegram_cli",
- "gpui_telegram_desktop",
+ "fabushi_cli",
+ "fabushi_desktop",
  "serde_json",
  "tokio",
  "tracing-subscriber",
@@ -2588,8 +2622,169 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabushi_cli"
+version = "3.0.0-beta.4"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "fabushi_client",
+ "fabushi_core",
+ "fabushi_harness",
+ "fabushi_miniapp",
+ "fabushi_proto",
+ "fabushi_remote_engine",
+ "fabushi_server",
+ "fabushi_ui_specs",
+ "flate2",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing-subscriber",
+ "zip",
+]
+
+[[package]]
 name = "fabushi_cli_shim"
 version = "3.0.0-beta.4"
+
+[[package]]
+name = "fabushi_client"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "argon2",
+ "atproto_core",
+ "atproto_pds",
+ "atproto_relay",
+ "axum",
+ "base64 0.22.1",
+ "bsky_appview",
+ "bsky_feedgen",
+ "bsky_ozone",
+ "chacha20poly1305",
+ "chrono",
+ "ed25519-dalek",
+ "fabushi-messaging-core",
+ "fabushi_community",
+ "fabushi_core",
+ "fabushi_media",
+ "fabushi_proto",
+ "fabushi_remote_engine",
+ "futures",
+ "getrandom 0.2.17",
+ "hkdf",
+ "hmac",
+ "libc",
+ "mahayana-node-agent-coordinator",
+ "opencode_core",
+ "parking_lot",
+ "pbkdf2",
+ "reqwest",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "tracing",
+ "uuid",
+ "x25519-dalek",
+ "zeroize",
+ "zip",
+ "zstd",
+]
+
+[[package]]
+name = "fabushi_community"
+version = "0.1.0"
+dependencies = [
+ "fabushi_core",
+ "fabushi_proto",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tantivy",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "fabushi_core"
+version = "3.0.0-beta.4"
+dependencies = [
+ "aes",
+ "cbc",
+ "chrono",
+ "fabushi-messaging-core",
+ "futures",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "fabushi_desktop"
+version = "3.0.0-beta.4"
+dependencies = [
+ "argon2",
+ "async-trait",
+ "atproto_core",
+ "base64 0.22.1",
+ "bot-browser",
+ "browser-policy",
+ "cc",
+ "chrono",
+ "fabushi-messaging-core",
+ "fabushi_agent",
+ "fabushi_client",
+ "fabushi_community",
+ "fabushi_core",
+ "fabushi_harness",
+ "fabushi_media",
+ "fabushi_miniapp",
+ "fabushi_proto",
+ "fabushi_remote_engine",
+ "fabushi_subscription",
+ "fabushi_ui_specs",
+ "fabushi_webrtc",
+ "futures",
+ "getrandom 0.2.17",
+ "gpui",
+ "image",
+ "mahayana-host-runtime",
+ "mahayana-node-agent-coordinator",
+ "objc",
+ "opencode_core",
+ "p256",
+ "parking_lot",
+ "qrcode",
+ "raw-window-handle",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tiny-skia",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
 
 [[package]]
 name = "fabushi_harness"
@@ -2605,11 +2800,11 @@ dependencies = [
  "chrono-tz",
  "ed25519-dalek",
  "encoding_rs",
+ "fabushi_proto",
  "fabushi_subscription",
  "flate2",
  "fs2",
  "getrandom 0.2.17",
- "gpui_telegram_proto",
  "hex",
  "hkdf",
  "hmac",
@@ -2642,6 +2837,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabushi_media"
+version = "0.1.0"
+dependencies = [
+ "fabushi_core",
+ "image",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "fabushi_miniapp"
 version = "1.6.10"
 dependencies = [
@@ -2663,17 +2870,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabushi_proto"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "fabushi-messaging-core",
+ "fabushi_core",
+ "mahayana-node-agent-coordinator",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
 name = "fabushi_remote_daemon"
 version = "3.0.0-beta.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "fabushi_proto",
  "fabushi_remote_engine",
  "flate2",
  "futures",
  "getrandom 0.2.17",
- "gpui_telegram_proto",
  "hex",
  "hmac",
  "parking_lot",
@@ -2702,9 +2923,9 @@ dependencies = [
  "core-foundation-sys",
  "core-graphics 0.25.0",
  "enigo",
+ "fabushi_core",
+ "fabushi_proto",
  "foreign-types",
- "gpui_telegram_core",
- "gpui_telegram_proto",
  "image",
  "libc",
  "memmap2",
@@ -2724,14 +2945,90 @@ dependencies = [
 ]
 
 [[package]]
+name = "fabushi_server"
+version = "3.0.0-beta.4"
+dependencies = [
+ "argon2",
+ "async-trait",
+ "atproto_core",
+ "atproto_pds",
+ "atproto_relay",
+ "axum",
+ "base64 0.22.1",
+ "bot-browser",
+ "bsky_appview",
+ "bsky_feedgen",
+ "bsky_ozone",
+ "chacha20poly1305",
+ "chrono",
+ "crossbeam-queue",
+ "ed25519-dalek",
+ "fabushi-messaging-core",
+ "fabushi_agent",
+ "fabushi_client",
+ "fabushi_community",
+ "fabushi_core",
+ "fabushi_harness",
+ "fabushi_media",
+ "fabushi_miniapp",
+ "fabushi_proto",
+ "fabushi_subscription",
+ "fabushi_webrtc",
+ "flate2",
+ "futures",
+ "getrandom 0.2.17",
+ "hkdf",
+ "hmac",
+ "mahayana-host-runtime",
+ "mahayana-node-agent-coordinator",
+ "p256",
+ "parking_lot",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "subtle",
+ "tantivy",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
 name = "fabushi_subscription"
 version = "0.1.0"
 dependencies = [
- "gpui_telegram_proto",
+ "fabushi_proto",
  "p256",
  "ring",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "fabushi_test_harness"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "fabushi_server",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2744,6 +3041,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unicode-normalization",
+]
+
+[[package]]
+name = "fabushi_webrtc"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "fabushi_core",
+ "parking_lot",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "webrtc",
 ]
 
 [[package]]
@@ -3552,317 +3863,6 @@ dependencies = [
  "arrayvec",
  "log",
  "rayon",
-]
-
-[[package]]
-name = "gpui_telegram_agent"
-version = "3.0.0-beta.4"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bot-browser",
- "browser-policy",
- "chacha20poly1305",
- "chrono",
- "fabushi-messaging-core",
- "fabushi_harness",
- "getrandom 0.2.17",
- "gpui_telegram_community",
- "gpui_telegram_core",
- "gpui_telegram_media",
- "gpui_telegram_proto",
- "hkdf",
- "libc",
- "mahayana-host-protocol",
- "mahayana-host-runtime",
- "mahayana-node-agent-coordinator",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "gpui_telegram_cli"
-version = "3.0.0-beta.4"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "fabushi_harness",
- "fabushi_miniapp",
- "fabushi_remote_engine",
- "fabushi_ui_specs",
- "flate2",
- "gpui_telegram_client",
- "gpui_telegram_core",
- "gpui_telegram_proto",
- "gpui_telegram_server",
- "hex",
- "reqwest",
- "serde",
- "serde_json",
- "tar",
- "tempfile",
- "tokio",
- "tower",
- "tracing-subscriber",
- "zip",
-]
-
-[[package]]
-name = "gpui_telegram_client"
-version = "0.1.0"
-dependencies = [
- "aes",
- "argon2",
- "atproto_core",
- "atproto_pds",
- "atproto_relay",
- "axum",
- "base64 0.22.1",
- "bsky_appview",
- "bsky_feedgen",
- "bsky_ozone",
- "chacha20poly1305",
- "chrono",
- "ed25519-dalek",
- "fabushi-messaging-core",
- "fabushi_remote_engine",
- "futures",
- "getrandom 0.2.17",
- "gpui_telegram_community",
- "gpui_telegram_core",
- "gpui_telegram_media",
- "gpui_telegram_proto",
- "hkdf",
- "hmac",
- "libc",
- "mahayana-node-agent-coordinator",
- "opencode_core",
- "parking_lot",
- "pbkdf2",
- "reqwest",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.24.0",
- "tracing",
- "uuid",
- "x25519-dalek",
- "zeroize",
- "zip",
- "zstd",
-]
-
-[[package]]
-name = "gpui_telegram_community"
-version = "0.1.0"
-dependencies = [
- "gpui_telegram_core",
- "gpui_telegram_proto",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tantivy",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "gpui_telegram_core"
-version = "3.0.0-beta.4"
-dependencies = [
- "aes",
- "cbc",
- "chrono",
- "fabushi-messaging-core",
- "futures",
- "schemars",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "gpui_telegram_desktop"
-version = "3.0.0-beta.4"
-dependencies = [
- "argon2",
- "async-trait",
- "atproto_core",
- "base64 0.22.1",
- "bot-browser",
- "browser-policy",
- "cc",
- "chrono",
- "fabushi-messaging-core",
- "fabushi_harness",
- "fabushi_miniapp",
- "fabushi_remote_engine",
- "fabushi_subscription",
- "fabushi_ui_specs",
- "futures",
- "getrandom 0.2.17",
- "gpui",
- "gpui_telegram_agent",
- "gpui_telegram_client",
- "gpui_telegram_community",
- "gpui_telegram_core",
- "gpui_telegram_media",
- "gpui_telegram_proto",
- "gpui_telegram_webrtc",
- "image",
- "mahayana-host-runtime",
- "mahayana-node-agent-coordinator",
- "objc",
- "opencode_core",
- "p256",
- "parking_lot",
- "qrcode",
- "raw-window-handle",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tiny-skia",
- "tokio",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "gpui_telegram_media"
-version = "0.1.0"
-dependencies = [
- "gpui_telegram_core",
- "image",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "gpui_telegram_proto"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "fabushi-messaging-core",
- "gpui_telegram_core",
- "mahayana-node-agent-coordinator",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "uuid",
-]
-
-[[package]]
-name = "gpui_telegram_server"
-version = "3.0.0-beta.4"
-dependencies = [
- "argon2",
- "async-trait",
- "atproto_core",
- "atproto_pds",
- "atproto_relay",
- "axum",
- "base64 0.22.1",
- "bot-browser",
- "bsky_appview",
- "bsky_feedgen",
- "bsky_ozone",
- "chacha20poly1305",
- "chrono",
- "crossbeam-queue",
- "ed25519-dalek",
- "fabushi-messaging-core",
- "fabushi_harness",
- "fabushi_miniapp",
- "fabushi_subscription",
- "flate2",
- "futures",
- "getrandom 0.2.17",
- "gpui_telegram_agent",
- "gpui_telegram_client",
- "gpui_telegram_community",
- "gpui_telegram_core",
- "gpui_telegram_media",
- "gpui_telegram_proto",
- "gpui_telegram_webrtc",
- "hkdf",
- "hmac",
- "mahayana-host-runtime",
- "mahayana-node-agent-coordinator",
- "p256",
- "parking_lot",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "subtle",
- "tantivy",
- "tar",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite 0.24.0",
- "tokio-util",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "zeroize",
- "zip",
-]
-
-[[package]]
-name = "gpui_telegram_test_harness"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "gpui_telegram_server",
- "reqwest",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "gpui_telegram_webrtc"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "gpui_telegram_core",
- "parking_lot",
- "rustls",
- "serde",
- "serde_json",
- "tokio",
- "webrtc",
 ]
 
 [[package]]

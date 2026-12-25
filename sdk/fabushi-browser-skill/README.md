@@ -11,7 +11,7 @@ This package distributes the **Two-Layer Version-Locked `fabushi-browser` Agent 
 ## Why Two Layers?
 
 1. **Layer 1 — Thin Entry Skill (`SKILL.md` + `references/`)**: Lightweight, stable across releases, packaged into all 10 host plugins or installed locally via `fabushi browser install-skill`. It instructs the agent to run `fabushi browser skill` before starting any browser task.
-2. **Layer 2 — Embedded Binary Guide (`fabushi browser skill`)**: Compiled directly inside the `fabushi` CLI binary (`crates/gpui_telegram_cli/src/browser_cmd.rs`). It auto-detects the OS (`macos` / `windows` / `linux`), prints exact IPC socket paths, Code-Mode JS API (`fabushi browser js <<'EOF'`), round-end status line conventions, and guarantees **zero documentation drift**.
+2. **Layer 2 — Embedded Binary Guide (`fabushi browser skill`)**: Compiled directly inside the `fabushi` CLI binary (`crates/fabushi_cli/src/browser_cmd.rs`). It auto-detects the OS (`macos` / `windows` / `linux`), prints exact IPC socket paths, Code-Mode JS API (`fabushi browser js <<'EOF'`), round-end status line conventions, and guarantees **zero documentation drift**.
 
 ## Packaging (All 10 Agent Hosts)
 

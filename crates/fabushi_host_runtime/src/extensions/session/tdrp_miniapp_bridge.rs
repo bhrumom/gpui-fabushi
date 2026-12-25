@@ -1,4 +1,4 @@
-//! Telegram / TDRP MiniApp Bridge, Package Verification, Launch Sessions, Grants, and Protocol Handling.
+//! Fabushi / TDRP MiniApp Bridge, Package Verification, Launch Sessions, Grants, and Protocol Handling.
 
 use super::*;
 

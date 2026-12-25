@@ -33,7 +33,7 @@ mod imp {
     use core_foundation_sys::data::CFDataRef;
     use core_foundation_sys::dictionary::CFDictionaryRef;
     use core_foundation_sys::string::{CFStringGetTypeID, CFStringRef};
-    use gpui_telegram_proto::AccessibilityNodeDto;
+    use fabushi_proto::AccessibilityNodeDto;
     use parking_lot::Mutex;
     use std::collections::{BTreeMap, HashMap};
     use std::ffi::c_void;

@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use gpui_telegram_proto::computer_contracts::{InputDeliveryMode, TrajectoryStepDto};
-use gpui_telegram_proto::remote_control_contracts::{StreamTargetKind, WindowStreamFrameDto};
+use fabushi_proto::computer_contracts::{InputDeliveryMode, TrajectoryStepDto};
+use fabushi_proto::remote_control_contracts::{StreamTargetKind, WindowStreamFrameDto};
 
 use super::*;
 use crate::security::approval::ApprovalLedger;

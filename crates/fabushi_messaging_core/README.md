@@ -5,7 +5,7 @@ Fabushi self-hosted messaging foundation.
 Goals:
 
 - one Rust message runtime for humans, AI agents and bots;
-- no Telegram server dependency;
+- no Fabushi server dependency;
 - contacts, bots, groups, channels and automated agents share one actor model;
 - desktop Electron, mobile native clients and web clients consume the same events.
 

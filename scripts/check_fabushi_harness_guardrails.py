@@ -10,8 +10,8 @@ Fast (<2s), zero-external-dependency Python 3 gate enforcing 7 invariants:
       in `crates/orca_ide/src/facade.rs` and `crates/fabushi_harness/src/vault.rs`
   H4. Zero hardcoded `default_app_ax_nodes` in `crates/orca_ide/src/system_services.rs`
       and zero `synthesize_turn_answer` in `crates/fabushi_harness/src/**`
-  H5. CLI dependency isolation: `crates/gpui_telegram_cli/Cargo.toml` must not depend
-      on `gpui_telegram_desktop` (supports `--allow-pending-m4` transitional reporting)
+  H5. CLI dependency isolation: `crates/fabushi_cli/Cargo.toml` must not depend
+      on `fabushi_desktop` (supports `--allow-pending-m4` transitional reporting)
   H6. Repository governance doc `AGENTS.md` completeness (`>= 1,000` bytes + anchors)
   H7. `crates/fabushi_harness/Cargo.toml` genuinely depends on `opencode_core`,
       `browser-policy`, and `bot-browser` in production `[dependencies]`
@@ -670,42 +670,42 @@ def rule_h4_no_fake_ax_or_llm(repo_root: Path) -> RuleResult:
 
 
 # ---------------------------------------------------------------------------
-# H5: CLI Dependency Isolation (`gpui_telegram_cli` must not depend on Desktop)
+# H5: CLI Dependency Isolation (`fabushi_cli` must not depend on Desktop)
 # ---------------------------------------------------------------------------
 
 def check_h5_cli_cargo_toml(
     rel_path: str, toml_text: str, *, allow_pending_m4: bool = False
 ) -> RuleResult:
-    """Validate that `gpui_telegram_cli/Cargo.toml` does not depend on `gpui_telegram_desktop`."""
+    """Validate that `fabushi_cli/Cargo.toml` does not depend on `fabushi_desktop`."""
     all_deps = extract_cargo_dependencies(
         toml_text, include_dev=True, include_build=True
     )
-    has_desktop_dep = "gpui_telegram_desktop" in all_deps
+    has_desktop_dep = "fabushi_desktop" in all_deps
 
     if not has_desktop_dep:
         return RuleResult(
             rule_id="H5",
-            title="CLI dependency isolation (gpui_telegram_cli free of gpui_telegram_desktop)",
+            title="CLI dependency isolation (fabushi_cli free of fabushi_desktop)",
             passed=True,
             status="PASS",
             details=[
-                f"{rel_path}: verified zero `gpui_telegram_desktop` dependency across all Cargo dependency sections"
+                f"{rel_path}: verified zero `fabushi_desktop` dependency across all Cargo dependency sections"
             ],
         )
 
-    hit_lines = _find_toml_dep_lines(toml_text, "gpui_telegram_desktop")
+    hit_lines = _find_toml_dep_lines(toml_text, "fabushi_desktop")
     line_suffix = (
         f" (line {', '.join(str(n) for n in hit_lines)})" if hit_lines else ""
     )
     msg = (
-        f"{rel_path}{line_suffix}: forbidden reverse dependency on `gpui_telegram_desktop` "
+        f"{rel_path}{line_suffix}: forbidden reverse dependency on `fabushi_desktop` "
         "(must extract pure evaluators to `fabushi_ui_specs` and remove Desktop from CLI)"
     )
 
     if allow_pending_m4:
         return RuleResult(
             rule_id="H5",
-            title="CLI dependency isolation (gpui_telegram_cli free of gpui_telegram_desktop)",
+            title="CLI dependency isolation (fabushi_cli free of fabushi_desktop)",
             passed=True,
             status="PENDING_M4",
             details=[f"Inspected {rel_path} with --allow-pending-m4 transitional flag"],
@@ -716,7 +716,7 @@ def check_h5_cli_cargo_toml(
 
     return RuleResult(
         rule_id="H5",
-        title="CLI dependency isolation (gpui_telegram_cli free of gpui_telegram_desktop)",
+        title="CLI dependency isolation (fabushi_cli free of fabushi_desktop)",
         passed=False,
         status="FAIL",
         details=[f"Inspected {rel_path} (strict mode)"],
@@ -730,12 +730,12 @@ def check_h5_cli_cargo_toml(
 def rule_h5_cli_dep_isolation(
     repo_root: Path, *, allow_pending_m4: bool = False
 ) -> RuleResult:
-    rel = "crates/gpui_telegram_cli/Cargo.toml"
+    rel = "crates/fabushi_cli/Cargo.toml"
     path = repo_root / rel
     if not path.is_file():
         return RuleResult(
             rule_id="H5",
-            title="CLI dependency isolation (gpui_telegram_cli free of gpui_telegram_desktop)",
+            title="CLI dependency isolation (fabushi_cli free of fabushi_desktop)",
             passed=False,
             status="FAIL",
             details=[],
@@ -1014,28 +1014,28 @@ def _st_4_h4_no_fake_ax_or_llm() -> None:
 
 def _st_5_h5_cli_dep_isolation() -> None:
     clean_toml = (
-        "[package]\nname = \"gpui_telegram_cli\"\n\n"
+        "[package]\nname = \"fabushi_cli\"\n\n"
         "[dependencies]\n"
-        "# gpui_telegram_desktop = { workspace = true }\n"
+        "# fabushi_desktop = { workspace = true }\n"
         "fabushi_ui_specs = { workspace = true }\n"
     )
-    res_clean = check_h5_cli_cargo_toml("crates/gpui_telegram_cli/Cargo.toml", clean_toml)
+    res_clean = check_h5_cli_cargo_toml("crates/fabushi_cli/Cargo.toml", clean_toml)
     _assert(res_clean.passed and res_clean.status == "PASS", "H5 rejected clean CLI Cargo.toml")
 
     coupled_cases = (
-        "[dependencies]\ngpui_telegram_desktop = { workspace = true }\n",
-        "[dependencies]\ndesktop_alias = { package = \"gpui_telegram_desktop\", path = \"../gpui_telegram_desktop\" }\n",
-        "[dependencies.gpui_telegram_desktop]\nworkspace = true\n",
-        "[dev-dependencies]\ngpui_telegram_desktop = { workspace = true }\n",
+        "[dependencies]\nfabushi_desktop = { workspace = true }\n",
+        "[dependencies]\ndesktop_alias = { package = \"fabushi_desktop\", path = \"../fabushi_desktop\" }\n",
+        "[dependencies.fabushi_desktop]\nworkspace = true\n",
+        "[dev-dependencies]\nfabushi_desktop = { workspace = true }\n",
     )
     for idx, bad_toml in enumerate(coupled_cases):
         res_strict = check_h5_cli_cargo_toml(
-            "crates/gpui_telegram_cli/Cargo.toml", bad_toml, allow_pending_m4=False
+            "crates/fabushi_cli/Cargo.toml", bad_toml, allow_pending_m4=False
         )
         _assert(not res_strict.passed and res_strict.status == "FAIL", f"H5 strict missed case #{idx}")
 
         res_pending = check_h5_cli_cargo_toml(
-            "crates/gpui_telegram_cli/Cargo.toml", bad_toml, allow_pending_m4=True
+            "crates/fabushi_cli/Cargo.toml", bad_toml, allow_pending_m4=True
         )
         _assert(
             res_pending.passed and res_pending.status == "PENDING_M4",

@@ -2,8 +2,8 @@
 
 - **文档日期**：2026-12-06
 - **覆盖仓库**：
-  - 主仓：`/home/antigravity/bhrumom/gpui-fabushi`（`bot-browser` / `browser-policy` / `fabushi_harness` / `gpui_telegram_agent` / `gpui_telegram_server` / `gpui_telegram_desktop`）
-  - 扩展仓：`/home/antigravity/fabushi-extension/fabushi-Extension`（`browser-extension/` v0.2.0 → **v1.0.0** + `crates/gpui_telegram_ext_wasm/`）
+  - 主仓：`/home/antigravity/bhrumom/gpui-fabushi`（`bot-browser` / `browser-policy` / `fabushi_harness` / `fabushi_agent` / `fabushi_server` / `fabushi_desktop`）
+  - 扩展仓：`/home/antigravity/fabushi-extension/fabushi-Extension`（`browser-extension/` v0.2.0 → **v1.0.0** + `crates/fabushi_ext_wasm/`）
 - **协议基线**：`fabushi-client-browser-v1`、`approval-sync-v1`
 - **文档状态**：已完成实现、跨平面安全复审、全量自动化验证与 v1.0.0 确定性打包交付（详见第 8 章实测实录）
 - **架构纪律**：严格遵循仓库根目录 `AGENTS.md` 单一 `Fabushi Harness` 内核、纯 `Fabushi` 对外品牌、6 条不可触碰工程红线与 `<= 800` 行/文件棘轮
@@ -14,13 +14,13 @@
 
 ### 1.1 背景与动机
 
-Fabushi 在 `2026-12-04` 已完成统一 Agent Harness 融合（`crates/fabushi_harness` 单一内核）与双层浏览器子代理框架（`crates/bot-browser` + `crates/browser-policy` + `gpui_telegram_agent::hermes::browser_subagent`）。然而现有 Chrome MV3 扩展仓（`fabushi-Extension` v0.2.0）仍停留在历史阶段，存在五大结构性短板：
+Fabushi 在 `2026-12-04` 已完成统一 Agent Harness 融合（`crates/fabushi_harness` 单一内核）与双层浏览器子代理框架（`crates/bot-browser` + `crates/browser-policy` + `fabushi_agent::hermes::browser_subagent`）。然而现有 Chrome MV3 扩展仓（`fabushi-Extension` v0.2.0）仍停留在历史阶段，存在五大结构性短板：
 
 1. **违反单一内核架构纪律**：扩展内置了独立多轮 LLM 代理循环 `ext_bot_runner.ts` 以及完整复刻桌面端四栏界面的 `workspace.html` / `HermesStudio.tsx`，与桌面 `FabushiLocalHarness` 及服务端 `/api/v1/fabushi/*` 形成第二套割裂运行时。
 2. **过度权限与检测暴露面**：`manifest.json` 申请了 `host_permissions: ["<all_urls>"]`、`content_scripts: ["<all_urls>"]` 全局注入与 `cookies` 权限，且开放了高危远程 `browser_evaluate` 与 `browser_manage_cookies` 工具，违背最小权限原则且易触发站点反自动化检测。
 3. **传输鉴权与跨端同步缺口**：旧版 WebSocket 桥接在 URL Query 中携带明文令牌（`?token=<jwt>` / `?token=<pairing_token>`），易在代理日志、进程参数或浏览器历史中泄露；同时缺乏无密码防钓鱼配对（Number-Matching Sign-In）、双向审批同步（`approval-sync-v1`）以及多用户群聊隔离（`only_requester`）。
-4. **桌面与内置 CEF 引擎割裂**：`gpui_telegram_agent` 尚未将用户共享的 Chrome 标签页作为一等 `BrowserSessionBackend`（`BrowserBackendKind::ChromeExtension`）纳入 `BrowserSessionRegistry` 与 `HostFactsCollector`（`BrowserHostFacts`）统一治理体系。
-5. **品牌残留与插件生态待升级**：扩展 UI 与 `manifest.json` 仍混用 `GPUI Telegram`、`Hermes`、`OpenBot` 等历史代号；`fabushi_harness::marketplace` 尚未对齐插件包版本校验、条件缓存 `ETag`、`pinned_skills` 与安全预览深链 `fabushi://plugins/<slug>`。
+4. **桌面与内置 CEF 引擎割裂**：`fabushi_agent` 尚未将用户共享的 Chrome 标签页作为一等 `BrowserSessionBackend`（`BrowserBackendKind::ChromeExtension`）纳入 `BrowserSessionRegistry` 与 `HostFactsCollector`（`BrowserHostFacts`）统一治理体系。
+5. **品牌残留与插件生态待升级**：扩展 UI 与 `manifest.json` 仍混用 `Fabushi`、`Hermes`、`OpenBot` 等历史代号；`fabushi_harness::marketplace` 尚未对齐插件包版本校验、条件缓存 `ETag`、`pinned_skills` 与安全预览深链 `fabushi://plugins/<slug>`。
 
 ### 1.2 核心设计目标
 
@@ -29,7 +29,7 @@ Fabushi 在 `2026-12-04` 已完成统一 Agent Harness 融合（`crates/fabushi_
 - **全面超越 `openbot` 的 Fabushi 独有护城河**：
   1. **本地直连优先 + 云端中继容灾**：桌面端 `127.0.0.1` Loopback WS + Chrome Native Messaging（`com.fabushi.extension_host`）首选低延迟本地直连，无须登录云端即可联动；离线或跨设备时无缝故障转移至 Server Relay。
   2. **零 Query Token + 常量时间 HMAC-SHA256 挑战握手**：彻底消灭 URL 令牌泄露。
-  3. **Rust→WASM 本地提示词注入与敏感信息扫描**：复用 `gpui_telegram_ext_wasm` 在扩展侧即时检测间接提示词注入，并将结构化 `ExtResultFacts` 注入宿主不可伪造的 `[BROWSER_HOST_FACTS]`。
+  3. **Rust→WASM 本地提示词注入与敏感信息扫描**：复用 `fabushi_ext_wasm` 在扩展侧即时检测间接提示词注入，并将结构化 `ExtResultFacts` 注入宿主不可伪造的 `[BROWSER_HOST_FACTS]`。
   4. **值绑定一次性原子审批账本（`ApprovalLedger`）与 5+1 分类门控**：高敏操作永远禁止 `always` 永久放行，桌面与扩展双向实时消卡。
   5. **内置 CEF 156 E2EE 零知识 Vault vs Chrome 零填密硬边界**：明晰安全信任边界，绝不向 Chrome 扩展暴露任何用户密码或 Vault 密钥。
 
@@ -61,7 +61,7 @@ flowchart TD
         Offscreen["offscreen.html (侧栏关闭且开启共享时的唯一 WS 保活宿主)"]
         BgSW["background.ts (MV3 Service Worker 调度 / 5+1 审批引擎 / 下载守卫 / Alt+Shift+S)"]
         CdpExec["client_browser_executor.ts (按需 CDP 1.3 Isolated World / 跨进程 iframe / Shadow-DOM 遮罩 / 30s detach)"]
-        WasmCore["gpui_telegram_ext_wasm (Rust->WASM 间接提示词注入扫描与 Markdown 提取)"]
+        WasmCore["fabushi_ext_wasm (Rust->WASM 间接提示词注入扫描与 Markdown 提取)"]
         Transport["bridge_transport.ts (双通道 fabushi-client-browser-v1 客户端)"]
     end
 
@@ -70,7 +70,7 @@ flowchart TD
         ChanB["Channel B 容灾: wss://server/api/v1/fabushi/browser/bridge (首帧 Bearer JWT) + /api/v1/fabushi/extension-sign-in/*"]
     end
 
-    subgraph Desktop["gpui_telegram_desktop (本地唯一 FabushiLocalHarness)"]
+    subgraph Desktop["fabushi_desktop (本地唯一 FabushiLocalHarness)"]
         ShellExt["shell_extension_bridge.rs (DesktopExtensionSnapshot / approval-sync-v1 / 轮换密钥 / 急停)"]
         SettingsUI["settings_browser.rs (Chrome Extension 分组卡 + 3选1 Number-Matching 审批卡)"]
         LoopbackSrv["ExtensionLoopbackServer (127.0.0.1 + ~/.fabushi/extension_bridge.json 0600 + Origin 校验)"]
@@ -78,7 +78,7 @@ flowchart TD
         CefEngine["Built-in CEF 156 Sidecar + 本地 E2EE CredentialVault (零凭据外泄)"]
     end
 
-    subgraph Server["gpui_telegram_server (AppState.extension_hub)"]
+    subgraph Server["fabushi_server (AppState.extension_hub)"]
         SignInRoutes["routes/extension_sign_in.rs (PKCE S256 / 3选1防枚举 / 限流 / SQLite)"]
         BridgeRoutes["routes/extension_bridge.rs (WS Relay <=2MiB / status / exec / emergency-stop)"]
     end
@@ -88,7 +88,7 @@ flowchart TD
         ExtBackend["bot-browser::ExtensionBridgeBackend (BrowserSessionBackend / ChromeExtension)"]
         HostFacts["bot-browser::HostFactsCollector (不可伪造 [BROWSER_HOST_FACTS])"]
         Policy["browser-policy (SSRF network / OriginPolicyConfig / download / 零 workspace=true)"]
-        Subagent["gpui_telegram_agent (BrowserSessionRegistry + BrowserSubagentManager 双引擎路由)"]
+        Subagent["fabushi_agent (BrowserSessionRegistry + BrowserSubagentManager 双引擎路由)"]
         Marketplace["fabushi_harness::marketplace (schema_version / catalog_etag / pinned_skills / fabushi://plugins/)"]
     end
 
@@ -340,7 +340,7 @@ sequenceDiagram
 | `dialog_blocked: Option<ExtDialogBlocked>` | CDP `Page.javascriptDialogOpening` 事件（立即返回不死锁） | `takeovers_triggered`（`TakeoverReason::SensitiveAction`） |
 | `user_denied: Option<ExtUserDenied>` | 5+1 审批引擎或桌面 `ApprovalLedger` 拒绝结果 | `user_denied_origins`（`UserDeniedOriginEvent`） |
 | `downloads: Vec<ExtDownloadFact>` | `chrome.downloads.onDeterminingFilename` 拦截记录 | `downloads`（`SandboxDownloadRecord` 元数据与拦截状态） |
-| `injection_detected: Option<ExtInjectionFact>` | `gpui_telegram_ext_wasm` 本地 WASM 扫描器 | `blocked_origins` / `takeovers_triggered` + 告警事实注入 |
+| `injection_detected: Option<ExtInjectionFact>` | `fabushi_ext_wasm` 本地 WASM 扫描器 | `blocked_origins` / `takeovers_triggered` + 告警事实注入 |
 
 ### 3.5 Native Messaging 与本地 `0600` 发现文件
 
@@ -396,7 +396,7 @@ sequenceDiagram
 
 ### 6.1 桌面端 `Settings > Browser` 与 `AppShell` 集成
 
-- **核心模块**：`crates/gpui_telegram_desktop/src/views/app_shell/shell_extension_bridge.rs`（`<= 800` 行）挂接至 `FabushiLocalHarness`，维护实时 `DesktopExtensionSnapshot`（桥接监听状态、端口、WS URL、已连接 `extension_id`/`version`、共享 Chrome 标签页列表、双向同步的 Allowed/Blocked 域名、跨端待审卡片、以及轮询自 `/api/v1/fabushi/extension-sign-in/requests` 的待确认登录请求）。
+- **核心模块**：`crates/fabushi_desktop/src/views/app_shell/shell_extension_bridge.rs`（`<= 800` 行）挂接至 `FabushiLocalHarness`，维护实时 `DesktopExtensionSnapshot`（桥接监听状态、端口、WS URL、已连接 `extension_id`/`version`、共享 Chrome 标签页列表、双向同步的 Allowed/Blocked 域名、跨端待审卡片、以及轮询自 `/api/v1/fabushi/extension-sign-in/requests` 的待确认登录请求）。
 - **`Settings > Browser` 新增 Chrome Extension 分组卡片**（纯 `Fabushi` 文案，严格遵守 R5 全部 9 个布局常量）：
   - 连接状态徽章（`Local Direct` / `Cloud Relay` / `Offline`）与共享 Chrome 标签页计数；
   - Native Messaging（`com.fabushi.extension_host`）与本地发现文件状态指示；
@@ -410,7 +410,7 @@ sequenceDiagram
 - **双模式接入**：
   - **Local Desktop Only 模式**：无需注册云端账号，直接经 Native Messaging / Loopback 与本机 Fabushi Desktop 联动；
   - **Cloud Sign-In 模式**：输入邮箱触发 PKCE S256 + Number-Matching 配对，在 SidePanel 清晰展示 2 位数字并在 Desktop 确认后自动完成会话交换与故障转移中继。
-- **100% 纯 `Fabushi` 品牌**：`manifest.json` 升级为 `name: "Fabushi"`、`short_name: "Fabushi"`、`version: "1.0.0"`，`package.json` 升级为 `1.0.0`，发布产物为确定性打包的 `fabushi-browser-extension-v1.0.0.zip` 与 `SHA256SUMS`；用户可见文本零 `GPUI Telegram` / `Hermes` / `OpenBot` / `Magpie` 残留（底层 `chrome.storage` 保留旧键名只读迁移回退）。
+- **100% 纯 `Fabushi` 品牌**：`manifest.json` 升级为 `name: "Fabushi"`、`short_name: "Fabushi"`、`version: "1.0.0"`，`package.json` 升级为 `1.0.0`，发布产物为确定性打包的 `fabushi-browser-extension-v1.0.0.zip` 与 `SHA256SUMS`；用户可见文本零 `Fabushi` / `Hermes` / `OpenBot` / `Magpie` 残留（底层 `chrome.storage` 保留旧键名只读迁移回退）。
 
 ---
 
@@ -439,23 +439,23 @@ sequenceDiagram
 |---|---|---|
 | `bot-browser` 协议 / Hub / Backend / Loopback 全量套件（10 测试目标） | `cargo test -p bot-browser --offline -- --test-threads=2` | **140 passed; 0 failed**（`lib` 26 + `backend_cdp_tests` 12 + `browser_subagent_sandbox_tests` 23 + `e2ee_sync_tests` 9 + `extension_bridge_tests` 7 + `orchestrator_tests` 10 + `script_app_tests` 20 + `session_import_tests` 7 + `sidecar_cdp_tests` 20 + `vault_tests` 6） |
 | `fabushi_harness` Marketplace 插件包演进测试 | `cargo test -p fabushi_harness --lib marketplace --offline -- --test-threads=2` | **5 passed; 0 failed**（124 filtered out） |
-| `gpui_telegram_agent` 扩展子代理双引擎与 `only_requester` 隔离测试 | `cargo test -p gpui_telegram_agent --test extension_subagent_tests --offline -- --test-threads=2` | **3 passed; 0 failed** |
-| `gpui_telegram_server` Number-Matching 登录、WS Relay 与 DB 迁移测试 | `cargo test -p gpui_telegram_server --test extension_sign_in_and_bridge_tests --test db_pts_messaging_tests --offline -- --test-threads=2` | **16 passed; 0 failed**（`extension_sign_in_and_bridge_tests` 8 + `db_pts_messaging_tests` 8） |
-| `gpui_telegram_desktop` 全测试目标编译检查 | `cargo check -p gpui_telegram_desktop --tests --offline` | **PASS**（exit 0） |
-| `gpui_telegram_desktop` 扩展桥接与 Settings UI 定向测试 | `cargo test -p gpui_telegram_desktop --lib --offline -- shell_extension_bridge settings_browser --test-threads=2` | **5 passed; 0 failed**（`shell_extension_bridge` 2 + `settings_browser` 3；202 filtered out） |
+| `fabushi_agent` 扩展子代理双引擎与 `only_requester` 隔离测试 | `cargo test -p fabushi_agent --test extension_subagent_tests --offline -- --test-threads=2` | **3 passed; 0 failed** |
+| `fabushi_server` Number-Matching 登录、WS Relay 与 DB 迁移测试 | `cargo test -p fabushi_server --test extension_sign_in_and_bridge_tests --test db_pts_messaging_tests --offline -- --test-threads=2` | **16 passed; 0 failed**（`extension_sign_in_and_bridge_tests` 8 + `db_pts_messaging_tests` 8） |
+| `fabushi_desktop` 全测试目标编译检查 | `cargo check -p fabushi_desktop --tests --offline` | **PASS**（exit 0） |
+| `fabushi_desktop` 扩展桥接与 Settings UI 定向测试 | `cargo test -p fabushi_desktop --lib --offline -- shell_extension_bridge settings_browser --test-threads=2` | **5 passed; 0 failed**（`shell_extension_bridge` 2 + `settings_browser` 3；202 filtered out） |
 | OpenCode 6 条不变式护栏 | `python3 scripts/check_opencode_guardrails.py` | **6/6 PASS**（R1–R6，3.849s；3,178 文件；9 个桌面布局 `pub const` 完好） |
 | Fabushi Harness 治理护栏 | `python3 scripts/check_fabushi_harness_guardrails.py` | **7/7 strict PASS**（H1–H7，0.996s；129 文件，最大 799L；`marketplace.rs` 672L） |
-| Ledger 闭环门禁 | `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo` | **Gates 1–5 & 6.1–6.6 PASS**（3,441 目标、194 `inherited/` 路径、1,897 符号、0 违规；Gate 6.7 源码与 `CAP-01..05` 违规数为 **0**，仅缺 Linux 宿主上本不存在的 macOS `dist/GPUI Telegram.app` 打包件） |
+| Ledger 闭环门禁 | `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo` | **Gates 1–5 & 6.1–6.6 PASS**（3,441 目标、194 `inherited/` 路径、1,897 符号、0 违规；Gate 6.7 源码与 `CAP-01..05` 违规数为 **0**，仅缺 Linux 宿主上本不存在的 macOS `dist/Fabushi.app` 打包件） |
 
 ### 8.2 Chrome MV3 扩展 v1.0.0 与跨平面线协议一致性验证（`fabushi-Extension`）
 
 | 验证项 | 执行命令 | 实测结果 |
 |---|---|---|
-| Rust→WASM Release 编译与清理 | `cargo build --manifest-path crates/gpui_telegram_ext_wasm/Cargo.toml --target wasm32-unknown-unknown --release && python3 scripts/clean_build_garbage.py` | **PASS**（0 B 构建垃圾残留） |
-| Rust→WASM 零导入 Node 冒烟测试 | `node crates/gpui_telegram_ext_wasm/tests/wasm_node_test.mjs` | **PASS**（`3184304 bytes, imports=0, pages=22->22`） |
+| Rust→WASM Release 编译与清理 | `cargo build --manifest-path crates/fabushi_ext_wasm/Cargo.toml --target wasm32-unknown-unknown --release && python3 scripts/clean_build_garbage.py` | **PASS**（0 B 构建垃圾残留） |
+| Rust→WASM 零导入 Node 冒烟测试 | `node crates/fabushi_ext_wasm/tests/wasm_node_test.mjs` | **PASS**（`3184304 bytes, imports=0, pages=22->22`） |
 | TypeScript 类型检查 | `npm --prefix browser-extension run typecheck` | **PASS**（0 errors） |
 | 扩展单元与线协议契约测试 | `npm --prefix browser-extension run test` | **18 passed; 0 failed**（6 suites，含紧急急停抗远端覆写回归） |
-| 精简 3 界面 MV3 构建 | `npm --prefix browser-extension run build` | **PASS**（`sidepanel.html` / `offscreen.html` / `background.js` / `manifest.json` v1.0.0 / `gpui_telegram_ext_wasm.wasm`） |
+| 精简 3 界面 MV3 构建 | `npm --prefix browser-extension run build` | **PASS**（`sidepanel.html` / `offscreen.html` / `background.js` / `manifest.json` v1.0.0 / `fabushi_ext_wasm.wasm`） |
 | 确定性 v1.0.0 打包与校验和 | `npm --prefix browser-extension run package && (cd browser-extension/release && sha256sum -c SHA256SUMS)` | **PASS**（`fabushi-browser-extension-v1.0.0.zip`，**649.0 KiB**，13 文件） |
 | 安全、品牌与线协议一致性审计 | 跨仓静态审查 + 契约核验 | **`WIRE_PARITY_OK`**：13 `ExtWireFrame` 标签、12 原子 `ExtBrowserCommand`、`HMAC-SHA256(secret, "{nonce}:{extension_id}:{device_id}")`、SHA-256 `args_hash`、`/v1/fabushi/ext`、`/api/v1/fabushi/browser/bridge`、`com.fabushi.extension_host` 100% 对齐；零 `<all_urls>`、零 `Runtime.enable`、零 `?token=`、零 `ext_bot_runner.ts`、零旧品牌泄露、`inherited/` 干净 |
 

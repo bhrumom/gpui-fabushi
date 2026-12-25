@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use gpui_telegram_proto::BillingUsageExportRow;
+use fabushi_proto::BillingUsageExportRow;
 
 /// Column header row emitted at the top of usage CSV exports.
 pub const USAGE_CSV_HEADER: &str = "event_id,timestamp_rfc3339,workspace_id,user_id,api_key_id,session_id,provider_id,model_id,billing_source,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_5m_tokens,cache_write_1h_tokens,list_cost_micros,charged_micros,allowance_ppm,ttft_ms,duration_ms";

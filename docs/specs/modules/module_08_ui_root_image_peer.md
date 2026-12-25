@@ -2,13 +2,13 @@
 
 ## Overview
 
-Module 08 Slice 9 provides foundational UI utilities, algorithms, image representations, peer visual elements, and global UI theme stylesheets for GPUI Telegram Desktop. This subsystem bridges low-level graphic utilities (color contrast analysis, round corner caching, integer color conversion), security heuristics (passcode strength estimation, Cyrillic transliteration), navigation and list utilities (search field controller, vertical list container, rows scroll cache), visual identity rendering (empty userpic generators, video userpic player, userpic shapes, monoforum masks, unread counter badges), and 21 comprehensive theme style sheets.
+Module 08 Slice 9 provides foundational UI utilities, algorithms, image representations, peer visual elements, and global UI theme stylesheets for Fabushi Desktop. This subsystem bridges low-level graphic utilities (color contrast analysis, round corner caching, integer color conversion), security heuristics (passcode strength estimation, Cyrillic transliteration), navigation and list utilities (search field controller, vertical list container, rows scroll cache), visual identity rendering (empty userpic generators, video userpic player, userpic shapes, monoforum masks, unread counter badges), and 21 comprehensive theme style sheets.
 
 This specification is authored in strict compliance with:
 - **Mandate #15 (Zero Tolerance for Boilerplate)**: All generic boilerplate stubs (`{ id, label, value }` Patterns A, B, C, D) are completely replaced with genuine domain models, exact mathematical algorithms, and authentic GPUI components.
 - **Mandate #17 (Dynamic Target File Architecture)**: Upstream C++ source files serve as the authoritative reading checklist. Target Rust/GPUI architecture decomposes Qt widgets into idiomatic GPUI elements, state holders, and theme sheets.
 - **Mandate #18 (Anti-Bluffing Protocol)**: Every component, algorithm, cache key, and metric cites exact upstream C++ implementation file line ranges (`.cpp:L<start>-L<end>`), header definitions (`.h:L<start>-L<end>`), and style tokens (`.style:L<start>-L<end>`), extracting anonymous-namespace `k...` constants and mathematical formulas.
-- **Mandate #19 (Zero-Omitted-File Reading Guarantee)**: Every single one of the 68 assigned upstream C++ and style files in `Telegram/SourceFiles/ui/` (root), `ui/image/`, and `ui/peer/` is accounted for in the 100% Per-File Reading Manifest below (`omitted_from_design_doc == 0`).
+- **Mandate #19 (Zero-Omitted-File Reading Guarantee)**: Every single one of the 68 assigned upstream C++ and style files in `Fabushi/SourceFiles/ui/` (root), `ui/image/`, and `ui/peer/` is accounted for in the 100% Per-File Reading Manifest below (`omitted_from_design_doc == 0`).
 - **Mandate #20 (Stream Hygiene)**: Authored in modular segments under 200 lines per call.
 
 ---
@@ -17,86 +17,86 @@ This specification is authored in strict compliance with:
 
 | # | Upstream C++ Source Path | Exact Line Range Read | Upstream Symbols & Classes | Extracted Constants & Logic | Dynamic Rust Target Module & Disposition |
 |---|---|---|---|---|---|
-| 1 | `Telegram/SourceFiles/ui/cached_round_corners.cpp` | `L1-L285` | Namespace Ui functions | kCachedCornerRadiusCount (L22), kLeft (L191) | `crates/gpui_telegram_desktop/src/components/ui/cached_round_corners.rs` (`CachedRoundCorners`, `gpui_ui_1to1`) |
-| 2 | `Telegram/SourceFiles/ui/cached_round_corners.h` | `L1-L82` | ImageRoundRadius (L12), CornersPixmaps (L16), CachedRoundCorners (L20) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/cached_round_corners.rs` (`CachedRoundCorners`, `gpui_ui_1to1`) |
-| 3 | `Telegram/SourceFiles/ui/color_contrast.cpp` | `L1-L142` | Namespace Ui functions | kGamutIterations (L15), kGamutEpsilon (L16) | `crates/gpui_telegram_desktop/src/components/ui/color_contrast.rs` (`ColorContrast`, `gpui_ui_1to1`) |
-| 4 | `Telegram/SourceFiles/ui/color_contrast.h` | `L1-L29` | QColor (L10), Lab (L14) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/color_contrast.rs` (`ColorContrast`, `gpui_ui_1to1`) |
-| 5 | `Telegram/SourceFiles/ui/color_indices.style` | `L1-L16` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/theme/ui/color_indices_style.rs` (`ColorIndicesStyleSheet`, `gpui_ui_1to1`) |
-| 6 | `Telegram/SourceFiles/ui/color_int_conversion.cpp` | `L1-L33` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/color_int_conversion.rs` (`ColorIntConversion`, `gpui_ui_1to1`) |
-| 7 | `Telegram/SourceFiles/ui/color_int_conversion.h` | `L1-L17` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/color_int_conversion.rs` (`ColorIntConversion`, `gpui_ui_1to1`) |
-| 8 | `Telegram/SourceFiles/ui/countryinput.cpp` | `L1-L201` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/countryinput.rs` (`Countryinput`, `gpui_ui_1to1`) |
-| 9 | `Telegram/SourceFiles/ui/countryinput.h` | `L1-L67` | InputField (L13), Info (L17), Show (L21) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/countryinput.rs` (`Countryinput`, `gpui_ui_1to1`) |
-| 10 | `Telegram/SourceFiles/ui/dynamic_thumbnails.cpp` | `L1-L1202` | MediaThumbnailMode (L35), PeerUserpic (L41), Subscribed (L51) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/dynamic_thumbnails.rs` (`DynamicThumbnails`, `gpui_ui_1to1`) |
-| 11 | `Telegram/SourceFiles/ui/dynamic_thumbnails.h` | `L1-L73` | DocumentData (L10), PeerData (L11), PhotoData (L12) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/dynamic_thumbnails.rs` (`DynamicThumbnails`, `gpui_ui_1to1`) |
-| 12 | `Telegram/SourceFiles/ui/empty_userpic.cpp` | `L1-L728` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/empty_userpic.rs` (`EmptyUserpic`, `gpui_ui_1to1`) |
-| 13 | `Telegram/SourceFiles/ui/empty_userpic.h` | `L1-L158` | EmptyUserpic (L14), BgColors (L16) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/empty_userpic.rs` (`EmptyUserpic`, `gpui_ui_1to1`) |
-| 14 | `Telegram/SourceFiles/ui/filter_icon_panel.cpp` | `L1-L477` | Namespace Ui functions | kHideTimeoutMs (L25), kIconsPerRow (L26) | `crates/gpui_telegram_desktop/src/components/ui/filter_icon_panel.rs` (`FilterIconPanel`, `gpui_ui_1to1`) |
-| 15 | `Telegram/SourceFiles/ui/filter_icon_panel.h` | `L1-L95` | FilterIcon (L18), PanelAnimation (L19), FilterIconChosen (L21) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/filter_icon_panel.rs` (`FilterIconPanel`, `gpui_ui_1to1`) |
-| 16 | `Telegram/SourceFiles/ui/filter_icons.cpp` | `L1-L341` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/filter_icons.rs` (`FilterIcons`, `gpui_ui_1to1`) |
-| 17 | `Telegram/SourceFiles/ui/filter_icons.h` | `L1-L81` | Icon (L12), ChatFilter (L17), FilterIcon (L22) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/filter_icons.rs` (`FilterIcons`, `gpui_ui_1to1`) |
-| 18 | `Telegram/SourceFiles/ui/filter_icons.style` | `L1-L160` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/theme/ui/filter_icons_style.rs` (`FilterIconsStyleSheet`, `gpui_ui_1to1`) |
-| 19 | `Telegram/SourceFiles/ui/grouped_layout.cpp` | `L1-L620` | Layouter (L17), ComplexLayouter (L57), Attempt (L69) | kMaxRatio (L444), kMinRatio (L445) | `crates/gpui_telegram_desktop/src/components/ui/grouped_layout.rs` (`GroupedLayout`, `gpui_ui_1to1`) |
-| 20 | `Telegram/SourceFiles/ui/grouped_layout.h` | `L1-L28` | GroupMediaLayout (L14) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/grouped_layout.rs` (`GroupedLayout`, `gpui_ui_1to1`) |
-| 21 | `Telegram/SourceFiles/ui/grouped_layout_geometry.cpp` | `L1-L28` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/grouped_layout_geometry.rs` (`GroupedLayoutGeometry`, `gpui_ui_1to1`) |
-| 22 | `Telegram/SourceFiles/ui/grouped_layout_geometry.h` | `L1-L22` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/grouped_layout_geometry.rs` (`GroupedLayoutGeometry`, `gpui_ui_1to1`) |
-| 23 | `Telegram/SourceFiles/ui/image/image.cpp` | `L1-L169` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/image/image.rs` (`ImageImage`, `gpui_ui_1to1`) |
-| 24 | `Telegram/SourceFiles/ui/image/image.h` | `L1-L104` | QPainterPath (L12), Image (L14) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/image/image.rs` (`ImageImage`, `gpui_ui_1to1`) |
-| 25 | `Telegram/SourceFiles/ui/image/image_location.cpp` | `L1-L1070` | NonStorageLocationType (L32) | kDocumentBaseCacheTag (L22), kDocumentBaseCacheMask (L23) | `crates/gpui_telegram_desktop/src/components/ui/image/image_location.rs` (`ImageLocationImage`, `gpui_ui_1to1`) |
-| 26 | `Telegram/SourceFiles/ui/image/image_location.h` | `L1-L663` | FileLoader (L12), Key (L16), UpdatedFileReferences (L21) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/image/image_location.rs` (`ImageLocationImage`, `gpui_ui_1to1`) |
-| 27 | `Telegram/SourceFiles/ui/image/image_location_factory.cpp` | `L1-L386` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/image/image_location_factory.rs` (`ImageLocationFactoryImage`, `gpui_ui_1to1`) |
-| 28 | `Telegram/SourceFiles/ui/image/image_location_factory.h` | `L1-L48` | Session (L13) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/image/image_location_factory.rs` (`ImageLocationFactoryImage`, `gpui_ui_1to1`) |
-| 29 | `Telegram/SourceFiles/ui/image/svg_preview.cpp` | `L1-L70` | Namespace Ui functions | kMaxSvgSize (L19), kMaxDefaultRenderSize (L20) | `crates/gpui_telegram_desktop/src/components/ui/image/svg_preview.rs` (`SvgPreviewImage`, `gpui_ui_1to1`) |
-| 30 | `Telegram/SourceFiles/ui/image/svg_preview.h` | `L1-L21` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/image/svg_preview.rs` (`SvgPreviewImage`, `gpui_ui_1to1`) |
-| 31 | `Telegram/SourceFiles/ui/item_text_options.cpp` | `L1-L70` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/item_text_options.rs` (`ItemTextOptions`, `gpui_ui_1to1`) |
-| 32 | `Telegram/SourceFiles/ui/item_text_options.h` | `L1-L27` | History (L12), PeerData (L13), HistoryItem (L14) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/item_text_options.rs` (`ItemTextOptions`, `gpui_ui_1to1`) |
-| 33 | `Telegram/SourceFiles/ui/menu_icons.style` | `L1-L314` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/theme/ui/menu_icons_style.rs` (`MenuIconsStyleSheet`, `gpui_ui_1to1`) |
-| 34 | `Telegram/SourceFiles/ui/new_badges.cpp` | `L1-L128` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/new_badges.rs` (`NewBadges`, `gpui_ui_1to1`) |
-| 35 | `Telegram/SourceFiles/ui/new_badges.h` | `L1-L39` | SettingsButton (L13), RpWidget (L18) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/new_badges.rs` (`NewBadges`, `gpui_ui_1to1`) |
-| 36 | `Telegram/SourceFiles/ui/passcode_strength.cpp` | `L1-L317` | BoundedCandidate (L33) | kMinimumCharacters (L23), kBitsPerDecimalDigit (L24) | `crates/gpui_telegram_desktop/src/components/ui/passcode_strength.rs` (`PasscodeStrength`, `gpui_ui_1to1`) |
-| 37 | `Telegram/SourceFiles/ui/passcode_strength.h` | `L1-L41` | PasscodeStrengthBand (L14), PasscodeStrengthAdvice (L21), PasscodeStrength (L33) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/passcode_strength.rs` (`PasscodeStrength`, `gpui_ui_1to1`) |
-| 38 | `Telegram/SourceFiles/ui/passcode_strength_translit.cpp` | `L1-L52` | Namespace Ui functions | kBasicLowerFirst (L15), kBasicLower (L16) | `crates/gpui_telegram_desktop/src/components/ui/passcode_strength_translit.rs` (`PasscodeStrengthTranslit`, `gpui_ui_1to1`) |
-| 39 | `Telegram/SourceFiles/ui/passcode_strength_translit.h` | `L1-L23` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/passcode_strength_translit.rs` (`PasscodeStrengthTranslit`, `gpui_ui_1to1`) |
-| 40 | `Telegram/SourceFiles/ui/peer/color_sample.cpp` | `L1-L458` | Namespace Ui functions | kSelectAnimationDuration (L24), kProfileColorIndexCount (L25) | `crates/gpui_telegram_desktop/src/components/ui/peer/color_sample.rs` (`ColorSamplePeer`, `gpui_ui_1to1`) |
-| 41 | `Telegram/SourceFiles/ui/peer/color_sample.h` | `L1-L100` | MarkedContext (L18), ChatStyle (L20), ColorCollectible (L21) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/peer/color_sample.rs` (`ColorSamplePeer`, `gpui_ui_1to1`) |
-| 42 | `Telegram/SourceFiles/ui/peer/video_userpic_player.cpp` | `L1-L187` | Namespace Ui functions | kFormat (L87) | `crates/gpui_telegram_desktop/src/components/ui/peer/video_userpic_player.rs` (`VideoUserpicPlayerPeer`, `gpui_ui_1to1`) |
-| 43 | `Telegram/SourceFiles/ui/peer/video_userpic_player.h` | `L1-L55` | Instance (L11), Update (L12), Information (L13) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/peer/video_userpic_player.rs` (`VideoUserpicPlayerPeer`, `gpui_ui_1to1`) |
-| 44 | `Telegram/SourceFiles/ui/power_saving.cpp` | `L1-L56` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/power_saving.rs` (`PowerSaving`, `gpui_ui_1to1`) |
-| 45 | `Telegram/SourceFiles/ui/power_saving.h` | `L1-L47` | Flag (L12) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/power_saving.rs` (`PowerSaving`, `gpui_ui_1to1`) |
-| 46 | `Telegram/SourceFiles/ui/resize_area.h` | `L1-L78` | ResizeArea (L14) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/resize_area.rs` (`ResizeArea`, `gpui_ui_1to1`) |
-| 47 | `Telegram/SourceFiles/ui/rows_scroll_cache.cpp` | `L1-L42` | Namespace Ui functions | kStopTimeout (L13) | `crates/gpui_telegram_desktop/src/components/ui/rows_scroll_cache.rs` (`RowsScrollCache`, `gpui_ui_1to1`) |
-| 48 | `Telegram/SourceFiles/ui/rows_scroll_cache.h` | `L1-L67` | RowsScrollCache (L15) | kLimit (L57), kMemoryLimit (L58) | `crates/gpui_telegram_desktop/src/components/ui/rows_scroll_cache.rs` (`RowsScrollCache`, `gpui_ui_1to1`) |
-| 49 | `Telegram/SourceFiles/ui/search_field_controller.cpp` | `L1-L117` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/search_field_controller.rs` (`SearchFieldController`, `gpui_ui_1to1`) |
-| 50 | `Telegram/SourceFiles/ui/search_field_controller.h` | `L1-L57` | SearchFieldRow (L15), InputField (L16), CrossButton (L21) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/search_field_controller.rs` (`SearchFieldController`, `gpui_ui_1to1`) |
-| 51 | `Telegram/SourceFiles/ui/td_common.style` | `L1-L9` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/theme/ui/td_common_style.rs` (`TdCommonStyleSheet`, `gpui_ui_1to1`) |
-| 52 | `Telegram/SourceFiles/ui/top_background_gradient.cpp` | `L1-L283` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/top_background_gradient.rs` (`TopBackgroundGradient`, `gpui_ui_1to1`) |
-| 53 | `Telegram/SourceFiles/ui/top_background_gradient.h` | `L1-L79` | UniqueGift (L11), UniqueGiftBackdrop (L12), CustomEmoji (L16) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/top_background_gradient.rs` (`TopBackgroundGradient`, `gpui_ui_1to1`) |
-| 54 | `Telegram/SourceFiles/ui/ui_pch.h` | `L1-L45` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/ui_pch.rs` (`UiPch`, `gpui_ui_1to1`) |
-| 55 | `Telegram/SourceFiles/ui/unread_badge.cpp` | `L1-L491` | ScaledBotVerifiedEmoji (L30), PeerBadge (L116), PeerBadge (L125) | kPlayStatusLimit (L27), kBotVerifiedScale (L28) | `crates/gpui_telegram_desktop/src/components/ui/unread_badge.rs` (`UnreadBadge`, `gpui_ui_1to1`) |
-| 56 | `Telegram/SourceFiles/ui/unread_badge.h` | `L1-L119` | VerifiedBadge (L14), UnreadBadge (L19), BotVerifyDetails (L35) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/unread_badge.rs` (`UnreadBadge`, `gpui_ui_1to1`) |
-| 57 | `Telegram/SourceFiles/ui/unread_badge_paint.cpp` | `L1-L193` | UnreadBadgeSizeData (L16), UnreadBadgeStyleData (L20) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/unread_badge_paint.rs` (`UnreadBadgePaint`, `gpui_ui_1to1`) |
-| 58 | `Telegram/SourceFiles/ui/unread_badge_paint.h` | `L1-L51` | UnreadBadgeSize (L12), UnreadBadgeStyle (L24) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/unread_badge_paint.rs` (`UnreadBadgePaint`, `gpui_ui_1to1`) |
-| 59 | `Telegram/SourceFiles/ui/unread_counter_format.cpp` | `L1-L37` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/unread_counter_format.rs` (`UnreadCounterFormat`, `gpui_ui_1to1`) |
-| 60 | `Telegram/SourceFiles/ui/unread_counter_format.h` | `L1-L15` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/unread_counter_format.rs` (`UnreadCounterFormat`, `gpui_ui_1to1`) |
-| 61 | `Telegram/SourceFiles/ui/userpic_view.cpp` | `L1-L196` | Namespace Ui functions | kPeek (L19), kCover (L20) | `crates/gpui_telegram_desktop/src/components/ui/userpic_view.rs` (`UserpicView`, `gpui_ui_1to1`) |
-| 62 | `Telegram/SourceFiles/ui/userpic_view.h` | `L1-L67` | QPainter (L15), EmptyUserpic (L19), CommunityUserpicEffect (L23) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/userpic_view.rs` (`UserpicView`, `gpui_ui_1to1`) |
-| 63 | `Telegram/SourceFiles/ui/vertical_list.cpp` | `L1-L83` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/vertical_list.rs` (`VerticalList`, `gpui_ui_1to1`) |
-| 64 | `Telegram/SourceFiles/ui/vertical_list.h` | `L1-L52` | FlatLabel (L13), DividerBar (L14), DividerLabel (L15) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/vertical_list.rs` (`VerticalList`, `gpui_ui_1to1`) |
-| 65 | `Telegram/SourceFiles/ui/webview_helpers.cpp` | `L1-L92` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/webview_helpers.rs` (`WebviewHelpers`, `gpui_ui_1to1`) |
-| 66 | `Telegram/SourceFiles/ui/webview_helpers.h` | `L1-L28` | phrase (L14) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/webview_helpers.rs` (`WebviewHelpers`, `gpui_ui_1to1`) |
-| 67 | `Telegram/SourceFiles/ui/window_palette.cpp` | `L1-L89` | Namespace Ui functions | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/window_palette.rs` (`WindowPalette`, `gpui_ui_1to1`) |
-| 68 | `Telegram/SourceFiles/ui/window_palette.h` | `L1-L28` | palette (L11), RpWidget (L16) | Standard algorithms | `crates/gpui_telegram_desktop/src/components/ui/window_palette.rs` (`WindowPalette`, `gpui_ui_1to1`) |
+| 1 | `Fabushi/SourceFiles/ui/cached_round_corners.cpp` | `L1-L285` | Namespace Ui functions | kCachedCornerRadiusCount (L22), kLeft (L191) | `crates/fabushi_desktop/src/components/ui/cached_round_corners.rs` (`CachedRoundCorners`, `gpui_ui_1to1`) |
+| 2 | `Fabushi/SourceFiles/ui/cached_round_corners.h` | `L1-L82` | ImageRoundRadius (L12), CornersPixmaps (L16), CachedRoundCorners (L20) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/cached_round_corners.rs` (`CachedRoundCorners`, `gpui_ui_1to1`) |
+| 3 | `Fabushi/SourceFiles/ui/color_contrast.cpp` | `L1-L142` | Namespace Ui functions | kGamutIterations (L15), kGamutEpsilon (L16) | `crates/fabushi_desktop/src/components/ui/color_contrast.rs` (`ColorContrast`, `gpui_ui_1to1`) |
+| 4 | `Fabushi/SourceFiles/ui/color_contrast.h` | `L1-L29` | QColor (L10), Lab (L14) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/color_contrast.rs` (`ColorContrast`, `gpui_ui_1to1`) |
+| 5 | `Fabushi/SourceFiles/ui/color_indices.style` | `L1-L16` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/theme/ui/color_indices_style.rs` (`ColorIndicesStyleSheet`, `gpui_ui_1to1`) |
+| 6 | `Fabushi/SourceFiles/ui/color_int_conversion.cpp` | `L1-L33` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/color_int_conversion.rs` (`ColorIntConversion`, `gpui_ui_1to1`) |
+| 7 | `Fabushi/SourceFiles/ui/color_int_conversion.h` | `L1-L17` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/color_int_conversion.rs` (`ColorIntConversion`, `gpui_ui_1to1`) |
+| 8 | `Fabushi/SourceFiles/ui/countryinput.cpp` | `L1-L201` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/countryinput.rs` (`Countryinput`, `gpui_ui_1to1`) |
+| 9 | `Fabushi/SourceFiles/ui/countryinput.h` | `L1-L67` | InputField (L13), Info (L17), Show (L21) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/countryinput.rs` (`Countryinput`, `gpui_ui_1to1`) |
+| 10 | `Fabushi/SourceFiles/ui/dynamic_thumbnails.cpp` | `L1-L1202` | MediaThumbnailMode (L35), PeerUserpic (L41), Subscribed (L51) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/dynamic_thumbnails.rs` (`DynamicThumbnails`, `gpui_ui_1to1`) |
+| 11 | `Fabushi/SourceFiles/ui/dynamic_thumbnails.h` | `L1-L73` | DocumentData (L10), PeerData (L11), PhotoData (L12) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/dynamic_thumbnails.rs` (`DynamicThumbnails`, `gpui_ui_1to1`) |
+| 12 | `Fabushi/SourceFiles/ui/empty_userpic.cpp` | `L1-L728` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/empty_userpic.rs` (`EmptyUserpic`, `gpui_ui_1to1`) |
+| 13 | `Fabushi/SourceFiles/ui/empty_userpic.h` | `L1-L158` | EmptyUserpic (L14), BgColors (L16) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/empty_userpic.rs` (`EmptyUserpic`, `gpui_ui_1to1`) |
+| 14 | `Fabushi/SourceFiles/ui/filter_icon_panel.cpp` | `L1-L477` | Namespace Ui functions | kHideTimeoutMs (L25), kIconsPerRow (L26) | `crates/fabushi_desktop/src/components/ui/filter_icon_panel.rs` (`FilterIconPanel`, `gpui_ui_1to1`) |
+| 15 | `Fabushi/SourceFiles/ui/filter_icon_panel.h` | `L1-L95` | FilterIcon (L18), PanelAnimation (L19), FilterIconChosen (L21) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/filter_icon_panel.rs` (`FilterIconPanel`, `gpui_ui_1to1`) |
+| 16 | `Fabushi/SourceFiles/ui/filter_icons.cpp` | `L1-L341` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/filter_icons.rs` (`FilterIcons`, `gpui_ui_1to1`) |
+| 17 | `Fabushi/SourceFiles/ui/filter_icons.h` | `L1-L81` | Icon (L12), ChatFilter (L17), FilterIcon (L22) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/filter_icons.rs` (`FilterIcons`, `gpui_ui_1to1`) |
+| 18 | `Fabushi/SourceFiles/ui/filter_icons.style` | `L1-L160` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/theme/ui/filter_icons_style.rs` (`FilterIconsStyleSheet`, `gpui_ui_1to1`) |
+| 19 | `Fabushi/SourceFiles/ui/grouped_layout.cpp` | `L1-L620` | Layouter (L17), ComplexLayouter (L57), Attempt (L69) | kMaxRatio (L444), kMinRatio (L445) | `crates/fabushi_desktop/src/components/ui/grouped_layout.rs` (`GroupedLayout`, `gpui_ui_1to1`) |
+| 20 | `Fabushi/SourceFiles/ui/grouped_layout.h` | `L1-L28` | GroupMediaLayout (L14) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/grouped_layout.rs` (`GroupedLayout`, `gpui_ui_1to1`) |
+| 21 | `Fabushi/SourceFiles/ui/grouped_layout_geometry.cpp` | `L1-L28` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/grouped_layout_geometry.rs` (`GroupedLayoutGeometry`, `gpui_ui_1to1`) |
+| 22 | `Fabushi/SourceFiles/ui/grouped_layout_geometry.h` | `L1-L22` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/grouped_layout_geometry.rs` (`GroupedLayoutGeometry`, `gpui_ui_1to1`) |
+| 23 | `Fabushi/SourceFiles/ui/image/image.cpp` | `L1-L169` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/image/image.rs` (`ImageImage`, `gpui_ui_1to1`) |
+| 24 | `Fabushi/SourceFiles/ui/image/image.h` | `L1-L104` | QPainterPath (L12), Image (L14) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/image/image.rs` (`ImageImage`, `gpui_ui_1to1`) |
+| 25 | `Fabushi/SourceFiles/ui/image/image_location.cpp` | `L1-L1070` | NonStorageLocationType (L32) | kDocumentBaseCacheTag (L22), kDocumentBaseCacheMask (L23) | `crates/fabushi_desktop/src/components/ui/image/image_location.rs` (`ImageLocationImage`, `gpui_ui_1to1`) |
+| 26 | `Fabushi/SourceFiles/ui/image/image_location.h` | `L1-L663` | FileLoader (L12), Key (L16), UpdatedFileReferences (L21) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/image/image_location.rs` (`ImageLocationImage`, `gpui_ui_1to1`) |
+| 27 | `Fabushi/SourceFiles/ui/image/image_location_factory.cpp` | `L1-L386` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/image/image_location_factory.rs` (`ImageLocationFactoryImage`, `gpui_ui_1to1`) |
+| 28 | `Fabushi/SourceFiles/ui/image/image_location_factory.h` | `L1-L48` | Session (L13) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/image/image_location_factory.rs` (`ImageLocationFactoryImage`, `gpui_ui_1to1`) |
+| 29 | `Fabushi/SourceFiles/ui/image/svg_preview.cpp` | `L1-L70` | Namespace Ui functions | kMaxSvgSize (L19), kMaxDefaultRenderSize (L20) | `crates/fabushi_desktop/src/components/ui/image/svg_preview.rs` (`SvgPreviewImage`, `gpui_ui_1to1`) |
+| 30 | `Fabushi/SourceFiles/ui/image/svg_preview.h` | `L1-L21` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/image/svg_preview.rs` (`SvgPreviewImage`, `gpui_ui_1to1`) |
+| 31 | `Fabushi/SourceFiles/ui/item_text_options.cpp` | `L1-L70` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/item_text_options.rs` (`ItemTextOptions`, `gpui_ui_1to1`) |
+| 32 | `Fabushi/SourceFiles/ui/item_text_options.h` | `L1-L27` | History (L12), PeerData (L13), HistoryItem (L14) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/item_text_options.rs` (`ItemTextOptions`, `gpui_ui_1to1`) |
+| 33 | `Fabushi/SourceFiles/ui/menu_icons.style` | `L1-L314` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/theme/ui/menu_icons_style.rs` (`MenuIconsStyleSheet`, `gpui_ui_1to1`) |
+| 34 | `Fabushi/SourceFiles/ui/new_badges.cpp` | `L1-L128` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/new_badges.rs` (`NewBadges`, `gpui_ui_1to1`) |
+| 35 | `Fabushi/SourceFiles/ui/new_badges.h` | `L1-L39` | SettingsButton (L13), RpWidget (L18) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/new_badges.rs` (`NewBadges`, `gpui_ui_1to1`) |
+| 36 | `Fabushi/SourceFiles/ui/passcode_strength.cpp` | `L1-L317` | BoundedCandidate (L33) | kMinimumCharacters (L23), kBitsPerDecimalDigit (L24) | `crates/fabushi_desktop/src/components/ui/passcode_strength.rs` (`PasscodeStrength`, `gpui_ui_1to1`) |
+| 37 | `Fabushi/SourceFiles/ui/passcode_strength.h` | `L1-L41` | PasscodeStrengthBand (L14), PasscodeStrengthAdvice (L21), PasscodeStrength (L33) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/passcode_strength.rs` (`PasscodeStrength`, `gpui_ui_1to1`) |
+| 38 | `Fabushi/SourceFiles/ui/passcode_strength_translit.cpp` | `L1-L52` | Namespace Ui functions | kBasicLowerFirst (L15), kBasicLower (L16) | `crates/fabushi_desktop/src/components/ui/passcode_strength_translit.rs` (`PasscodeStrengthTranslit`, `gpui_ui_1to1`) |
+| 39 | `Fabushi/SourceFiles/ui/passcode_strength_translit.h` | `L1-L23` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/passcode_strength_translit.rs` (`PasscodeStrengthTranslit`, `gpui_ui_1to1`) |
+| 40 | `Fabushi/SourceFiles/ui/peer/color_sample.cpp` | `L1-L458` | Namespace Ui functions | kSelectAnimationDuration (L24), kProfileColorIndexCount (L25) | `crates/fabushi_desktop/src/components/ui/peer/color_sample.rs` (`ColorSamplePeer`, `gpui_ui_1to1`) |
+| 41 | `Fabushi/SourceFiles/ui/peer/color_sample.h` | `L1-L100` | MarkedContext (L18), ChatStyle (L20), ColorCollectible (L21) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/peer/color_sample.rs` (`ColorSamplePeer`, `gpui_ui_1to1`) |
+| 42 | `Fabushi/SourceFiles/ui/peer/video_userpic_player.cpp` | `L1-L187` | Namespace Ui functions | kFormat (L87) | `crates/fabushi_desktop/src/components/ui/peer/video_userpic_player.rs` (`VideoUserpicPlayerPeer`, `gpui_ui_1to1`) |
+| 43 | `Fabushi/SourceFiles/ui/peer/video_userpic_player.h` | `L1-L55` | Instance (L11), Update (L12), Information (L13) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/peer/video_userpic_player.rs` (`VideoUserpicPlayerPeer`, `gpui_ui_1to1`) |
+| 44 | `Fabushi/SourceFiles/ui/power_saving.cpp` | `L1-L56` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/power_saving.rs` (`PowerSaving`, `gpui_ui_1to1`) |
+| 45 | `Fabushi/SourceFiles/ui/power_saving.h` | `L1-L47` | Flag (L12) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/power_saving.rs` (`PowerSaving`, `gpui_ui_1to1`) |
+| 46 | `Fabushi/SourceFiles/ui/resize_area.h` | `L1-L78` | ResizeArea (L14) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/resize_area.rs` (`ResizeArea`, `gpui_ui_1to1`) |
+| 47 | `Fabushi/SourceFiles/ui/rows_scroll_cache.cpp` | `L1-L42` | Namespace Ui functions | kStopTimeout (L13) | `crates/fabushi_desktop/src/components/ui/rows_scroll_cache.rs` (`RowsScrollCache`, `gpui_ui_1to1`) |
+| 48 | `Fabushi/SourceFiles/ui/rows_scroll_cache.h` | `L1-L67` | RowsScrollCache (L15) | kLimit (L57), kMemoryLimit (L58) | `crates/fabushi_desktop/src/components/ui/rows_scroll_cache.rs` (`RowsScrollCache`, `gpui_ui_1to1`) |
+| 49 | `Fabushi/SourceFiles/ui/search_field_controller.cpp` | `L1-L117` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/search_field_controller.rs` (`SearchFieldController`, `gpui_ui_1to1`) |
+| 50 | `Fabushi/SourceFiles/ui/search_field_controller.h` | `L1-L57` | SearchFieldRow (L15), InputField (L16), CrossButton (L21) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/search_field_controller.rs` (`SearchFieldController`, `gpui_ui_1to1`) |
+| 51 | `Fabushi/SourceFiles/ui/td_common.style` | `L1-L9` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/theme/ui/td_common_style.rs` (`TdCommonStyleSheet`, `gpui_ui_1to1`) |
+| 52 | `Fabushi/SourceFiles/ui/top_background_gradient.cpp` | `L1-L283` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/top_background_gradient.rs` (`TopBackgroundGradient`, `gpui_ui_1to1`) |
+| 53 | `Fabushi/SourceFiles/ui/top_background_gradient.h` | `L1-L79` | UniqueGift (L11), UniqueGiftBackdrop (L12), CustomEmoji (L16) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/top_background_gradient.rs` (`TopBackgroundGradient`, `gpui_ui_1to1`) |
+| 54 | `Fabushi/SourceFiles/ui/ui_pch.h` | `L1-L45` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/ui_pch.rs` (`UiPch`, `gpui_ui_1to1`) |
+| 55 | `Fabushi/SourceFiles/ui/unread_badge.cpp` | `L1-L491` | ScaledBotVerifiedEmoji (L30), PeerBadge (L116), PeerBadge (L125) | kPlayStatusLimit (L27), kBotVerifiedScale (L28) | `crates/fabushi_desktop/src/components/ui/unread_badge.rs` (`UnreadBadge`, `gpui_ui_1to1`) |
+| 56 | `Fabushi/SourceFiles/ui/unread_badge.h` | `L1-L119` | VerifiedBadge (L14), UnreadBadge (L19), BotVerifyDetails (L35) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/unread_badge.rs` (`UnreadBadge`, `gpui_ui_1to1`) |
+| 57 | `Fabushi/SourceFiles/ui/unread_badge_paint.cpp` | `L1-L193` | UnreadBadgeSizeData (L16), UnreadBadgeStyleData (L20) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/unread_badge_paint.rs` (`UnreadBadgePaint`, `gpui_ui_1to1`) |
+| 58 | `Fabushi/SourceFiles/ui/unread_badge_paint.h` | `L1-L51` | UnreadBadgeSize (L12), UnreadBadgeStyle (L24) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/unread_badge_paint.rs` (`UnreadBadgePaint`, `gpui_ui_1to1`) |
+| 59 | `Fabushi/SourceFiles/ui/unread_counter_format.cpp` | `L1-L37` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/unread_counter_format.rs` (`UnreadCounterFormat`, `gpui_ui_1to1`) |
+| 60 | `Fabushi/SourceFiles/ui/unread_counter_format.h` | `L1-L15` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/unread_counter_format.rs` (`UnreadCounterFormat`, `gpui_ui_1to1`) |
+| 61 | `Fabushi/SourceFiles/ui/userpic_view.cpp` | `L1-L196` | Namespace Ui functions | kPeek (L19), kCover (L20) | `crates/fabushi_desktop/src/components/ui/userpic_view.rs` (`UserpicView`, `gpui_ui_1to1`) |
+| 62 | `Fabushi/SourceFiles/ui/userpic_view.h` | `L1-L67` | QPainter (L15), EmptyUserpic (L19), CommunityUserpicEffect (L23) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/userpic_view.rs` (`UserpicView`, `gpui_ui_1to1`) |
+| 63 | `Fabushi/SourceFiles/ui/vertical_list.cpp` | `L1-L83` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/vertical_list.rs` (`VerticalList`, `gpui_ui_1to1`) |
+| 64 | `Fabushi/SourceFiles/ui/vertical_list.h` | `L1-L52` | FlatLabel (L13), DividerBar (L14), DividerLabel (L15) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/vertical_list.rs` (`VerticalList`, `gpui_ui_1to1`) |
+| 65 | `Fabushi/SourceFiles/ui/webview_helpers.cpp` | `L1-L92` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/webview_helpers.rs` (`WebviewHelpers`, `gpui_ui_1to1`) |
+| 66 | `Fabushi/SourceFiles/ui/webview_helpers.h` | `L1-L28` | phrase (L14) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/webview_helpers.rs` (`WebviewHelpers`, `gpui_ui_1to1`) |
+| 67 | `Fabushi/SourceFiles/ui/window_palette.cpp` | `L1-L89` | Namespace Ui functions | Standard algorithms | `crates/fabushi_desktop/src/components/ui/window_palette.rs` (`WindowPalette`, `gpui_ui_1to1`) |
+| 68 | `Fabushi/SourceFiles/ui/window_palette.h` | `L1-L28` | palette (L11), RpWidget (L16) | Standard algorithms | `crates/fabushi_desktop/src/components/ui/window_palette.rs` (`WindowPalette`, `gpui_ui_1to1`) |
 
 ### Reading Manifest Verification Summary
 
 - **Total Assigned Upstream Files**: 68 / 68 (100.0% coverage, 0 omitted)
-  - Root `Telegram/SourceFiles/ui/` files: 56 entries
-  - Image `Telegram/SourceFiles/ui/image/` files: 8 entries
-  - Peer `Telegram/SourceFiles/ui/peer/` files: 4 entries
+  - Root `Fabushi/SourceFiles/ui/` files: 56 entries
+  - Image `Fabushi/SourceFiles/ui/image/` files: 8 entries
+  - Peer `Fabushi/SourceFiles/ui/peer/` files: 4 entries
 - **Target Rust Files in Scope**:
-  - `crates/gpui_telegram_desktop/src/components/ui/*.rs` (27 modules)
-  - `crates/gpui_telegram_desktop/src/components/ui/image/*.rs` (4 modules)
-  - `crates/gpui_telegram_desktop/src/components/ui/peer/*.rs` (2 modules)
-  - `crates/gpui_telegram_desktop/src/theme/ui/*.rs` (21 theme style sheets)
+  - `crates/fabushi_desktop/src/components/ui/*.rs` (27 modules)
+  - `crates/fabushi_desktop/src/components/ui/image/*.rs` (4 modules)
+  - `crates/fabushi_desktop/src/components/ui/peer/*.rs` (2 modules)
+  - `crates/fabushi_desktop/src/theme/ui/*.rs` (21 theme style sheets)
 - **Zero Boilerplate Guarantee**: All 54 target files transition from autogenerated stubs to authentic GPUI implementations.
 
 
@@ -106,7 +106,7 @@ This specification is authored in strict compliance with:
 
 ### 2.1 Color Contrast & Perceived Luminance (`ui/color_contrast.cpp:L15-L142`)
 
-Upstream Telegram uses WCAG AA formulas and CIELAB/LCH color space conversions for accessibility contrast guarantees:
+Upstream Fabushi uses WCAG AA formulas and CIELAB/LCH color space conversions for accessibility contrast guarantees:
 1. **sRGB to Linear Gamma Conversion** (`color_contrast.cpp:L18-L23`):
    $$\text{ToLinear}(C) = \begin{cases} \frac{C / 255.0}{12.92} & \text{if } \frac{C}{255.0} \le 0.04045 \\ \left(\frac{C / 255.0 + 0.055}{1.055}\right)^{2.4} & \text{otherwise} \end{cases}$$
 2. **Linear to sRGB Gamma Conversion** (`color_contrast.cpp:L25-L31`):
@@ -190,7 +190,7 @@ Upstream Telegram uses WCAG AA formulas and CIELAB/LCH color space conversions f
 ### 2.6 Peer Color Sample & Profile Palettes (`ui/peer/color_sample.cpp:L22-L458`)
 
 1. **Profile Color Indices**:
-   `kProfileColorIndexCount = 8` (`color_sample.cpp:L25`), supporting Telegram Premium profile and channel background tinting.
+   `kProfileColorIndexCount = 8` (`color_sample.cpp:L25`), supporting Fabushi Premium profile and channel background tinting.
 2. **Color Sample Radio Button View**:
    Supports selection ring animation duration `kSelectAnimationDuration = 150ms` (`color_sample.cpp:L24`), checkmark fade, and gradient swatch preview.
 
@@ -206,7 +206,7 @@ Upstream Telegram uses WCAG AA formulas and CIELAB/LCH color space conversions f
 
 ## 3. Style Sheets Specification (All 21 Theme Style Sheets)
 
-The 21 theme style sheet modules located in `crates/gpui_telegram_desktop/src/theme/ui/*.rs` provide authentic layout tokens, dimensions, and color mappings derived from their upstream `.style` definitions:
+The 21 theme style sheet modules located in `crates/fabushi_desktop/src/theme/ui/*.rs` provide authentic layout tokens, dimensions, and color mappings derived from their upstream `.style` definitions:
 
 1. `calendar_box_style.rs` (`ui/boxes/calendar_box.style:L1-L21`): Calendar day cells, month header heights, navigation arrow button paddings.
 2. `chat_style.rs` (`ui/chat/chat.style:L1-L1350`): Chat stage dimensions, message bubble padding, corner radiuses, timestamp font sizes.
@@ -216,7 +216,7 @@ The 21 theme style sheet modules located in `crates/gpui_telegram_desktop/src/th
 6. `color_editor_style.rs` (`ui/widgets/color_editor.style:L1-L28`): Color picker palette canvas dimensions, crosshair cursor radius, pipette icon offsets.
 7. `color_indices_style.rs` (`ui/color_indices.style:L1-L16`): Base color index palette enumeration (`colorIndexRed: 0` through `colorIndexDarkBlue: 7`).
 8. `country_select_box_style.rs` (`ui/boxes/country_select_box.style:L1-L23`): Country list row height, dial code font weight, flag icon margins.
-9. `credits_style.rs` (`ui/effects/credits.style:L1-L705`): Telegram Stars credit badges, shiny balance counter animations, star particle layout.
+9. `credits_style.rs` (`ui/effects/credits.style:L1-L705`): Fabushi Stars credit badges, shiny balance counter animations, star particle layout.
 10. `filter_icons_style.rs` (`ui/filter_icons.style:L1-L160`): Folder filter tab icon dimensions, selection glow radius, active stroke width.
 11. `filter_link_header_style.rs` (`ui/controls/filter_link_header.style:L1-L37`): Folder sharing link preview box header styling, invite badge padding.
 12. `labeled_emoji_tabs_style.rs` (`ui/controls/labeled_emoji_tabs.style:L1-L24`): Sticker/emoji tab strip heights, tab icon scale, underline pill indicator.
@@ -249,7 +249,7 @@ All 54 target files across `components/ui/*.rs`, `components/ui/image/*.rs`, `co
 
 ## 5. Verification & Test Plan
 
-Subsystem test suite: `crates/gpui_telegram_desktop/tests/ui_root_image_peer_subsystem_tests.rs`.
+Subsystem test suite: `crates/fabushi_desktop/tests/ui_root_image_peer_subsystem_tests.rs`.
 The test suite covers:
 1. WCAG AA color contrast calculation with black/white thresholds and relative luminance.
 2. Cyrillic-to-Latin transliteration and passcode entropy scoring.

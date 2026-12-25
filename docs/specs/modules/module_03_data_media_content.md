@@ -2,7 +2,7 @@
 
 ## 1. Module Overview & Architectural Objectives
 
-The Data Media & Content subsystem (`crates/gpui_telegram_client/src/data/`) forms the rich multimedia, interactive content, and business layer of Telegram Desktop. In the upstream C++ implementation (`Telegram/SourceFiles/data/`), this subsystem is responsible for:
+The Data Media & Content subsystem (`crates/fabushi_client/src/data/`) forms the rich multimedia, interactive content, and business layer of Fabushi Desktop. In the upstream C++ implementation (`Fabushi/SourceFiles/data/`), this subsystem is responsible for:
 
 1. **Document & Media Pipeline**:
    - `DocumentData` and `DocumentMedia`: Encapsulates documents, audio tracks, voice notes, round video messages, animations (GIF/MP4), and custom stickers.
@@ -15,7 +15,7 @@ The Data Media & Content subsystem (`crates/gpui_telegram_client/src/data/`) for
    - Local disk cache keys, cloud file references, and upload/download progress state machines.
 3. **Forum & Threaded Topics**:
    - `Forum`, `ForumTopic`, and `ForumTopicIcons`: Hierarchical topic threads for supergroups.
-   - `kGeneralId = 1` reserved General topic, custom icon document IDs, and Telegram color palettes (`colorId` 0..5).
+   - `kGeneralId = 1` reserved General topic, custom icon document IDs, and Fabushi color palettes (`colorId` 0..5).
    - Per-topic unread counters, mention tracking, reaction badges, and pinned topic ordering.
 4. **Ephemeral Stories & Media Overlays**:
    - `Stories`, `StoryData`, and `StoryViews`: Ephemeral status media with 24-hour expiration timers (`expires <= now`).
@@ -29,7 +29,7 @@ The Data Media & Content subsystem (`crates/gpui_telegram_client/src/data/`) for
    - `WebPageData`: URL preview extraction, site name, rich author/title metadata, media embeds, and collages.
    - Instant View (IV) article reader structures and auctions/gift links.
 7. **Star Gifts & Collectibles**:
-   - `StarGift` and `UniqueGift`: Digital collectibles, Telegram Stars pricing, limited edition counts, rarity attributes (`Default`, `Uncommon`, `Rare`, `Epic`, `Legendary`), TON blockchain resale, and transfer timers.
+   - `StarGift` and `UniqueGift`: Digital collectibles, Fabushi Stars pricing, limited edition counts, rarity attributes (`Default`, `Uncommon`, `Rare`, `Epic`, `Legendary`), TON blockchain resale, and transfer timers.
 8. **Saved Messages & Sublists**:
    - `SavedMessages`, `SavedSublist`, and `SavedMusic`: Monoforum sublists partitioned by original author peer, pinned sublists, and tag indexing.
 9. **Stickers & Custom Emojis**:
@@ -42,7 +42,7 @@ The Data Media & Content subsystem (`crates/gpui_telegram_client/src/data/`) for
 
 ## 2. Upstream C++ Class Hierarchy & Rust GPUI Target Mapping
 
-The 58 assigned files in `crates/gpui_telegram_client/src/data/` map 1:1 to upstream `Telegram/SourceFiles/data/` as follows:
+The 58 assigned files in `crates/fabushi_client/src/data/` map 1:1 to upstream `Fabushi/SourceFiles/data/` as follows:
 
 | Upstream C++ Source Files | Upstream C++ Classes / Types | Target Rust File | Target Rust Symbol | Responsibilities |
 |---|---|---|---|---|
@@ -75,13 +75,13 @@ The 58 assigned files in `crates/gpui_telegram_client/src/data/` map 1:1 to upst
 | `data/data_story.h`, `.cpp` | `Story`, `StoryViews`, `StoryArea` | `data/data_story.rs` | `DataStory` | Individual story item, media attachment, expiration timer, privacy, view analytics. |
 | `data/data_message_reaction_id.h`, `.cpp` | `ReactionId`, `ReactionType` | `data/data_message_reaction_id.rs` | `DataMessageReactionId` | Custom emoji vs standard emoji reaction identifier. |
 | `data/data_message_reactions.rs` | `MessageReactions`, `ReactionCount` | `data/data_message_reactions.rs` | `DataMessageReactions` | Aggregated message reactions, recent reactors, my chosen reaction. |
-| `data/data_star_gift.h`, `.cpp` | `StarGift`, `UniqueGift`, `GiftRarity` | `data/data_star_gift.rs` | `DataStarGift` | Telegram Star gifts, collectible gifts, upgrade variants, marketplace resale. |
+| `data/data_star_gift.h`, `.cpp` | `StarGift`, `UniqueGift`, `GiftRarity` | `data/data_star_gift.rs` | `DataStarGift` | Fabushi Star gifts, collectible gifts, upgrade variants, marketplace resale. |
 | `data/data_poll.h`, `.cpp` | `PollData`, `PollAnswer`, `PollFlags` | `data/data_poll.rs` | `DataPoll` | Voting poll model, quiz answer validation, options distribution, close timers. |
 | `data/data_poll_messages.h`, `.cpp` | `PollMessages` | `data/data_poll_messages.rs` | `DataPollMessages` | Message tracker referencing active polls for live result broadcasts. |
 | `data/data_web_page.h`, `.cpp` | `WebPageData`, `WebPageType`, `WebPageCollage`| `data/data_web_page.rs` | `DataWebPage` | Rich link preview model, Instant View article cache, collage embeds. |
 | `data/data_wall_paper.h`, `.cpp` | `WallPaper`, `WallPaperPattern` | `data/data_wall_paper.rs` | `DataWallPaper` | Chat background wallpaper definition (colors, gradients, patterns). |
 | `data/data_drafts.h`, `.cpp` | `Draft`, `DraftKey` | `data/data_drafts.rs` | `DataDrafts` | Text draft persistence with reply/thread context and markdown entities. |
-| `data/data_emoji_statuses.h`, `.cpp` | `EmojiStatus`, `EmojiStatusCollectibles`| `data/data_emoji_statuses.rs` | `DataEmojiStatuses` | Telegram Premium custom emoji status badge and expiration timestamp. |
+| `data/data_emoji_statuses.h`, `.cpp` | `EmojiStatus`, `EmojiStatusCollectibles`| `data/data_emoji_statuses.rs` | `DataEmojiStatuses` | Fabushi Premium custom emoji status badge and expiration timestamp. |
 | `data/data_game.h`, `.cpp` | `GameData`, `HighScore` | `data/data_game.rs` | `DataGame` | In-chat HTML5 game model, score table, bot provider. |
 | `data/data_group_call.h`, `.cpp` | `GroupCall`, `CallParticipant` | `data/data_group_call.rs` | `DataGroupCall` | Group voice chat / video broadcast state, participants, mute status. |
 | `data/data_location.h`, `.cpp` | `LocationPoint`, `LocationVenue` | `data/data_location.rs` | `DataLocation` | Geo coordinates, live location sharing duration, venue details. |
@@ -91,7 +91,7 @@ The 58 assigned files in `crates/gpui_telegram_client/src/data/` map 1:1 to upst
 | `data/data_statistics_lists.h` | `StatisticsLists` | `data/data_statistics_lists.rs` | `DataStatisticsLists` | Top referring channels, recent message interactions table. |
 | `data/data_todo_list.h`, `.cpp` | `TodoList`, `TodoItem` | `data/data_todo_list.rs` | `DataTodoList` | Collaborative group checklist / task list data model. |
 | `data/data_ai_compose_tones.h`, `.cpp`| `AiComposeTones`, `AiTone` | `data/data_ai_compose_tones.rs` | `DataAiComposeTones` | AI message rewriting tone selector (Formal, Casual, Poetic, etc.). |
-| `data/data_bot_app.h`, `.cpp` | `BotApp`, `BotAppShortName` | `data/data_bot_app.rs` | `DataBotApp` | Telegram Mini App WebApp definition, launch parameters, permissions. |
+| `data/data_bot_app.h`, `.cpp` | `BotApp`, `BotAppShortName` | `data/data_bot_app.rs` | `DataBotApp` | Fabushi Mini App WebApp definition, launch parameters, permissions. |
 | `data/data_cloud_file.h`, `.cpp` | `CloudFile`, `CloudFileLocation` | `data/data_cloud_file.rs` | `DataCloudFile` | Abstract remote cloud file reference, DC ID, and access hash. |
 | `data/data_compose_stash.h` | `ComposeStash` | `data/data_compose_stash.rs` | `DataComposeStash` | Temporary stashed message state when navigating across multiple chats. |
 | `data/business/data_business_chatbots.h`, `.cpp` | `Chatbots`, `ChatbotsSettings` | `data/business/data_business_chatbots.rs` | `DataBusinessChatbotsBusiness` | Business bot integration, automatic response permissions, exclusion list. |
@@ -182,7 +182,7 @@ The 58 assigned files in `crates/gpui_telegram_client/src/data/` map 1:1 to upst
 ## 4. Testing & Verification
 
 1. **Subsystem Integration Tests**:
-   - `crates/gpui_telegram_client/tests/data_media_content_subsystem_tests.rs`:
+   - `crates/fabushi_client/tests/data_media_content_subsystem_tests.rs`:
      * Document MIME type resolution, song duration, voice waveform decoding.
      * Progressive photo dimensions resolution and sizing limits.
      * Forum topic creation, icon color lookup, unread state calculations.

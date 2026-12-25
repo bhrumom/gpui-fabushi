@@ -502,13 +502,13 @@ test("/oauth/assets/oauth-ui.js serves valid JS synced byte-for-byte with server
   const here = path.dirname(fileURLToPath(import.meta.url));
   const serverAssetPath = path.resolve(
     here,
-    "../../crates/gpui_telegram_server/assets/oauth_ui.js",
+    "../../crates/fabushi_server/assets/oauth_ui.js",
   );
   const serverAsset = fs.readFileSync(serverAssetPath, "utf8").trimEnd();
   assert.equal(
     serverAsset,
     script.trimEnd(),
-    "crates/gpui_telegram_server/assets/oauth_ui.js drifted from oauth_client_script.mjs",
+    "crates/fabushi_server/assets/oauth_ui.js drifted from oauth_client_script.mjs",
   );
 });
 

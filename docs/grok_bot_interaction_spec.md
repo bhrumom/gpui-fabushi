@@ -1,4 +1,4 @@
-# Telegram `@GrokAI` & Bot / Mini App Native Interaction Specification & Parity Breakdown
+# Fabushi `@GrokAI` & Bot / Mini App Native Interaction Specification & Parity Breakdown
 
 **Document ID**: `DOC-GROK-BOT-INTERACTION-SPEC`  
 **Revision**: `1.0.0` (Milestone M2 Alignment Baseline)  
@@ -8,12 +8,12 @@
 
 **Authoritative Upstream & Workspace References**:
 - **Telegram Bot API** (`core.telegram.org/bots/api` — `MenuButton`, `MenuButtonWebApp`, `MenuButtonCommands`, `MenuButtonDefault`, `WebAppInfo`, `InlineKeyboardButton`, `ReplyKeyboardMarkup`, `ReplyKeyboardRemove`, `ForceReply`, `BotCommand`, `setMyDescription`, `sendChatAction`, `sendMessageDraft`)
-- **Telegram Mini Apps** (`core.telegram.org/bots/webapps` — Main Mini App, `messages.requestMainWebView`, `AttachMenuBot`, Bot Profile `"Open App"`, Privacy Policy / Bot Developer Terms)
+- **Fabushi Mini Apps** (`core.fabushi.org/bots/webapps` — Main Mini App, `messages.requestMainWebView`, `AttachMenuBot`, Bot Profile `"Open App"`, Privacy Policy / Bot Developer Terms)
 - **Telegram Bot Features** (`core.telegram.org/bots/features` — `/start`, `/help`, `/settings`, command scopes, inline mode, attachment menu)
 - **MTProto / TDLib Schema** (`botInfo`, `userFullInfo`, `basicGroupFullInfo`, `supergroupFullInfo`, `ChatType`, `BotMenuButton`)
-- **Telegram Desktop (`tdesktop`)** (`HistoryView::BotMenuButton`, `HistoryView::ComposeControls`, `HistoryWidget`, `Info::Profile`, `Ui::Toast`, `PeerListBox`)
-- **Telegram `@GrokAI` Official Rollout** (March 2025 xAI / Telegram integration — 1v1 conversational assistant, group `@GrokAI` mentions, inline queries, command shortcuts, clean input capsule)
-- **Cross-References**: `docs/architecture.md`, `crates/gpui_telegram_desktop/src/views/`
+- **Fabushi Desktop (`tdesktop`)** (`HistoryView::BotMenuButton`, `HistoryView::ComposeControls`, `HistoryWidget`, `Info::Profile`, `Ui::Toast`, `PeerListBox`)
+- **Fabushi `@GrokAI` Official Rollout** (March 2025 xAI / Fabushi integration — 1v1 conversational assistant, group `@GrokAI` mentions, inline queries, command shortcuts, clean input capsule)
+- **Cross-References**: `docs/architecture.md`, `crates/fabushi_desktop/src/views/`
 
 ---
 
@@ -28,13 +28,13 @@ Telegram's official `@GrokAI` bot behaves strictly as a standard native Telegram
    - Clean text input capsule containing only `+`/attach, text buffer, formatting (`Aa`), optional reply-keyboard toggle, emoji, and mic/send.
 2. **Group & Supergroup Chats (`@GrokAI <query>`, `@everyone`)**:
    - Bots respond when explicitly `@mention`ed (or replied to), replying directly to the triggering message.
-   - Multi-bot room orchestration uses `RoomAgentLiveState` (`crates/gpui_telegram_desktop/src/views/conversation_stage.rs`) with bounded lease expiry (`DEFAULT_ROOM_AGENT_STALE_AFTER_MS`) so interrupted or crashed turns never leave stuck speaker/handoff indicators.
+   - Multi-bot room orchestration uses `RoomAgentLiveState` (`crates/fabushi_desktop/src/views/conversation_stage.rs`) with bounded lease expiry (`DEFAULT_ROOM_AGENT_STALE_AFTER_MS`) so interrupted or crashed turns never leave stuck speaker/handoff indicators.
    - `@mention` autocomplete (`FieldAutocomplete`, `build_mention_candidates` in `shell_stage_actions.rs`) surfaces `@everyone` (`所有人`), room bots (`AI Bot`), and group members (`群主`/`管理员`/`成员`).
 3. **Inline Mode (`@GrokAI <query>`)**:
    - Typing `@bot_username <query>` in any chat triggers inline query results or pre-fills inline bot queries (`CanonicalComposer::prefill_inline_bot_query`).
 
 ### 1.2 Visual Surface Ladder & 9-Hue Bot Identity System
-- **4-Step Elevation Surface Ladder** (`TdesktopThemePalette::build` in `crates/gpui_telegram_desktop/src/theme/tdesktop_palette.rs`, re-exported via `theme/palette.rs`; presets in `theme/palette_presets.rs`):
+- **4-Step Elevation Surface Ladder** (`TdesktopThemePalette::build` in `crates/fabushi_desktop/src/theme/tdesktop_palette.rs`, re-exported via `theme/palette.rs`; presets in `theme/palette_presets.rs`):
   - **Dark (`Night` / Apple Dark)**: Sidebar `#0E0E0E` < Chrome/Topbar `#121212` < Stage Pane `#161616` < Elevated Card/Menu `#1F1F1F` < Hover `#2C2C2C` (`text_primary = #F5F5F5`), eliminating heavy drop shadows in favor of surface contrast and `12%` top specular highlights (`specular_top_highlight_rgba`).
   - **Light (`Day` / Apple Light)**: Sidebar `#F5F5F5` < Chrome/Topbar `#FCFCFC` < Stage/Card `#FFFFFF` (`menu_hover_bg = #F1F1F1`, `text_primary = #1C1C1C`).
 - **9-Hue Bot Identity Tinting** (`TdesktopThemePalette::bot_hue_colors`, `GrokBotAvatarProps` in `components/grok_bot_avatar.rs`):
@@ -45,15 +45,15 @@ Telegram's official `@GrokAI` bot behaves strictly as a standard native Telegram
 ## 2. Conversation Area & Bot Lifecycle Specification
 
 ### 2.1 Initial Pre-Start Bot State (`"What can this bot do?"` + `START` Bar)
-- **Native Telegram Spec**: Bots cannot message first. Opening an unstarted bot chat with empty history renders a centered description card (`"What can this bot do?"` / `BotInfo.description` + optional media) and replaces the bottom message composer with a full-width `"START"` action bar.
-- **`gpui-telegram` Implementation**:
+- **Native Fabushi Spec**: Bots cannot message first. Opening an unstarted bot chat with empty history renders a centered description card (`"What can this bot do?"` / `BotInfo.description` + optional media) and replaces the bottom message composer with a full-width `"START"` action bar.
+- **`fabushi` Implementation**:
   - `ConversationStage::show_bot_start_bar`, `bot_description_card`, and `pending_bot_start` (`conversation_stage.rs`) render `#stage-bot-description-card` and the `52px` `#stage-bot-start-bar` / `#stage-bot-start-btn` (`"开始"` / `"START"`).
   - `AppShell::should_hide_composer` and `AppShell::render` (`shell.rs`) suppress `self.composer` whenever `!is_apple_compose_mode && self.stage.read(cx).show_bot_start_bar` is `true`, and `observe_stage_composer_inspector_entities` (`shell_observers.rs`) ensures `composer.is_input_focused = false` while the `START` bar is active.
   - Clicking `#stage-bot-start-btn` triggers `materialize_prestart_bot_and_start` (`shell_miniapp_catalog.rs`), adding the contact/chat if provisional, sending `/start`, setting `show_bot_start_bar = false`, and revealing `CanonicalComposer`.
 
 ### 2.2 Streaming Drafts (`sendMessageDraft` & `sendChatAction`)
-- **Native Telegram Spec**: AI bots stream partial responses via ephemeral `sendChatAction` (`typing`, `<= 5s` TTL) and `sendMessageDraft` (keyed by `draft_id != 0`, showing `"Thinking…"` when text is empty, with optional Stop control) before persisting the final message bubble.
-- **`gpui-telegram` Implementation**:
+- **Native Fabushi Spec**: AI bots stream partial responses via ephemeral `sendChatAction` (`typing`, `<= 5s` TTL) and `sendMessageDraft` (keyed by `draft_id != 0`, showing `"Thinking…"` when text is empty, with optional Stop control) before persisting the final message bubble.
+- **`fabushi` Implementation**:
   - Handled in `shell_pts_updates.rs` and `conversation_stage.rs` via live draft/streaming state (`GrokPersonaState` in `components/grok_bot_avatar.rs`: idle/thinking/executing/blocked) that smoothly transitions to the final persisted `MessageItemModel` on turn completion.
 
 ### 2.3 Inline Keyboards & Reply Keyboards (`BotKeyboard`)
@@ -62,14 +62,14 @@ Telegram's official `@GrokAI` bot behaves strictly as a standard native Telegram
   - Supports `callback_data`, `url`, `web_app` (launching Mini App without clipboard contamination, and restoring minimized floating PiP overlays via `launch_miniapp_from_uri`), and `switch_inline_query`.
 - **Reply Keyboards (`ReplyKeyboardMarkup` / `ReplyKeyboardRemove` / `ForceReply`)**:
   - **UI & Composer Wiring (M2)**: `BotKeyboard` (`views/composer/bot_keyboard.rs`) supports `SINGLE_USE`, `RESIZE`, `PERSISTENT`, and `FORCE_REPLY` flags, `clear()`, and palette-aware interactive `render_reply_keyboard`. `CanonicalComposer` owns `bot_keyboard`, `is_bot_keyboard_open`, and `pending_bot_keyboard_press`, exposes `#cmp-bot-kb-toggle` inside `#cmp-input-wrap` whenever `bot_keyboard.has_markup()`, and `AppShell` (`shell_observers.rs`) dispatches button presses (`Default` -> send text, `WebApp` -> launch Mini App, `Url` -> open URL/Mini App, `SwitchInline` -> prefill query) and auto-hides `single_use` keyboards. `bot_keyboard` is cleared on chat switch and `reset_for_compose_picker`.
-  - **Documented Protocol Gap**: `gpui_telegram_proto::MessageItem` (`crates/gpui_telegram_proto/src/message/item.rs`) and `gpui_telegram_server/src/routes/telegram_bot_api.rs` (`parse_inline_keyboard_markup`) currently deserialize only `inline_keyboard` and do not yet carry `reply_markup` (`keyboard` / `remove_keyboard` / `force_reply`) fields on wire messages. Extending the proto/server schema in a protocol-scoped follow-up only requires calling `composer.set_bot_reply_keyboard(...)` or `composer.clear_bot_reply_keyboard()` from chat sync / PTS update handlers.
+  - **Documented Protocol Gap**: `fabushi_proto::MessageItem` (`crates/fabushi_proto/src/message/item.rs`) and `fabushi_server/src/routes/telegram_bot_api.rs` (`parse_inline_keyboard_markup`) currently deserialize only `inline_keyboard` and do not yet carry `reply_markup` (`keyboard` / `remove_keyboard` / `force_reply`) fields on wire messages. Extending the proto/server schema in a protocol-scoped follow-up only requires calling `composer.set_bot_reply_keyboard(...)` or `composer.clear_bot_reply_keyboard()` from chat sync / PTS update handlers.
 
 ---
 
 ## 3. Input Bar, `MenuButton` & Mini App Entry Specification
 
 ### 3.1 `MenuButton` Strictly Outside Text Input Capsule (`R2-3`, `R1`)
-Per `core.telegram.org/bots/api#menubutton` and `tdesktop` (`HistoryView::BotMenuButton` + `HistoryView::ComposeControls`), a bot's `MenuButton` (`MenuButtonWebApp` or `MenuButtonCommands`) MUST sit **outside** the text input capsule, to its left, leaving the text capsule solely for attachment `+`, text entry, `Aa`, optional reply-keyboard toggle, emoji, and mic/send.
+Per `core.fabushi.org/bots/api#menubutton` and `tdesktop` (`HistoryView::BotMenuButton` + `HistoryView::ComposeControls`), a bot's `MenuButton` (`MenuButtonWebApp` or `MenuButtonCommands`) MUST sit **outside** the text input capsule, to its left, leaving the text capsule solely for attachment `+`, text entry, `Aa`, optional reply-keyboard toggle, emoji, and mic/send.
 
 ```
 Apple-Style Bottom Composer Row (max-w 740px, items-end, gap 8px)

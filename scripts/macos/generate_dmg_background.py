@@ -707,7 +707,7 @@ def main() -> int:
 
     if args.preview:
         repo_root = Path(__file__).resolve().parents[2]
-        app_icon = repo_root / "crates" / "gpui_telegram_desktop" / "assets" / "AppIcon-512.png"
+        app_icon = repo_root / "crates" / "fabushi_desktop" / "assets" / "AppIcon-512.png"
         render_finder_preview(img_2x, app_icon, args.preview)
         print(f"Generated Finder preview at {args.preview}")
     return 0

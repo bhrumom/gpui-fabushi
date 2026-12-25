@@ -16,12 +16,12 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_telegram_proto::computer_contracts::{
+use fabushi_proto::computer_contracts::{
     AgentCursorPresenceDto, ComputerWindowStreamEventDto, CuaTrajectoryDto,
     SandboxStreamAttachmentDto, TakeoverController, TeleportApprovalDto, TeleportManifestDto,
     TeleportTransferResultDto, TrajectoryStepDto,
 };
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     StreamTargetKind, WindowStreamFrameDto, WindowStreamMode, WindowStreamTicketDto,
 };
 use parking_lot::{Mutex, RwLock};

@@ -4,14 +4,14 @@
 **Revision**: `3.0.0` (Milestone 1, Explorer Gen 3)  
 **Date**: `2026-11-06`  
 **Status**: Authoritative Technical Specification & QA Blueprint  
-**Target Repository**: `/Users/bhrum/teamwork_projects/gpui_telegram`  
+**Target Repository**: `/Users/bhrum/teamwork_projects/fabushi`  
 **Target Path**: `docs/specs/05-test-and-verification-plan.md`  
 
 ---
 
 ## 1. Executive Summary & Verification Strategy
 
-This specification defines the complete, production-grade test and verification architecture for the GPUI Telegram project, encompassing pure unit tests, subsystem integration contracts, headless GPUI visual rendering suites, full end-to-end multi-device sync harnesses, and automated source-file ledger closure enforcement.
+This specification defines the complete, production-grade test and verification architecture for the Fabushi project, encompassing pure unit tests, subsystem integration contracts, headless GPUI visual rendering suites, full end-to-end multi-device sync harnesses, and automated source-file ledger closure enforcement.
 
 ### 1.1 Strict Compliance with Mandatory Verification Directives
 1. **Preservation of 125 Inherited Rust Contract Tests (Mandate #1)**:
@@ -53,10 +53,10 @@ The test plan establishes a rigorous 4-tier verification hierarchy ensuring zero
 ### 2.1 Tier 1: Unit & Domain State Verification
 - Scope: In-memory pure Rust tests per crate without network dependencies.
 - Coverage:
-  - `gpui_telegram_core`: Session token serialization, cryptographic signatures, error conversions.
-  - `gpui_telegram_proto`: Serde roundtrips, protobuf encoding, update event polymorphism.
-  - `gpui_telegram_media`: 5-bit waveform compression/decompression mathematical accuracy, WebP thumbnail scaling bounds.
-  - `gpui_telegram_agent`: 7-state task FSM transitions, 5-field cron parsing and schedule calculations.
+  - `fabushi_core`: Session token serialization, cryptographic signatures, error conversions.
+  - `fabushi_proto`: Serde roundtrips, protobuf encoding, update event polymorphism.
+  - `fabushi_media`: 5-bit waveform compression/decompression mathematical accuracy, WebP thumbnail scaling bounds.
+  - `fabushi_agent`: 7-state task FSM transitions, 5-field cron parsing and schedule calculations.
   - `inherited/host` & `inherited/mahayana-messaging`: Full execution of all 125 inherited contract tests.
 
 ### 2.2 Tier 2: Integration & Subsystem Contract Verification
@@ -77,7 +77,7 @@ The test plan establishes a rigorous 4-tier verification hierarchy ensuring zero
   - Overlays & Popovers: Test `anchored()` reaction pickers, context menus, and tool permission gates within window boundary clamping.
 
 ### 2.4 Tier 4: Full E2E System Integration & Release Packaging
-- Scope: Multi-process system tests running `gpui_telegram_server` and multiple simulated GPUI client instances over localhost network.
+- Scope: Multi-process system tests running `fabushi_server` and multiple simulated GPUI client instances over localhost network.
 - Coverage:
   - Multi-device real-time sync: Device A sends a message; Device B receives the push over WebSocket within 20ms and updates unread badge.
   - WebRTC VoIP call lifecycle: Signaling offer/answer exchange, ICE candidate trickle, connected media state, clean hangup.
@@ -128,32 +128,32 @@ Includes critical behavioral contract tests:
 
 | Feature ID | Feature Name | Upstream `tdesktop/SourceFiles/` Behavioral Anchor | Upstream Test Anchor (`test/`) | Target Verification Test | Verification Tier | Gate Assertion |
 |---|---|---|---|---|---|---|
-| `TCG-N01` | Auth & Login | `api/api_authorizations.cpp`<br>`core/two_factor_auth.cpp` | `test_session_gate.cpp`<br>`test_activation.cpp` | `gpui_telegram_test_harness::tier2_auth_tests` | Tier 2 | Validates Passkey & Argon2id login, rejects invalid tokens |
-| `TCG-N02` | Sessions & Fencing | `data/data_session.cpp` | `test_session_gate.cpp` | `gpui_telegram_test_harness::tier1_fencing_tests` | Tier 1 | `accountScopeGeneration` invalidates old streams on switch |
-| `TCG-N03` | Dialogs & Folders | `dialogs/dialogs_widget.cpp`<br>`dialogs/dialogs_key.cpp` | `test_chat_menu.cpp`<br>`test_widgets.cpp` | `gpui_telegram_test_harness::tier3_dialogs_list_test` | Tier 3 | Virtual list renders 1,000 folders with pinned sort order |
-| `TCG-N04` | Messages & Bubbles | `history/history_item.cpp`<br>`history/view/history_view_element.cpp` | `test_messages.cpp`<br>`test_history_fixtures.cpp` | `gpui_telegram_test_harness::tier3_transcript_render_test` | Tier 3 | Incoming/outgoing bubble alignment, ticks, timestamps |
-| `TCG-N05` | Input Composer | `chat_helpers/message_field.cpp` | `test_text_reads.cpp`<br>`test_clipboard.cpp` | `gpui_telegram_test_harness::tier3_composer_ime_test` | Tier 3 | IME composition does not send message; Enter sends message |
-| `TCG-N06` | Media & Attachments | `storage/file_upload.cpp`<br>`storage/file_download.cpp` | `test_transfer.cpp` | `gpui_telegram_test_harness::tier2_chunked_upload_test` | Tier 2 | Resumable chunk upload matches SHA-256 CAS hash |
-| `TCG-N07` | Voice 5-Bit Waveform | `media/audio/media_audio_waveform.cpp` | `test_history_fixtures.cpp` | `gpui_telegram_media::tests::waveform_5bit_test` | Tier 1 | Quantizes 100 peaks into 5-bit values; unpacks cleanly |
-| `TCG-N08` | Audio Player Bar | `media/player/media_player_widget.cpp` | `test_animation_clock.cpp` | `gpui_telegram_desktop::tests::audio_player_test` | Tier 3 | Audio scrubber seeks smoothly via HTTP 206 range requests |
-| `TCG-N11` | Groups & Supergroups | `data/data_group.cpp`<br>`data/data_channel.cpp` | `test_widgets.cpp` | `gpui_telegram_test_harness::tier2_group_permissions_test` | Tier 2 | Admin restrictions, member list updates, role badges |
-| `TCG-N13` | Forum Topics | `data/data_forum_topic.cpp` | `test_chat_menu.cpp` | `gpui_telegram_test_harness::tier2_forum_topics_test` | Tier 2 | Topic message isolation, independent unread badges |
-| `TCG-N19` | Edit & Delete | `history/history_item_components.cpp` | `test_messages.cpp` | `gpui_telegram_test_harness::tier2_message_edit_tombstone_test`| Tier 2 | Deleted messages emit tombstone PTS update |
-| `TCG-N20` | PTS Sequence Sync | `api/api_updates.cpp` | `test_rpc_fixture.cpp`<br>`test_rpc_retry.cpp` | `gpui_telegram_test_harness::tier2_pts_sync_gap_test` | Tier 2 | Catches up gaps via `SyncGetDifference`; 0 dropped updates |
-| `TCG-N21` | Tantivy Search | `storage/storage_databases.cpp` | `test_text_reads.cpp` | `gpui_telegram_server::tests::tantivy_search_test` | Tier 2 | Queries across 100,000 messages return in $< 2$ms |
-| `TCG-N24` | 1-on-1 VoIP Calls | `calls/calls_call.cpp` | `test_runner.cpp` | `gpui_telegram_test_harness::tier4_voip_webrtc_test` | Tier 4 | SDP offer/answer negotiated; media stream active |
-| `CAP-01` | AI Multi-Agent ACP | `data/data_thread.cpp` | `openclaw_audio_talk_contract.rs` | `gpui_telegram_agent::tests::acp_runner_test` | Tier 1 | Agent turn loop parses thinking stream, tool calls |
-| `CAP-02` | Global Task Center | `api/api_sending.cpp` (`SEND-SCHEDULED`) | `automation_schedule_contract.rs` | `gpui_telegram_agent::tests::task_fsm_cron_test` | Tier 1 | 7-state lifecycle FSM & 5-field cron routines fire |
-| `CAP-04` | Remote Computer CUA | `calls/calls_controller_webrtc.cpp` | `remote_computer_contract.rs` | `gpui_telegram_agent::tests::cua_lease_test` | Tier 1 | Exclusive control lease acquired; `Esc` human takeover |
-| `CAP-05` | Full-Duplex Talk Mode| `media/audio/media_audio_waveform.cpp` | `openclaw_audio_talk_contract.rs` (O08) | `gpui_telegram_agent::tests::vad_barge_in_test` | Tier 1 | User speech terminates AI playback in $< 60$ms |
+| `TCG-N01` | Auth & Login | `api/api_authorizations.cpp`<br>`core/two_factor_auth.cpp` | `test_session_gate.cpp`<br>`test_activation.cpp` | `fabushi_test_harness::tier2_auth_tests` | Tier 2 | Validates Passkey & Argon2id login, rejects invalid tokens |
+| `TCG-N02` | Sessions & Fencing | `data/data_session.cpp` | `test_session_gate.cpp` | `fabushi_test_harness::tier1_fencing_tests` | Tier 1 | `accountScopeGeneration` invalidates old streams on switch |
+| `TCG-N03` | Dialogs & Folders | `dialogs/dialogs_widget.cpp`<br>`dialogs/dialogs_key.cpp` | `test_chat_menu.cpp`<br>`test_widgets.cpp` | `fabushi_test_harness::tier3_dialogs_list_test` | Tier 3 | Virtual list renders 1,000 folders with pinned sort order |
+| `TCG-N04` | Messages & Bubbles | `history/history_item.cpp`<br>`history/view/history_view_element.cpp` | `test_messages.cpp`<br>`test_history_fixtures.cpp` | `fabushi_test_harness::tier3_transcript_render_test` | Tier 3 | Incoming/outgoing bubble alignment, ticks, timestamps |
+| `TCG-N05` | Input Composer | `chat_helpers/message_field.cpp` | `test_text_reads.cpp`<br>`test_clipboard.cpp` | `fabushi_test_harness::tier3_composer_ime_test` | Tier 3 | IME composition does not send message; Enter sends message |
+| `TCG-N06` | Media & Attachments | `storage/file_upload.cpp`<br>`storage/file_download.cpp` | `test_transfer.cpp` | `fabushi_test_harness::tier2_chunked_upload_test` | Tier 2 | Resumable chunk upload matches SHA-256 CAS hash |
+| `TCG-N07` | Voice 5-Bit Waveform | `media/audio/media_audio_waveform.cpp` | `test_history_fixtures.cpp` | `fabushi_media::tests::waveform_5bit_test` | Tier 1 | Quantizes 100 peaks into 5-bit values; unpacks cleanly |
+| `TCG-N08` | Audio Player Bar | `media/player/media_player_widget.cpp` | `test_animation_clock.cpp` | `fabushi_desktop::tests::audio_player_test` | Tier 3 | Audio scrubber seeks smoothly via HTTP 206 range requests |
+| `TCG-N11` | Groups & Supergroups | `data/data_group.cpp`<br>`data/data_channel.cpp` | `test_widgets.cpp` | `fabushi_test_harness::tier2_group_permissions_test` | Tier 2 | Admin restrictions, member list updates, role badges |
+| `TCG-N13` | Forum Topics | `data/data_forum_topic.cpp` | `test_chat_menu.cpp` | `fabushi_test_harness::tier2_forum_topics_test` | Tier 2 | Topic message isolation, independent unread badges |
+| `TCG-N19` | Edit & Delete | `history/history_item_components.cpp` | `test_messages.cpp` | `fabushi_test_harness::tier2_message_edit_tombstone_test`| Tier 2 | Deleted messages emit tombstone PTS update |
+| `TCG-N20` | PTS Sequence Sync | `api/api_updates.cpp` | `test_rpc_fixture.cpp`<br>`test_rpc_retry.cpp` | `fabushi_test_harness::tier2_pts_sync_gap_test` | Tier 2 | Catches up gaps via `SyncGetDifference`; 0 dropped updates |
+| `TCG-N21` | Tantivy Search | `storage/storage_databases.cpp` | `test_text_reads.cpp` | `fabushi_server::tests::tantivy_search_test` | Tier 2 | Queries across 100,000 messages return in $< 2$ms |
+| `TCG-N24` | 1-on-1 VoIP Calls | `calls/calls_call.cpp` | `test_runner.cpp` | `fabushi_test_harness::tier4_voip_webrtc_test` | Tier 4 | SDP offer/answer negotiated; media stream active |
+| `CAP-01` | AI Multi-Agent ACP | `data/data_thread.cpp` | `openclaw_audio_talk_contract.rs` | `fabushi_agent::tests::acp_runner_test` | Tier 1 | Agent turn loop parses thinking stream, tool calls |
+| `CAP-02` | Global Task Center | `api/api_sending.cpp` (`SEND-SCHEDULED`) | `automation_schedule_contract.rs` | `fabushi_agent::tests::task_fsm_cron_test` | Tier 1 | 7-state lifecycle FSM & 5-field cron routines fire |
+| `CAP-04` | Remote Computer CUA | `calls/calls_controller_webrtc.cpp` | `remote_computer_contract.rs` | `fabushi_agent::tests::cua_lease_test` | Tier 1 | Exclusive control lease acquired; `Esc` human takeover |
+| `CAP-05` | Full-Duplex Talk Mode| `media/audio/media_audio_waveform.cpp` | `openclaw_audio_talk_contract.rs` (O08) | `fabushi_agent::tests::vad_barge_in_test` | Tier 1 | User speech terminates AI playback in $< 60$ms |
 
 ---
 
 ## 5. 100% Full Source-File Enumeration Ledger Specification (Mandate #4)
 
 ### 5.1 Inventory Methodology
-The upstream Telegram Desktop repository contains **3,441 source and `.style` files** within `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Telegram/SourceFiles/` (out of 6,859 files in the full repository).
-`worker_m1` will execute a complete automated scan of `Telegram/SourceFiles/`, emitting:
+The upstream Fabushi Desktop repository contains **3,441 source and `.style` files** within `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Fabushi/SourceFiles/` (out of 6,859 files in the full repository).
+`worker_m1` will execute a complete automated scan of `Fabushi/SourceFiles/`, emitting:
 1. `docs/specs/tdesktop-full-source-ledger.json`: Master machine-readable JSON ledger with all 3,441 entries.
 2. `docs/specs/ledger/*.json`: Segmented ledger manifests by module:
    - `boxes.json` (all modal dialog boxes)
@@ -172,15 +172,15 @@ The upstream Telegram Desktop repository contains **3,441 source and `.style` fi
 ### 5.2 Required Schema Per Entry
 ```json
 {
-  "source_path": "Telegram/SourceFiles/boxes/share_box.cpp",
+  "source_path": "Fabushi/SourceFiles/boxes/share_box.cpp",
   "source_kind": "source",
   "module_id": "tdesktop.boxes.share",
   "responsibility_id": "TDRP-BOXES-SHARE-001",
   "behavior_contract": "Presents recipient picker with search filter; replaces stale dialog rows dynamically.",
-  "target_crate": "crates/gpui_telegram_desktop",
+  "target_crate": "crates/fabushi_desktop",
   "target_file": "src/views/boxes/share_box.rs",
   "target_symbol": "ShareBoxView",
-  "verification_test": "gpui_telegram_desktop::tests::share_box_test",
+  "verification_test": "fabushi_desktop::tests::share_box_test",
   "closure_status": "planned"
 }
 ```
@@ -294,7 +294,7 @@ if __name__ == "__main__":
 | **Flake Defense** | Multi-iteration test run | 0 flakes across 5 consecutive runs | Invalidate build |
 | **Headless GPUI** | SumTree 100k messages stress | Microsecond jump, 0 jitter, $< 50$MB RAM | Reject PR |
 | **Ledger Closure** | `scripts/verify_ledger_closure.py` | 100% coverage, 0 collapsed symbols, 0 monoliths | Block release |
-| **Packaging Size** | `gpui_telegram_desktop` release | Strip binary size $< 35$MB | Review symbols |
+| **Packaging Size** | `fabushi_desktop` release | Strip binary size $< 35$MB | Review symbols |
 
 ### 7.2 Test Commands Matrix
 ```bash
@@ -308,16 +308,16 @@ cargo test -p mahayana-host-runtime --tests
 cargo test -p fabushi-messaging-core --tests
 
 # 4. Run headless GPUI test suite
-cargo test -p gpui_telegram_desktop --test headless_transcript_test
+cargo test -p fabushi_desktop --test headless_transcript_test
 
 # 5. Run full E2E test harness
-cargo test -p gpui_telegram_test_harness --test full_e2e_sync_test
+cargo test -p fabushi_test_harness --test full_e2e_sync_test
 
 # 6. Verify ledger closure and anti-symbol-collapse rules
 python3 scripts/verify_ledger_closure.py
 
 # 7. Build optimized release binary
-cargo build --release -p gpui_telegram_desktop
+cargo build --release -p fabushi_desktop
 ```
 
 ### 7.3 CI Pipeline Specification (`.github/workflows/ci.yml`)
@@ -371,6 +371,6 @@ jobs:
         run: cargo test --workspace --exclude mahayana-rs --exclude codex-rs
 
       - name: Build Production Release Binary
-        run: cargo build --release -p gpui_telegram_desktop
+        run: cargo build --release -p fabushi_desktop
 ```
 

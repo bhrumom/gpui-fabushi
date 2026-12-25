@@ -1,4 +1,4 @@
-//! Telegram / TDRP Typing Indicator, Media Preflight, and Media Cache.
+//! Fabushi / TDRP Typing Indicator, Media Preflight, and Media Cache.
 
 use super::*;
 

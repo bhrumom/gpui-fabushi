@@ -15,7 +15,7 @@ use crate::teleport_archive::{
     extract_tar_archive_verified, inspect_tar_archive, sanitize_manifest_dir_name, sha256_hex,
 };
 use base64::Engine as _;
-use gpui_telegram_proto::computer_contracts::{
+use fabushi_proto::computer_contracts::{
     TeleportApprovalDto, TeleportItemKind, TeleportManifestDto, TeleportManifestItemDto,
     TeleportTransferResultDto, TeleportTransferStatus,
 };

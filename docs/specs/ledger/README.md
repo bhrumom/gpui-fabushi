@@ -1,8 +1,8 @@
-# Telegram Desktop 1:1 Sharded Source-File Parity Ledger
+# Fabushi Desktop 1:1 Sharded Source-File Parity Ledger
 
 ## Overview
 
-This directory contains the authoritative, 100% full source-file parity ledger mapping every single file from upstream Telegram Desktop (`Telegram/SourceFiles/`) to target Rust and GPUI modules. Designed in strict compliance with **User Mandates #4, #5, #6, and #7**.
+This directory contains the authoritative, 100% full source-file parity ledger mapping every single file from upstream Fabushi Desktop (`Fabushi/SourceFiles/`) to target Rust and GPUI modules. Designed in strict compliance with **User Mandates #4, #5, #6, and #7**.
 
 ### Ledger Health Metrics
 

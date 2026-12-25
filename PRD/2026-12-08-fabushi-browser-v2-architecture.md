@@ -28,15 +28,15 @@ Key architectural upgrades in v2:
 ```mermaid
 flowchart TD
     subgraph Access["Layer 3: Unified Access Surfaces"]
-        Desktop["gpui_telegram_desktop (GPUI TaskSpaces, Agent Cursor Overlay, Login Import)"]
-        CLI["gpui_telegram_cli (fabushi browser skill|help|install-skill|status|spaces|tabs|snapshot|run)"]
-        Server["gpui_telegram_server (/api/v1/fabushi/rpc & /api/v1/fabushi/browser/*)"]
+        Desktop["fabushi_desktop (GPUI TaskSpaces, Agent Cursor Overlay, Login Import)"]
+        CLI["fabushi_cli (fabushi browser skill|help|install-skill|status|spaces|tabs|snapshot|run)"]
+        Server["fabushi_server (/api/v1/fabushi/rpc & /api/v1/fabushi/browser/*)"]
         MV3["sdk/fabushi-browser-extension (Chrome MV3, fabushi-client-browser-v1, HMAC-SHA256)"]
         Skills["sdk/fabushi-browser-skill (Two-Layer SKILL.md + Claude/Codex/Cursor Plugins)"]
     end
 
     subgraph Agent["Layer 2: Agent Toolsets & Subagent Orchestration"]
-        Toolsets["gpui_telegram_agent (PROGRESSIVE_BROWSER_SCENE_TOOLS, LockedToolPolicy)"]
+        Toolsets["fabushi_agent (PROGRESSIVE_BROWSER_SCENE_TOOLS, LockedToolPolicy)"]
         Subagent["Tier-1 Browser Subagent (browser_run, browser_batch guard, ActionStatusUpdated)"]
     end
 
@@ -109,16 +109,16 @@ flowchart TD
 
 ### 3.5 Agent Toolsets, Subagent Parity & GPUI Co-Browsing UX
 
-- **Tool Exposure (`crates/gpui_telegram_agent`)**: Promotes `browser_run`, `browser_batch`, `browser_wait_for`, `browser_select_option`, `browser_hover`, `browser_health`, `browser_request_takeover`, `browser_dialog`, `browser_drag`, `browser_tabs`, `browser_paste_rich` into `PROGRESSIVE_BROWSER_SCENE_TOOLS`. Expands `BROWSER_SUBAGENT_ALLOWED_TOOLS` while keeping `browser_evaluate`, `vault_*`, and `human_assist_*` strictly **DENIED** for subagents. Closes `browser_batch` audit gap with per-step `pre_action_block_payment_or_captcha` and `post_action_host_enforce_and_record` + `HardStopQuarantine`.
+- **Tool Exposure (`crates/fabushi_agent`)**: Promotes `browser_run`, `browser_batch`, `browser_wait_for`, `browser_select_option`, `browser_hover`, `browser_health`, `browser_request_takeover`, `browser_dialog`, `browser_drag`, `browser_tabs`, `browser_paste_rich` into `PROGRESSIVE_BROWSER_SCENE_TOOLS`. Expands `BROWSER_SUBAGENT_ALLOWED_TOOLS` while keeping `browser_evaluate`, `vault_*`, and `human_assist_*` strictly **DENIED** for subagents. Closes `browser_batch` audit gap with per-step `pre_action_block_payment_or_captcha` and `post_action_host_enforce_and_record` + `HardStopQuarantine`.
 - **Realtime UX Events**: `BrowserAutomationEvent::ActionStatusUpdated { session_id, label, x, y }` and `TaskSpaceUpdated { space_id, name, status, active_session_id, tab_session_ids, action_label }` drive live Desktop views.
-- **GPUI TaskSpaces & Overlays (`crates/gpui_telegram_desktop`)**:
+- **GPUI TaskSpaces & Overlays (`crates/fabushi_desktop`)**:
   - `views/browser/task_spaces.rs`: Header/sidebar Space strip separating **我的空间（用户浏览）** from parallel Agent TaskSpaces with live status dot, 3–6 word action pill, tab count, and 1-click **接管 / 交回 Agent / 结束空间** controls respecting `PageLedger`.
   - `views/browser/agent_overlay.rs`: Non-intrusive visual agent cursor ring + action pill (auto-hidden on user takeover) and top **Human Takeover / JS Dialog / Permission Banner** with 1-click **我已完成，交回 Agent** / **同意/取消** actions.
   - **Local Browser Login Import**: Invokes `bot_browser::session_import` (`probe_local_chrome_cookies` / `import_cookies_from_chrome_sqlite`) with transparent Chrome/Edge/Brave/Arc profile discovery, macOS Keychain TCC guidance, and zero cloud upload.
 
 ### 3.6 CLI, Chrome MV3 Extension & Cross-Host Skills
 
-- **CLI (`crates/gpui_telegram_cli/src/browser_cmd.rs`)**: Zero `gpui_telegram_desktop` dependency (Red Line H5). Exposes `fabushi browser skill [--platform macos|windows|linux]`, `fabushi browser help [topic]` (generated from `PUBLIC_BROWSER_API_SCHEMA`), transactional non-clobbering `fabushi browser install-skill [--dir <path>] [--force]`, and IPC-first / `/api/v1/fabushi/*` HTTP-fallback `status | spaces | tabs | snapshot | run | emergency-stop`.
+- **CLI (`crates/fabushi_cli/src/browser_cmd.rs`)**: Zero `fabushi_desktop` dependency (Red Line H5). Exposes `fabushi browser skill [--platform macos|windows|linux]`, `fabushi browser help [topic]` (generated from `PUBLIC_BROWSER_API_SCHEMA`), transactional non-clobbering `fabushi browser install-skill [--dir <path>] [--force]`, and IPC-first / `/api/v1/fabushi/*` HTTP-fallback `status | spaces | tabs | snapshot | run | emergency-stop`.
 - **Chrome MV3 Client (`sdk/fabushi-browser-extension/`)**: Zero-dependency MV3 extension (`manifest.json`, `background.js`, `content.js`, `popup.{html,css,js}`) matching `fabushi-client-browser-v1` byte-for-byte: Native Messaging discovery (`com.fabushi.extension_host`) + manual loopback pairing, zero query tokens, WebCrypto `HMAC-SHA256`, 12 atomic ops only, redacted snapshots with composed Shadow DOM hit-testing, closed-Shadow-DOM indicator bar, 5+1 approvals, and red **Emergency Stop**.
 - **Cross-Host Agent Skill (`sdk/fabushi-browser-skill/`)**: Thin Layer-1 `SKILL.md` delegating to `fabushi browser skill` (zero doc drift), `references/{install,security}.md`, plugin manifests for Claude Code (`.claude-plugin/plugin.json`), Codex (`.codex-plugin/plugin.json`), and Cursor (`.cursor-plugin/plugin.json`), plus zero-dep `scripts/package-plugins.mjs`.
 
@@ -173,15 +173,15 @@ Spec-first tracked in `docs/specs/v2-9-0-fabushi-browser-v2-parity.md` (`version
 - **AC-D5**: `PageLedgerStore` writes `0600` immutable versioned files and never closes `PageOrigin::Unknown` user tabs on `finish`.
 - **AC-D6**: `BrowserRunEngine` + `HardStopQuarantine` discards partial logs and returns one `HardStopReceipt` whenever `BrowserRunGuard` triggers takeover mid-run.
 - **AC-D7**: `evaluate_readonly_isolated` runs in an isolated-world DOM Proxy blocking storage/cookies/network without `new Function`.
-- **AC-D8**: `gpui_telegram_agent` exposes v2 tools in `PROGRESSIVE_BROWSER_SCENE_TOOLS` & `BROWSER_SUBAGENT_ALLOWED_TOOLS` (keeping `browser_evaluate`/`vault_*`/`human_assist_*` denied) and enforces `pre_action_block_payment_or_captcha` + `post_action_host_enforce_and_record` in `browser_batch`.
-- **AC-D9**: `gpui_telegram_desktop` renders TaskSpaces strip, live agent cursor + pill, Takeover/Dialog banner, local browser login import, and `v2.20.0` What's New entry while preserving all 9 R5 constants.
+- **AC-D8**: `fabushi_agent` exposes v2 tools in `PROGRESSIVE_BROWSER_SCENE_TOOLS` & `BROWSER_SUBAGENT_ALLOWED_TOOLS` (keeping `browser_evaluate`/`vault_*`/`human_assist_*` denied) and enforces `pre_action_block_payment_or_captcha` + `post_action_host_enforce_and_record` in `browser_batch`.
+- **AC-D9**: `fabushi_desktop` renders TaskSpaces strip, live agent cursor + pill, Takeover/Dialog banner, local browser login import, and `v2.20.0` What's New entry while preserving all 9 R5 constants.
 - **AC-D10**: `check_opencode_guardrails.py`, `check_fabushi_harness_guardrails.py`, and `verify_ledger_closure.py --ci-without-upstream --skip-cargo` all PASS; `TEST_INFRA.md` & `TEST_READY.md` updated append-only.
 
 ### CLI, Chrome MV3 Extension & Cross-Host Skills (`AC-E1..AC-E6`)
 - **AC-E1**: `fabushi browser skill [--platform macos|windows|linux]` outputs the version-locked guide framed by `[fabushi-browser:skill] Fabushi Browser usage guide v2.20.0 (<platform>)` and `[fabushi-browser:skill] end of guide`.
 - **AC-E2**: `fabushi browser help [topic]` covers all 10 `PUBLIC_BROWSER_API_SCHEMA` topics in both text and `--json` envelope modes.
 - **AC-E3**: `fabushi browser install-skill` installs Layer-1 Skill cleanly, is idempotent on unmodified files, refuses to overwrite customized files without `--force`, and overwrites cleanly with `--force`.
-- **AC-E4**: `fabushi browser status | spaces | tabs | snapshot | run | emergency-stop` dispatch via local IPC or canonical `/api/v1/fabushi/*` HTTP endpoints with standard JSON envelopes and zero `gpui_telegram_desktop` dependency.
+- **AC-E4**: `fabushi browser status | spaces | tabs | snapshot | run | emergency-stop` dispatch via local IPC or canonical `/api/v1/fabushi/*` HTTP endpoints with standard JSON envelopes and zero `fabushi_desktop` dependency.
 - **AC-E5**: `sdk/fabushi-browser-extension/` passes `node --check`, contains zero `<all_urls>`/`cookies`/query tokens, implements WebCrypto HMAC-SHA256 `fabushi-client-browser-v1` + 12 atomic ops + composed Shadow DOM hit-testing + 5+1 approvals + Emergency Stop.
 - **AC-E6**: `sdk/fabushi-browser-skill/scripts/package-plugins.mjs --check` validates `SKILL.md`, references, and Claude Code / Codex / Cursor manifests (`2.20.0`) and packages all 3 bundles cleanly.
 

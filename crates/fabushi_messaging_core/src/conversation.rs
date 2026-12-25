@@ -466,7 +466,7 @@ impl ConversationChildPaginationState {
 ///
 /// This carries the source-neutral responsibilities shared by topic, saved-sublist,
 /// and nested/community child histories. It is deliberately not a SavedMessages
-/// or Telegram owner: the destination identity remains canonical Conversation
+/// or Fabushi owner: the destination identity remains canonical Conversation
 /// state and the actor-scoped lifecycle can be persisted by MessagingState.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

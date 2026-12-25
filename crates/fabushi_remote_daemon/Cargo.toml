@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 fabushi_remote_engine = { workspace = true }
-gpui_telegram_proto = { workspace = true }
+fabushi_proto = { workspace = true }
 axum = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }

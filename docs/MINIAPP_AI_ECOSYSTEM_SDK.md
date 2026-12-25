@@ -247,13 +247,13 @@ https://<your-miniapp-domain>/.well-known/fabushi-miniapp.json
 
 ### 3.1 引入官方桥接脚本
 
-在小程序 HTML `<head>` 中引入 Fabushi 提供的标准 SDK（与 `window.Telegram.WebApp` 100% 兼容，内置 **Bridge v3 幂等单例**，完全向后兼容 v2，在桌面 `WKWebView`、离线 `.fapp` `fabushi-app://` 与浏览器 iframe 环境下绝不互相覆盖）：
+在小程序 HTML `<head>` 中引入 Fabushi 提供的标准 SDK（与 `window.Fabushi.WebApp` 100% 兼容，内置 **Bridge v3 幂等单例**，完全向后兼容 v2，在桌面 `WKWebView`、离线 `.fapp` `fabushi-app://` 与浏览器 iframe 环境下绝不互相覆盖）：
 
 ```html
-<script src="https://<your-fabushi-im-host>/js/telegram-web-app.js"></script>
+<script src="https://<your-fabushi-im-host>/js/fabushi-web-app.js"></script>
 ```
 
-> 你的自托管服务也可直接反向代理 `/js/telegram-web-app.js` 到对应的 Fabushi IM 服务端，使小程序页面直接使用 `<script src="/js/telegram-web-app.js"></script>`。对于离线 `.fapp` 包，桌面宿主会在 `AtDocumentStart` 自动通过 `WKUserScript` 注入 Bridge v3，无需外网脚本请求。
+> 你的自托管服务也可直接反向代理 `/js/fabushi-web-app.js` 到对应的 Fabushi IM 服务端，使小程序页面直接使用 `<script src="/js/fabushi-web-app.js"></script>`。对于离线 `.fapp` 包，桌面宿主会在 `AtDocumentStart` 自动通过 `WKUserScript` 注入 Bridge v3，无需外网脚本请求。
 
 ### 3.2 前端 Bridge v3 API 参考
 
@@ -285,7 +285,7 @@ SDK 同时暴露 W3C 对齐的 **`navigator.modelContext`** 与规范品牌别�
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>CloudBrew 云萃咖啡</title>
-  <script src="/js/telegram-web-app.js"></script>
+  <script src="/js/fabushi-web-app.js"></script>
 </head>
 <body>
   <main id="app">正在加载云萃咖啡...</main>
@@ -384,7 +384,7 @@ SDK 同时暴露 W3C 对齐的 **`navigator.modelContext`** 与规范品牌别�
           }
           if (pickup_store) appState.selectedStore = String(pickup_store).trim();
 
-          // 实际业务中应携带 window.Telegram?.WebApp?.initData 请求你自己的后端下单接口
+          // 实际业务中应携带 window.Fabushi?.WebApp?.initData 请求你自己的后端下单接口
           const order = {
             order_id: 'CB-' + Date.now().toString().slice(-6),
             drink: item.name,
@@ -470,7 +470,7 @@ SDK 同时暴露 W3C 对齐的 **`navigator.modelContext`** 与规范品牌别�
     }
 
     // 启动小程序并完成桥接注册
-    window.Telegram?.WebApp?.ready?.();
+    window.Fabushi?.WebApp?.ready?.();
     renderUi();
     registerAiCapabilities();
   </script>
@@ -875,7 +875,7 @@ curl -fsS "https://miniapp.cloudbrew.example.com/.well-known/fabushi-miniapp.jso
 ### 7.3 上线前验收清单（Pre-Publish Checklist）
 
 - [ ] `GET /.well-known/fabushi-miniapp.json` 返回 `200 OK`，`schema_version === 1`，所有有限集合参数已填写精确 `enum`。
-- [ ] 前端正确加载 `/js/telegram-web-app.js`（或离线 `.fapp` 通过 `@fabushi/app-sdk` 自动镜像）并在初始化后调用 `navigator.modelContext.notifyReady()`。
+- [ ] 前端正确加载 `/js/fabushi-web-app.js`（或离线 `.fapp` 通过 `@fabushi/app-sdk` 自动镜像）并在初始化后调用 `navigator.modelContext.notifyReady()`。
 - [ ] 接收文件的工具同时兼容 `_fabushi_files` 与内联 `file_name`+`file_text`/`file_base64`，且对大文件 `metadata_only` 与非法 Base64 诚实报错。
 - [ ] 所有工具在参数无效时诚实返回 `{ ok: false, summary, data }`，无静默假成功、无 toggle 反选陷阱。
 - [ ] 所有 `server_action` / `hybrid` 后端接口已实现常量时间 `WebAppData` HMAC-SHA256 验签与 `auth_date` 防重放检查。
@@ -1000,7 +1000,7 @@ async function requestReceiptEmailScope() {
 import {
   FabushiBridgeError,
   FabushiHostClient,
-  installTelegramWebAppShim,
+  installFabushiWebAppShim,
 } from '@fabushi/app-sdk';
 
 const client = new FabushiHostClient({ appId: 'com.cloudbrew.coffee' });
@@ -1056,8 +1056,8 @@ async function subscribePro(payToken: string) {
   return client.payments.requestSubscription({ payToken, preferredRail: 'stars' });
 }
 
-// 向后兼容现有 Telegram Mini App：Telegram.WebApp.openInvoice 自动转发至 payments.requestPayment
-const tg = installTelegramWebAppShim(client);
+// 向后兼容现有 Fabushi Mini App：Fabushi.WebApp.openInvoice 自动转发至 payments.requestPayment
+const tg = installFabushiWebAppShim(client);
 tg.onEvent('invoiceClosed', (ev) => console.log('TG shim invoiceClosed:', ev));
 tg.openInvoice('https://pay.fabushi.app/checkout?pay_token=<SIGNED_PAY_TOKEN>&rail=stars', (status) => {
   console.log('openInvoice callback status:', status);

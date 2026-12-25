@@ -1,4 +1,4 @@
-//! Telegram / TDRP Message Forwarding, Batch Distribution, Share Comments, and Recipient Resolution.
+//! Fabushi / TDRP Message Forwarding, Batch Distribution, Share Comments, and Recipient Resolution.
 
 use super::*;
 

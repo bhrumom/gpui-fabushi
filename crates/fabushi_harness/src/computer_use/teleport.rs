@@ -25,7 +25,7 @@ use base64::Engine as _;
 use chrono::Utc;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use gpui_telegram_proto::computer_contracts::{
+use fabushi_proto::computer_contracts::{
     TeleportApprovalDto, TeleportItemKind, TeleportManifestDto, TeleportManifestItemDto,
     TeleportTransferResultDto, TeleportTransferStatus,
 };

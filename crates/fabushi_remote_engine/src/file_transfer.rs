@@ -1,6 +1,6 @@
 use crate::error::{EngineResult, RemoteEngineError};
 use base64::Engine as _;
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     FileConflictPolicy, FileTransferDirection, FileTransferStatus, FileTransferTaskDto,
 };
 use parking_lot::{Mutex, RwLock};

@@ -311,7 +311,7 @@ pub enum RunOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_key: Option<String>,
     },
-    /// Durable external event wait (e.g., webhook callback or Telegram button press).
+    /// Durable external event wait (e.g., webhook callback or Fabushi button press).
     WaitEvent {
         event_key: String,
     },
@@ -370,7 +370,7 @@ fn default_max_heal_attempts() -> u32 {
 }
 
 /// Structured takeover request emitted when a browser automation hits a `HumanCheckpoint`
-/// (login, payment, or CAPTCHA) so Desktop or Mobile/Telegram clients can take over interactively.
+/// (login, payment, or CAPTCHA) so Desktop or Mobile/Fabushi clients can take over interactively.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakeoverRequest {
     pub run_id: String,

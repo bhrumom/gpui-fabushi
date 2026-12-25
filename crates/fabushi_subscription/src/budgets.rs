@@ -1,4 +1,4 @@
-use gpui_telegram_proto::{
+use fabushi_proto::{
     BudgetAudienceType, BudgetCoverage, BudgetPer, BudgetPolicy, BudgetScope, BudgetUsageSummary,
 };
 

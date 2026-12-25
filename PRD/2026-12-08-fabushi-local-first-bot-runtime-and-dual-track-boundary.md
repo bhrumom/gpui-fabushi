@@ -2,7 +2,7 @@
 
 - **文档日期**：2026-12-08
 - **目标发布基线**：`bhrumom/gpui-fabushi` `v2.22.1` → **`v2.23.0`**
-- **涵盖层级**：Layer 0（`gpui_telegram_proto`）、Layer 1（`crates/fabushi_harness`、`crates/bot-browser`）、Layer 2（`crates/gpui_telegram_agent`）、Layer 3（`crates/gpui_telegram_server`、`crates/gpui_telegram_client`、`crates/gpui_telegram_desktop`）
+- **涵盖层级**：Layer 0（`fabushi_proto`）、Layer 1（`crates/fabushi_harness`、`crates/bot-browser`）、Layer 2（`crates/fabushi_agent`）、Layer 3（`crates/fabushi_server`、`crates/fabushi_client`、`crates/fabushi_desktop`）
 - **状态**：架构契约已锁定，分三阶段（Phase 1–3）全面实施与验收
 - **治理依据**：严格遵守根目录 [`AGENTS.md`](../AGENTS.md) 四层单一内核铁律、品牌统一（`Fabushi`）与 6 条工程保护红线；承接 [`PRD/2026-12-04-fabushi-unified-agent-harness-fusion.md`](2026-12-04-fabushi-unified-agent-harness-fusion.md) 与 [`PRD/2026-12-07-fabushi-miniapp-auth-and-payments.md`](2026-12-07-fabushi-miniapp-auth-and-payments.md)
 
@@ -21,7 +21,7 @@ Fabushi 桌面端已经内置完整的本地单一内核运行时 `LocalFabushi`
 ### 1.2 三大核心根因（经代码审计核实）
 
 #### 根因 1：对 `@fabushi_bot` 与公开伴生 Bot 的非必要云端往返
-- **路由被 `owner_user_id` 硬编码截断**：`resolve_fabushi_bot_target()`（`crates/gpui_telegram_desktop/src/views/app_shell/shell_bot_browser.rs:3225–3466`）在三条主要分支中均硬编码拒绝 `bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID (777_000) && owner_user_id != viewer_uid`：
+- **路由被 `owner_user_id` 硬编码截断**：`resolve_fabushi_bot_target()`（`crates/fabushi_desktop/src/views/app_shell/shell_bot_browser.rs:3225–3466`）在三条主要分支中均硬编码拒绝 `bot_user_id != OFFICIAL_DEFAULT_BOT_USER_ID (777_000) && owner_user_id != viewer_uid`：
   1. `miniapps.fabushi_bots` 分支（`L3275–3279`）；
   2. `miniapps.bot_profiles_cache` 分支（`L3341–3345`）；
   3. `my_bots` / `attach_menu_bots` 负向守卫（`L3408–3410`）。
@@ -41,7 +41,7 @@ Fabushi 桌面端已经内置完整的本地单一内核运行时 `LocalFabushi`
 3. **桌面端完全缺失 `ComputerCloudProvider`**：服务端挂载 `ComputerControlService`（`server.rs:494`），而桌面端 `attach_local_fabushi_host` 从未调用 `host.set_computer_provider(...)`，本机 Bot 无法操作用户的其他远端设备或云沙盒节点。
 
 #### 根因 3：云端共享 Bot 工作区/CWD 泄漏、OAuth 凭证越界与远程 `computer_*` 必超时
-1. **P0 服务端进程 CWD 泄漏**：`crates/gpui_telegram_server/src/server.rs:442–443, 472–493` 将 `std::env::current_dir()` 设为 `core_cfg.workspace_root`，且 `FabushiBotHost::new_unified`（`fabushi_bot/mod.rs:423–438`）仅覆盖 `data_dir` 而未覆盖 `workspace_root`；`new_unified_ephemeral`（`L478`）同理。`777_000`（`core_engine`）的终端、文件工具以及 `bot_media_ingress.rs:368–375` 落盘的用户上传附件（`attachments/chat_<cid>/msg_<mid>/`）直接写入**服务端进程当前目录**。此外，`tools_terminal.rs:640–648` 在工作区不存在时会回退到服务端宿主 `HOME`。
+1. **P0 服务端进程 CWD 泄漏**：`crates/fabushi_server/src/server.rs:442–443, 472–493` 将 `std::env::current_dir()` 设为 `core_cfg.workspace_root`，且 `FabushiBotHost::new_unified`（`fabushi_bot/mod.rs:423–438`）仅覆盖 `data_dir` 而未覆盖 `workspace_root`；`new_unified_ephemeral`（`L478`）同理。`777_000`（`core_engine`）的终端、文件工具以及 `bot_media_ingress.rs:368–375` 落盘的用户上传附件（`attachments/chat_<cid>/msg_<mid>/`）直接写入**服务端进程当前目录**。此外，`tools_terminal.rs:640–648` 在工作区不存在时会回退到服务端宿主 `HOME`。
 2. **P0 云端跨用户状态串档**：`FabushiBotHost.instances`（`fabushi_bot/mod.rs:406`）仅按 `bot_user_id` 建索引，无 `user_id` 维度。`@fabushi_ai_bot` 及所有共享/公开 Bot 的不同用户共用同一 `HermesEngine`、`workspace_root`、`hermes_state.db`、`MEMORY.md`/`USER.md`、`skills/`、`checkpoints`/`todos`/`processes`/`tool_outputs`。同时存在 Honcho 读写键不一致 Bug（`hermes/mod.rs:7416–7424` 按 `req.user_id` 写入，而 `L9359–9365` 按 `chat_<cid>` 读取）。
 3. **个人 OAuth 凭证边界存在 4 处上云漏洞**：
    - Settings `Connect` / `+ Add account`（`settings_ai_providers.rs:5464–5473, 5576–5585`）将 `codex`/`claude`/`antigravity`/`grok` 走 `ConnectProviderModal` → 服务端 `POST /api/v1/integrations/*/connect/oauth`，在云端落库 `CredentialValue::OAuth` 并经 `sync_active_integration_to_magpie`（`magpie_api.rs:491–789`）注入 `user_providers_state`（含 `ChatGPT-Account-Id`）；且 `shell_magpie_sync.rs:64–114` 豁免了这些 canonical ID。
@@ -127,7 +127,7 @@ flowchart TB
 
 ### 3.1 `LocalDesktopMiniAppBridge` / WebMCP 完整对齐
 
-聚焦 `crates/gpui_telegram_desktop/src/views/app_shell/{local_miniapp_bridge.rs, shell_overlays_render.rs, shell_state.rs, shell_bot_browser.rs, shell_miniapps_bots.rs}`：
+聚焦 `crates/fabushi_desktop/src/views/app_shell/{local_miniapp_bridge.rs, shell_overlays_render.rs, shell_state.rs, shell_bot_browser.rs, shell_miniapps_bots.rs}`：
 
 1. **修复 PiP 接管 Waiter 泄漏（P0 Bug）**：
    - 在 `shell_overlays_render.rs:1441–1457`（点击 `pip-finish-takeover-btn`）与 `shell_overlays_render.rs:1627–1643`（关闭悬浮 PiP 卡片）中，于发送 WS 状态的同时，按 `miniapp_cache_key(bot_username, short_name)` 调用 `this.miniapps.local_takeover_waiters.remove(&key)` 并发送对应的 `MiniAppTakeoverEvent`（完成或取消），与 `shell_miniapps_bots.rs:1671–1673` 保持完全一致。
@@ -139,9 +139,9 @@ flowchart TB
    - 在 `LocalDesktopMiniAppBridge::dispatch_webmcp`（`local_miniapp_bridge.rs:1667–1695`）派发任何 `webmcp_*` 工具调用前，先调用 `wait_if_user_taking_over(&key, max_wait)`：若当前模式为 `UserTakeover`，阻塞等待直至用户点击结束接管或超时返回结构化错误（对齐服务端 `MiniAppWebMcpBroker::dispatch_to_client` `miniapp_webmcp.rs:259–266`）。
 3. **补齐 `invoke_miniapp_action` 工具路由**：
    - 将 `"invoke_miniapp_action"` 加入 `CompositeDesktopPlatformImBridge::is_miniapp_webmcp_tool`（`local_miniapp_bridge.rs:2353–2363`）。
-   - 在 `LocalDesktopMiniAppBridge::execute_im_tool` 中实现 `"invoke_miniapp_action"`：校验小程序归属与可见性（复用 `is_miniapp_visible_to_caller`），优先支持本机活动会话并直接透传 `TelegramClient::send_mini_app_action_with_token`（`api_miniapps.rs:472, 964` → `POST /api/v1/miniapps/{bot_username}/{short_name}/action`）。
+   - 在 `LocalDesktopMiniAppBridge::execute_im_tool` 中实现 `"invoke_miniapp_action"`：校验小程序归属与可见性（复用 `is_miniapp_visible_to_caller`），优先支持本机活动会话并直接透传 `FabushiClient::send_mini_app_action_with_token`（`api_miniapps.rs:472, 964` → `POST /api/v1/miniapps/{bot_username}/{short_name}/action`）。
 4. **WebView 不可用 / `Hybrid` 模式 HTTP 回退**：
-   - 为 `LocalDesktopMiniAppBridge` 注入 `Arc<TelegramClient>`；当目标平台返回 `desktop_webview_unavailable`（`bot_attach_web_view.rs:3288–3325`）或小程序工具声明 `server_action_url` / `Hybrid` 模式时，自动降级调用 `POST /api/v1/miniapps/{bot_username}/{short_name}/action`（经 `SafeHttpPolicy` / 平台托管路由）；若两者皆不可用，严格 fail-closed 返回结构化 `unavailable` 错误，禁止伪造空结果。
+   - 为 `LocalDesktopMiniAppBridge` 注入 `Arc<FabushiClient>`；当目标平台返回 `desktop_webview_unavailable`（`bot_attach_web_view.rs:3288–3325`）或小程序工具声明 `server_action_url` / `Hybrid` 模式时，自动降级调用 `POST /api/v1/miniapps/{bot_username}/{short_name}/action`（经 `SafeHttpPolicy` / 平台托管路由）；若两者皆不可用，严格 fail-closed 返回结构化 `unavailable` 错误，禁止伪造空结果。
 
 ### 3.2 `DesktopPlatformImBridge` 全量转发、跨引擎传播与 `DesktopComputerCloudProvider`
 
@@ -159,19 +159,19 @@ flowchart TB
 | **Feed（2，直连）** | `fabushi_feed_*` | 已就绪 | 经 `ctx.feed_service` 直连本地 `FabushiFeedService`，无需改动 |
 
 - **本机 Bot 消息归档与编辑协议补齐**：
-  - `ArchiveLocalBotReplyRequest`（`gpui_telegram_proto` & `crates/gpui_telegram_server/src/routes/messages.rs:1682–1859`）：向后兼容新增 `#[serde(default)] pub topic_id: Option<i64>`、`#[serde(default)] pub silent: Option<bool>`、`#[serde(default)] pub generative_card: Option<serde_json::Value>`。
-  - **Bot 归档消息编辑鉴权**：在 `crates/gpui_telegram_server/src/routes/messages.rs` 新增 `POST /api/v1/fabushi/chats/{chat_id}/messages/{msg_id}/local-bot-edit`（及兼容路径 `/api/v1/chats/{chat_id}/messages/{msg_id}/local-bot-edit`），要求 `AuthBearer` 满足：① 活跃会话成员；② 目标消息 `sender_id == req.bot_user_id`；③ 与 `archive_local_bot_reply` 完全一致的 Track 1 Bot 准入校验（拒绝 `777_001`、`777_020`、`is_standard_bot`、`coding_agent`）。解决 `edit_impl`（`sync_polls.rs:103–118`）中 `msg.sender_id != auth.user_id` 导致本地 Bot 无法编辑自己消息的障碍。
+  - `ArchiveLocalBotReplyRequest`（`fabushi_proto` & `crates/fabushi_server/src/routes/messages.rs:1682–1859`）：向后兼容新增 `#[serde(default)] pub topic_id: Option<i64>`、`#[serde(default)] pub silent: Option<bool>`、`#[serde(default)] pub generative_card: Option<serde_json::Value>`。
+  - **Bot 归档消息编辑鉴权**：在 `crates/fabushi_server/src/routes/messages.rs` 新增 `POST /api/v1/fabushi/chats/{chat_id}/messages/{msg_id}/local-bot-edit`（及兼容路径 `/api/v1/chats/{chat_id}/messages/{msg_id}/local-bot-edit`），要求 `AuthBearer` 满足：① 活跃会话成员；② 目标消息 `sender_id == req.bot_user_id`；③ 与 `archive_local_bot_reply` 完全一致的 Track 1 Bot 准入校验（拒绝 `777_001`、`777_020`、`is_standard_bot`、`coding_agent`）。解决 `edit_impl`（`sync_polls.rs:103–118`）中 `msg.sender_id != auth.user_id` 导致本地 Bot 无法编辑自己消息的障碍。
 
 #### 3.2.2 确保桥接可靠传播至所有 Per-Bot 引擎
 
-- 在 `FabushiBotHost`（`crates/gpui_telegram_agent/src/fabushi_bot/mod.rs`）中抽出单一私有装配方法 `wire_host_bridges_to_engine(&self, engine: &HermesEngine)`，统一复制全部 host-level 桥接（`platform_im_bridge`、`computer_provider`、`bot_browser`、`browser_registry`、`watch_runtime`、`teammate_handler`、`agentic_backend`、`group_workspace_bridge`、`permission_dock`、`shared_mcp_registry`、`workflow_service`、`feed_service`、`miniapp_studio_bridge`）。
+- 在 `FabushiBotHost`（`crates/fabushi_agent/src/fabushi_bot/mod.rs`）中抽出单一私有装配方法 `wire_host_bridges_to_engine(&self, engine: &HermesEngine)`，统一复制全部 host-level 桥接（`platform_im_bridge`、`computer_provider`、`bot_browser`、`browser_registry`、`watch_runtime`、`teammate_handler`、`agentic_backend`、`group_workspace_bridge`、`permission_dock`、`shared_mcp_registry`、`workflow_service`、`feed_service`、`miniapp_studio_bridge`）。
 - 所有引擎创建点——`provision_bot`（`L1824–1882`）与 Phase 2 `resolve_or_create_user_bot_engine`——**强制且唯一调用** `wire_host_bridges_to_engine`。
 - 所有 setter（`set_platform_im_bridge`、`set_computer_provider` 等）**原子写入宿主槽位**并广播更新 `self.core_engine`、全部 `self.instances` 以及 Phase 2 的全部 `self.user_bot_engines`。
 - 桌面端 `attach_local_fabushi_host_with_cx`（`shell_bot_browser.rs:2233–2275`）收敛为一次完整挂载带实时事件通道的 `CompositeDesktopPlatformImBridge` 与 `DesktopComputerCloudProvider`，消除两次覆写窗口。
 
 #### 3.2.3 桌面端 `DesktopComputerCloudProvider` 实现
 
-- 新增模块 `crates/gpui_telegram_desktop/src/views/app_shell/desktop_computer_provider.rs`（≤ 400 行），实现 `gpui_telegram_agent::computer::cloud_bridge::ComputerCloudProvider`：
+- 新增模块 `crates/fabushi_desktop/src/views/app_shell/desktop_computer_provider.rs`（≤ 400 行），实现 `fabushi_agent::computer::cloud_bridge::ComputerCloudProvider`：
   - `list_computers(user_id, bot_id)` → `client.list_computers_with_token(...)`（`api_computers.rs:2552`）并合成当前桌面端在线节点状态；
   - `bind_bot_computer(user_id, bot_id, node_id)` → `client.update_bot_computer_profile_with_token(...)`（`api_computers.rs:2616`）；
   - `configure_cloud_server(user_id, bot_id, cfg)` → `client.upsert_cloud_computer_with_token(...)`（`api_computers.rs:2665`）；
@@ -207,7 +207,7 @@ flowchart TB
 - **鉴权与准入**：
   - 需有效 `AuthBearer`；
   - 仅对**可见的 Track 1 Fabushi Bot** 返回 `200 OK`（官方 Bot、拥有已发布 MiniApp 的公开 Bot、调用者已有活跃 DM 的 Bot、或调用者自有 Bot）；对 `777_001`、`777_020`、`is_standard_bot`、`coding_agent` 或不可见私有 Bot 返回 `403/404`。
-- **响应 DTO（`PublicBotRuntimeBundleDto`，定义于 `gpui_telegram_proto`）**：
+- **响应 DTO（`PublicBotRuntimeBundleDto`，定义于 `fabushi_proto`）**：
 
 ```rust
 pub struct PublicBotRuntimeBundleDto {
@@ -240,7 +240,7 @@ pub struct PublicBotRuntimeBundleDto {
 
 #### 3.4.1 状态栏布局与 R5 零冲突保证
 
-- 位置：`crates/gpui_telegram_desktop/src/views/stage/session_hud.rs`（`#stage-session-hud`，`min_h(30px)`，挂载于 `conversation_stage.rs:6948–6979`）。
+- 位置：`crates/fabushi_desktop/src/views/stage/session_hud.rs`（`#stage-session-hud`，`min_h(30px)`，挂载于 `conversation_stage.rs:6948–6979`）。
 - 经核查，R5 全部 9 个 `pub const` 布局契约均位于 `nav_rail.rs`、`chat_sidebar.rs`、`context_inspector.rs`、`history_element.rs`、`cards/text_card.rs`、`apple_sidebar.rs`，**`session_hud.rs` / `conversation_stage.rs` / `stage_bars.rs` 不含任何 R5 常量**。
 - 在左簇 `Build | <model_label> | Ready`（`session_hud.rs:346–396`）紧邻右侧新增紧凑胶囊 **`#hud-execution-surface-pill`**：
   - **本机态**：绿色状态点 + 文案 **`本机`**
@@ -248,7 +248,7 @@ pub struct PublicBotRuntimeBundleDto {
 
 #### 3.4.2 状态扩展与偏好持久化
 
-- **持久化数据结构**（`crates/gpui_telegram_desktop/src/app/preferences.rs:370–609`）：
+- **持久化数据结构**（`crates/fabushi_desktop/src/app/preferences.rs:370–609`）：
   ```rust
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
   #[serde(rename_all = "snake_case")]
@@ -283,11 +283,11 @@ pub struct PublicBotRuntimeBundleDto {
 
 #### 4.1.1 根治服务端 CWD 泄漏（P0）
 
-1. **`crates/gpui_telegram_server/src/server.rs:442–443, 472–493`**：删除 `std::env::current_dir()` 作为 `core_cfg.workspace_root` 的逻辑；显式构造 `<db_parent>/fabushi_agents/fabushi-ai-bot/workspace` 并创建目录。
-2. **`crates/gpui_telegram_agent/src/fabushi_bot/mod.rs:423–438, 478–486`**：
+1. **`crates/fabushi_server/src/server.rs:442–443, 472–493`**：删除 `std::env::current_dir()` 作为 `core_cfg.workspace_root` 的逻辑；显式构造 `<db_parent>/fabushi_agents/fabushi-ai-bot/workspace` 并创建目录。
+2. **`crates/fabushi_agent/src/fabushi_bot/mod.rs:423–438, 478–486`**：
    - `FabushiBotHost::new_unified` 中确保 `core_config.workspace_root` 位于受控目录（若为空或等于进程 `current_dir()` 则强制重定向为 `core_dir.join("workspace")`）；
    - `new_unified_ephemeral` 强制设定 `workspace_root = root.join("fabushi-ai-bot/workspace")`，彻底消除 `current_dir()` 依赖。
-3. **`crates/gpui_telegram_agent/src/hermes/tools_terminal.rs:640–648`**：当 `ctx.workspace_root` 目录尚不存在时，尝试 `create_dir_all(&ctx.workspace_root)`；若失败则显式报错返回 `Err`（fail-closed），**绝对禁止回退到服务端进程 `HOME`**。
+3. **`crates/fabushi_agent/src/hermes/tools_terminal.rs:640–648`**：当 `ctx.workspace_root` 目录尚不存在时，尝试 `create_dir_all(&ctx.workspace_root)`；若失败则显式报错返回 `Err`（fail-closed），**绝对禁止回退到服务端进程 `HOME`**。
 
 #### 4.1.2 权威云端隔离目录布局与 LRU 引擎池
 
@@ -311,7 +311,7 @@ pub struct PublicBotRuntimeBundleDto {
             └── browser_sandboxes/       # BrowserSubagentManager 沙盒目录
 ```
 
-- **收敛 `harness_service.rs` 路径**：将 `crates/gpui_telegram_server/src/harness_service.rs:99–123, 508–566` 中既有的 `agent_users_root`（原 `user_<uid>/core`）与上述 `fabushi_agents/users/<user_id>/<agent_id>` 统一，避免同一用户在服务端产生两套平行目录树。
+- **收敛 `harness_service.rs` 路径**：将 `crates/fabushi_server/src/harness_service.rs:99–123, 508–566` 中既有的 `agent_users_root`（原 `user_<uid>/core`）与上述 `fabushi_agents/users/<user_id>/<agent_id>` 统一，避免同一用户在服务端产生两套平行目录树。
 - **LRU 有界 `user_bot_engines` 缓存**：
   - 在 `FabushiBotHost`（`fabushi_bot/mod.rs`）新增 `user_bot_engines: RwLock<LruCache<(u64, i64), Arc<HermesEngine>>>`，默认容量 `256`（支持 `FABUSHI_MAX_USER_BOT_ENGINES` 配置，对齐 `harness_service.rs:526`）。
   - 新增 `FabushiBotHost::resolve_or_create_user_bot_engine(user_id: u64, bot_user_id: i64) -> Result<Arc<HermesEngine>>`：
@@ -340,7 +340,7 @@ pub struct PublicBotRuntimeBundleDto {
 
 #### 4.2.1 凭证模式契约（`AppPreferences`）
 
-在 `crates/gpui_telegram_desktop/src/app/preferences.rs` 新增：
+在 `crates/fabushi_desktop/src/app/preferences.rs` 新增：
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -373,7 +373,7 @@ pub enum CloudHostingCredentialMode {
 
 #### 4.2.3 Settings UI 清晰分区与云端托管网关衔接
 
-- **Settings UI 改造（`crates/gpui_telegram_desktop/src/views/settings/sections/settings_ai_providers.rs`）**：
+- **Settings UI 改造（`crates/fabushi_desktop/src/views/settings/sections/settings_ai_providers.rs`）**：
   1. **本机推理凭证区（Local-Only）**：明确标识「仅限本机 `LocalFabushi` 使用，不上传云端」，承载本机发现/登录的 ChatGPT/Codex 等 OAuth 账号与内置本机 API Key（`LocalProviderPrefsStore`）。
   2. **云端托管凭证策略区（Cloud Hosting）**：提供 `CloudHostingCredentialMode` 三选一选择器：
      - **`Fabushi 云端网关`（默认）**：使用 Go / Free / Balance / Credits 计费额度；
@@ -430,22 +430,22 @@ sequenceDiagram
 ### 5.2 双通道实时推送与客户端 At-Most-Once 去重
 
 1. **扩展 `GatewayHub` 支持 `device_id` 定向推送**：
-   - `crates/gpui_telegram_server/src/ws/gateway_hub.rs:58–63`：`WsSubscriberEntry` 新增 `pub device_id: Option<String>`；
+   - `crates/fabushi_server/src/ws/gateway_hub.rs:58–63`：`WsSubscriberEntry` 新增 `pub device_id: Option<String>`；
    - `handle_ws_connection`（`L2749–2770`）将已有 `normalized_device_id` 写入订阅项；
    - 新增 `GatewayHub::send_to_user_device(&self, user_id: u64, device_id: &str, frame: WsServerFrame) -> bool`（精确匹配 `device_id` 推送，无匹配时按安全约束返回 `false` 或仅在单设备会话下回退）；
    - 在 `server.rs:448–457` 将 `Arc<GatewayHub>` 注入 `ComputerControlService`（`routes/computers.rs:119–127`）。
-2. **新增主 WS 同步事件**（`crates/gpui_telegram_proto/src/sync/events.rs`）：
+2. **新增主 WS 同步事件**（`crates/fabushi_proto/src/sync/events.rs`）：
    - `UpdateEvent::ComputerCommandDispatched(PendingComputerCommandDto)`（与 `MiniAppWebMcpCommand`、`CodingHostCommand` 同级）；
    - `UpdateEvent::ComputerCommandCancelled { command_id: String, reason: String }`（审批超时或上游取消时即时清理桌面卡片）。
 3. **修复 DERP 静默丢弃未审批帧（Bug #1）**：
-   - `crates/gpui_telegram_client/src/net/tailnet.rs:2951–2955`：删除 `if requires_user_approval && !approved { return; }`；改为推送至客户端事件通道并触发 `relay_poll_wake_notify()`，由桌面端与 WS 事件走同一入口处理。
+   - `crates/fabushi_client/src/net/tailnet.rs:2951–2955`：删除 `if requires_user_approval && !approved { return; }`；改为推送至客户端事件通道并触发 `relay_poll_wake_notify()`，由桌面端与 WS 事件走同一入口处理。
 4. **客户端严格 At-Most-Once 去重**：
-   - 在 `crates/gpui_telegram_client/src/net/api_computers.rs` 维护进程级 `in_flight_command_ids: Mutex<HashSet<String>>` 及短 TTL 已完成缓存 `completed_command_ids`（防止双通道延迟帧重放）；
+   - 在 `crates/fabushi_client/src/net/api_computers.rs` 维护进程级 `in_flight_command_ids: Mutex<HashSet<String>>` 及短 TTL 已完成缓存 `completed_command_ids`（防止双通道延迟帧重放）；
    - 无论命令经由主 WS、DERP、HTTP 轮询还是 Approve 响应直执到达，执行 `execute_local_computer_op` 前均须原子插入 `command_id`，重复帧直接幂等忽略。
 
 ### 5.3 服务端两阶段超时、透传 `timeout_ms` 与消除竞态
 
-1. **两阶段超时状态机**（`crates/gpui_telegram_server/src/routes/computers.rs:47–73, 397–404, 965–1041`）：
+1. **两阶段超时状态机**（`crates/fabushi_server/src/routes/computers.rs:47–73, 397–404, 965–1041`）：
    - 在 `PendingCommandWaiter` 新增 `approved_notify: Arc<tokio::sync::Notify>`；`approve_pending_command_by_device`（`L401–403`）在置 `approved = true` 后立即 `notify_one()`。
    - **Phase A（审批等待窗，仅 `requires_user_approval == true` 时进入）**：
      - 独立常量 `LOCAL_APPROVAL_TIMEOUT_SECS = 90`（支持环境变量 `FABUSHI_COMPUTER_APPROVAL_TIMEOUT_SECS` 配置，范围 `30..=300`）；
@@ -454,13 +454,13 @@ sequenceDiagram
    - **Phase B（命令执行窗，审批通过后或预授权命令立即开始计时）**：
      - `exec_timeout_ms = op_timeout_ms.unwrap_or(30_000).clamp(5_000, 120_000) + 15_000`（默认总执行等待 **`45s`**，最长 `135s`，取代原 `25s` 硬超时）。
 2. **打通 `timeout_ms` 透传（修复 Bug #3）**：
-   - `crates/gpui_telegram_agent/src/hermes/tools_agentic.rs:2375–2415`（`tool_computer_exec`）解析可选参数 `timeout_ms` 并安全裁剪至 `[1_000, 120_000]`；
-   - `crates/gpui_telegram_server/src/routes/computers.rs:1565`（`agent_input_to_remote_op`）采用 `req.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000)` 取代硬编码 `15_000`。
+   - `crates/fabushi_agent/src/hermes/tools_agentic.rs:2375–2415`（`tool_computer_exec`）解析可选参数 `timeout_ms` 并安全裁剪至 `[1_000, 120_000]`；
+   - `crates/fabushi_server/src/routes/computers.rs:1565`（`agent_input_to_remote_op`）采用 `req.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000)` 取代硬编码 `15_000`。
 3. **根治 Approve 点击 vs DERP 15s Claim Lease 竞态（修复 Bug #6）**：
    - 服务端 `computers_command_approve`（`routes/computers.rs:3805–3838`）：当审批请求的发起方即为目标 `device_id` 时，标记 `approved = true`、唤醒 `approved_notify`，并返回 `{ command: PendingComputerCommandDto, execute_locally: true }`，**不再重复下发 DERP 帧设置 15s `claimed_at_ms` 锁**。
    - 桌面端 `decide_pending_computer_approval`（`shell_computers_sync.rs:5006–5099`）：收到 `200 OK` 后，直接把返回的 `PendingComputerCommandDto` 交由本地 Tokio 任务执行 `execute_local_computer_op`（经 `in_flight_command_ids` 去重）并回报 `/complete`，不再绕行 `process_ready_local_computer_commands_with_token` 撞 15s 租约。
 4. **修复 HTTP 降级轮询间隔**：
-   - `crates/gpui_telegram_desktop/src/views/app_shell/shell_computers_sync.rs:1283–1290`：
+   - `crates/fabushi_desktop/src/views/app_shell/shell_computers_sync.rs:1283–1290`：
      - 当 `!derp_healthy && !ws_connected`（双实时通道均不可用）时，降级轮询间隔设为 **`3s–5s`**（彻底消灭原 `30s > 25s` 必超时死局）；
      - 当主 WS 或 DERP 至少一条健康且 `!active_remote_ui` 时，保持 `180s` 低功耗兜底对账，依靠实时推送 + `relay_poll_wake_notify()` 实现亚秒级响应。
 5. **`AlwaysAllowAuthorized` 策略防误配置**：
@@ -468,7 +468,7 @@ sequenceDiagram
 
 ### 5.4 桌面端审批即时置顶与原生 OS 通知
 
-- 在 `crates/gpui_telegram_desktop/src/views/app_shell/shell_pts_updates.rs`（紧邻 `MiniAppWebMcpCommand` / `CodingHostCommand`）与 DERP 回调共同汇入 `handle_incoming_computer_command_dispatch(cmd, cx)`：
+- 在 `crates/fabushi_desktop/src/views/app_shell/shell_pts_updates.rs`（紧邻 `MiniAppWebMcpCommand` / `CodingHostCommand`）与 DERP 回调共同汇入 `handle_incoming_computer_command_dispatch(cmd, cx)`：
   1. 校验 `cmd.target_device_id == self.client.device_id()`；
   2. 若 `cmd.requires_user_approval && !cmd.approved`：
      - 幂等写入 `self.computers.pending_approvals` 并调用 `cx.notify()` 渲染悬浮审批卡（`render_pending_computer_approval_banner`，`shell_overlays_render.rs:3824–3985`）；
@@ -490,8 +490,8 @@ sequenceDiagram
 | **品牌铁律** | 所有对外 UI 文案（`本机`/`云端`、`Fabushi 云端网关`）、新 API（`/api/v1/fabushi/*`）、环境变量（`FABUSHI_MAX_USER_BOT_ENGINES`、`FABUSHI_COMPUTER_APPROVAL_TIMEOUT_SECS`、`FABUSHI_ALLOW_CLOUD_CONSUMER_OAUTH`）统一以 **`Fabushi`** 命名。 |
 | **红线 1 & 2（`inherited/` & 3,441 Ledger）** | 零修改 `inherited/` 194 条路径及 6 crate 依赖 / 5 `use` 引用；零删除或破坏 3,441 条 tdesktop Ledger 目标文件与导出符号。 |
 | **红线 3（Gate 6.7 `CAP-01..05`）** | 保留 `acp/tasks/mcp/computer/talk` 真实包装实现与发布打包锚点，严禁 `bare_pub_use_shim`。 |
-| **红线 4（`check_opencode_guardrails.py` R1–R6）** | **R1**：全仓零 `#![allow(dead_code)]`/`#![allow(unused)]`；**R2**：`opencode_core`/`fabushi_subscription` 保持 `#![forbid(unsafe_code)]`；**R3**：`server.rs` 保留带 `AuthBearer` 的 Alipay 端点与零回退，桌面保留 `shell_observers.rs`/`shell_orca.rs` 约束；**R4**：零 Telegram 运行时域名/IP；**R5**：6 文件 9 个 `pub const` 布局常量一字不改（HUD 改造位于 `session_hud.rs`）；**R6**：纯 Rust 新 crate 单文件 ≤ 800 行。 |
-| **Harness 护栏（`check_fabushi_harness_guardrails.py` H1–H7）** | **H1**：`crates/fabushi_harness/src/**/*.rs`（及本次新增模块如 `desktop_computer_provider.rs`）单文件严格 ≤ 800 行；**H2**：零告警压制与零生产 `simulate_*` 开关；**H3**：零内存随机密钥退化（fail-closed）；**H4**：零硬编码假 AX/假回答；**H5**：CLI 不反向依赖 `gpui_telegram_desktop`；**H6**：`AGENTS.md` 锚点完整；**H7**：`fabushi_harness/Cargo.toml` 生产依赖完整。 |
+| **红线 4（`check_opencode_guardrails.py` R1–R6）** | **R1**：全仓零 `#![allow(dead_code)]`/`#![allow(unused)]`；**R2**：`opencode_core`/`fabushi_subscription` 保持 `#![forbid(unsafe_code)]`；**R3**：`server.rs` 保留带 `AuthBearer` 的 Alipay 端点与零回退，桌面保留 `shell_observers.rs`/`shell_orca.rs` 约束；**R4**：零 Fabushi 运行时域名/IP；**R5**：6 文件 9 个 `pub const` 布局常量一字不改（HUD 改造位于 `session_hud.rs`）；**R6**：纯 Rust 新 crate 单文件 ≤ 800 行。 |
+| **Harness 护栏（`check_fabushi_harness_guardrails.py` H1–H7）** | **H1**：`crates/fabushi_harness/src/**/*.rs`（及本次新增模块如 `desktop_computer_provider.rs`）单文件严格 ≤ 800 行；**H2**：零告警压制与零生产 `simulate_*` 开关；**H3**：零内存随机密钥退化（fail-closed）；**H4**：零硬编码假 AX/假回答；**H5**：CLI 不反向依赖 `fabushi_desktop`；**H6**：`AGENTS.md` 锚点完整；**H7**：`fabushi_harness/Cargo.toml` 生产依赖完整。 |
 | **红线 5 & 6** | **`TEST_INFRA.md` 与 `TEST_READY.md` 严格 append-only**（仅末尾追加本次验证记录）；**绝不修改 `crates/browser-policy/Cargo.toml`**（禁止 `{ workspace = true }`）。 |
 | **安全与信任边界纪律** | 绝不向 LLM 工具暴露权限/审批/额度提权入参；`ApproveOnce` 值绑定且单次消费；出站 HTTP 统一走 `SafeHttpPolicy`/SSRF 校验；子进程超时+最小环境+进程组隔离。 |
 
@@ -499,9 +499,9 @@ sequenceDiagram
 
 | 阶段 | 核心涉及文件 | 关键交付物 |
 |---|---|---|
-| **Phase 1** | `crates/gpui_telegram_proto/src/{bot_contracts.rs, message_contracts.rs}`<br>`crates/gpui_telegram_agent/src/fabushi_bot/mod.rs`<br>`crates/gpui_telegram_server/src/routes/{bots_miniapps.rs, messages.rs}`<br>`crates/gpui_telegram_client/src/net/{api_bots.rs, api_chats.rs, api_computers.rs}`<br>`crates/gpui_telegram_desktop/src/app/preferences.rs`<br>`crates/gpui_telegram_desktop/src/views/stage/{session_hud.rs, stage_bars.rs, stage_action_handlers.rs}`<br>`crates/gpui_telegram_desktop/src/views/conversation_stage.rs`<br>`crates/gpui_telegram_desktop/src/views/app_shell/{shell_bot_browser.rs, local_miniapp_bridge.rs, desktop_platform_im_bridge.rs, desktop_computer_provider.rs, shell_overlays_render.rs, shell_state.rs, shell_observers.rs}` | WebMCP 4 项修补、`PlatformImBridge` 38 工具对齐 + 全引擎桥接传播、`DesktopComputerCloudProvider`、`resolve_fabushi_bot_target()` 放开 + `public-runtime-bundle` 端点、`SessionHud` 本机/云端徽章 + Popover + `AppPreferences.bot_execution_modes` |
-| **Phase 2** | `crates/gpui_telegram_server/src/{server.rs, harness_service.rs}`<br>`crates/gpui_telegram_server/src/routes/{hermes.rs, bot_media_ingress.rs, bots_miniapps.rs, magpie_api.rs, integrations_api/*, community/bot_dispatch.rs}`<br>`crates/gpui_telegram_agent/src/{fabushi_bot/mod.rs, hermes/mod.rs, hermes/tools_terminal.rs, hermes/user_providers.rs}`<br>`crates/gpui_telegram_desktop/src/app/preferences.rs`<br>`crates/gpui_telegram_desktop/src/views/settings/sections/settings_ai_providers.rs`<br>`crates/gpui_telegram_desktop/src/views/app_shell/{local_subscription_bridge.rs, shell_magpie_sync.rs, provider_reauth.rs}` | 根治 `server.rs` CWD 泄漏、`fabushi_agents/users/<uid>/<agent_id>/` 隔离 + LRU `user_bot_engines` + 单 Owner 非破坏性迁移、Honcho 键修复、封堵 4 处 OAuth 上云缺口、`allow_cloud_oauth_sync` + `CloudHostingCredentialMode` Settings UI 与托管网关衔接 |
-| **Phase 3** | `crates/gpui_telegram_proto/src/sync/events.rs`<br>`crates/gpui_telegram_server/src/{server.rs, ws/gateway_hub.rs, routes/computers.rs}`<br>`crates/gpui_telegram_agent/src/hermes/tools_agentic.rs`<br>`crates/gpui_telegram_client/src/net/{tailnet.rs, api_computers.rs}`<br>`crates/gpui_telegram_desktop/src/views/app_shell/{shell_pts_updates.rs, shell_computers_sync.rs}` | `GatewayHub` `device_id` 定向推送、`UpdateEvent::ComputerCommandDispatched`/`Cancelled`、DERP 保留未审批帧、`in_flight_command_ids` At-Most-Once 去重、两阶段超时（90s 审批 + 45s+ 执行）、`timeout_ms` 透传、Approve 无 Lease 竞态直执、3–5s 断连兜底轮询、`cx.activate(true)` + 原生 OS 通知 |
+| **Phase 1** | `crates/fabushi_proto/src/{bot_contracts.rs, message_contracts.rs}`<br>`crates/fabushi_agent/src/fabushi_bot/mod.rs`<br>`crates/fabushi_server/src/routes/{bots_miniapps.rs, messages.rs}`<br>`crates/fabushi_client/src/net/{api_bots.rs, api_chats.rs, api_computers.rs}`<br>`crates/fabushi_desktop/src/app/preferences.rs`<br>`crates/fabushi_desktop/src/views/stage/{session_hud.rs, stage_bars.rs, stage_action_handlers.rs}`<br>`crates/fabushi_desktop/src/views/conversation_stage.rs`<br>`crates/fabushi_desktop/src/views/app_shell/{shell_bot_browser.rs, local_miniapp_bridge.rs, desktop_platform_im_bridge.rs, desktop_computer_provider.rs, shell_overlays_render.rs, shell_state.rs, shell_observers.rs}` | WebMCP 4 项修补、`PlatformImBridge` 38 工具对齐 + 全引擎桥接传播、`DesktopComputerCloudProvider`、`resolve_fabushi_bot_target()` 放开 + `public-runtime-bundle` 端点、`SessionHud` 本机/云端徽章 + Popover + `AppPreferences.bot_execution_modes` |
+| **Phase 2** | `crates/fabushi_server/src/{server.rs, harness_service.rs}`<br>`crates/fabushi_server/src/routes/{hermes.rs, bot_media_ingress.rs, bots_miniapps.rs, magpie_api.rs, integrations_api/*, community/bot_dispatch.rs}`<br>`crates/fabushi_agent/src/{fabushi_bot/mod.rs, hermes/mod.rs, hermes/tools_terminal.rs, hermes/user_providers.rs}`<br>`crates/fabushi_desktop/src/app/preferences.rs`<br>`crates/fabushi_desktop/src/views/settings/sections/settings_ai_providers.rs`<br>`crates/fabushi_desktop/src/views/app_shell/{local_subscription_bridge.rs, shell_magpie_sync.rs, provider_reauth.rs}` | 根治 `server.rs` CWD 泄漏、`fabushi_agents/users/<uid>/<agent_id>/` 隔离 + LRU `user_bot_engines` + 单 Owner 非破坏性迁移、Honcho 键修复、封堵 4 处 OAuth 上云缺口、`allow_cloud_oauth_sync` + `CloudHostingCredentialMode` Settings UI 与托管网关衔接 |
+| **Phase 3** | `crates/fabushi_proto/src/sync/events.rs`<br>`crates/fabushi_server/src/{server.rs, ws/gateway_hub.rs, routes/computers.rs}`<br>`crates/fabushi_agent/src/hermes/tools_agentic.rs`<br>`crates/fabushi_client/src/net/{tailnet.rs, api_computers.rs}`<br>`crates/fabushi_desktop/src/views/app_shell/{shell_pts_updates.rs, shell_computers_sync.rs}` | `GatewayHub` `device_id` 定向推送、`UpdateEvent::ComputerCommandDispatched`/`Cancelled`、DERP 保留未审批帧、`in_flight_command_ids` At-Most-Once 去重、两阶段超时（90s 审批 + 45s+ 执行）、`timeout_ms` 透传、Approve 无 Lease 竞态直执、3–5s 断连兜底轮询、`cx.activate(true)` + 原生 OS 通知 |
 
 ### 6.3 自动化验收矩阵与交付门禁
 

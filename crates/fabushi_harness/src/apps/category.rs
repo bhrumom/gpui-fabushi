@@ -1,7 +1,7 @@
 //! Canonical MiniApp Category Normalization & Game Unification (`fabushi_harness::apps::category`).
 //!
-//! Mirrors `gpui_telegram_proto::miniapp_package_contracts` category helpers with zero crate
-//! dependency on `gpui_telegram_proto`, unifying Games as the canonical `"game"` MiniApp category.
+//! Mirrors `fabushi_proto::miniapp_package_contracts` category helpers with zero crate
+//! dependency on `fabushi_proto`, unifying Games as the canonical `"game"` MiniApp category.
 
 /// Default canonical MiniApp category slug when omitted or blank.
 pub const DEFAULT_MINIAPP_CATEGORY: &str = "productivity";

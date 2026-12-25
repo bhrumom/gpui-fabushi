@@ -1,4 +1,4 @@
-name: GPUI Telegram Turbo CI
+name: Fabushi Turbo CI
 
 on:
   push:
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: gpui-telegram-turbo-ci-${{ github.ref }}
+  group: fabushi-turbo-ci-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: gpui-telegram-desktop-macos-arm64-fast
+          name: fabushi-desktop-macos-arm64-fast
           path: target/release
       - name: Stage Packaged App Bundle from CI Artifact
         run: |
@@ -102,7 +102,7 @@ jobs:
           python3 scripts/run_fabushi_e2e.py --compile-only
       - name: Run Unified Parallel Nextest & Workspace Binary Check on Linux
         run: |
-          # Unified lib sweep (gpui_telegram_server activates gpui_telegram_community/storage once across all crates)
+          # Unified lib sweep (fabushi_server activates fabushi_community/storage once across all crates)
           cargo nextest run --profile ci --cargo-profile ci \
             -p bot-browser \
             -p browser-policy \
@@ -111,13 +111,13 @@ jobs:
             -p fabushi_ui_specs \
             -p fabushi_subscription \
             -p orca_ide \
-            -p gpui_telegram_core \
-            -p gpui_telegram_proto \
+            -p fabushi_core \
+            -p fabushi_proto \
             -p fabushi_remote_engine \
-            -p gpui_telegram_community \
-            -p gpui_telegram_server \
-            -p gpui_telegram_client \
-            -p gpui_telegram_cli \
+            -p fabushi_community \
+            -p fabushi_server \
+            -p fabushi_client \
+            -p fabushi_cli \
             -p atproto_core \
             -p atproto_pds \
             -p atproto_relay \
@@ -137,12 +137,12 @@ jobs:
             -p bsky_feedgen --test feedgen_integration \
             -p bsky_ozone --test ozone_integration \
             -p fabushi_remote_engine --test engine_tests \
-            -p gpui_telegram_proto --test proto_tests --test api_rpc_endpoints_tests \
-            -p gpui_telegram_agent --test hermes_engine_tests --test community_tools_tests --test watch_runtime_tests \
-            -p gpui_telegram_server --test db_pts_messaging_tests --test server_routes_auth_tests --test hermes_gateway_and_bot_bugfix_tests --test mcp_oauth_official_mcp_remote_assist_tests --test community_rest_auth_media_tests --test community_bot_api_hermes_ws_tests --test marketplace_connectors_real_e2e --test atproto_bluesky_server_fusion_tests \
-            -p gpui_telegram_client --test auth_client_tests --test community_client_tests --test bluesky_atproto_client_e2e \
-            -p gpui_telegram_cli --test cli_integration_tests --test openbot_cli_tests \
-            -p gpui_telegram_desktop \
+            -p fabushi_proto --test proto_tests --test api_rpc_endpoints_tests \
+            -p fabushi_agent --test hermes_engine_tests --test community_tools_tests --test watch_runtime_tests \
+            -p fabushi_server --test db_pts_messaging_tests --test server_routes_auth_tests --test hermes_gateway_and_bot_bugfix_tests --test mcp_oauth_official_mcp_remote_assist_tests --test community_rest_auth_media_tests --test community_bot_api_hermes_ws_tests --test marketplace_connectors_real_e2e --test atproto_bluesky_server_fusion_tests \
+            -p fabushi_client --test auth_client_tests --test community_client_tests --test bluesky_atproto_client_e2e \
+            -p fabushi_cli --test cli_integration_tests --test openbot_cli_tests \
+            -p fabushi_desktop \
               --test tdesktop_full_parity_integration_tests \
               --test desktop_views_tests \
               --test desktop_text_input_ime_tests \
@@ -201,7 +201,7 @@ jobs:
           tool: cargo-nextest
       - name: Run Unified Parallel Nextest & Workspace Binary Check on macOS
         run: |
-          # Unified lib sweep sharing target/ci and gpui_telegram_server feature superset
+          # Unified lib sweep sharing target/ci and fabushi_server feature superset
           cargo nextest run --profile ci --cargo-profile ci \
             -p bot-browser \
             -p browser-policy \
@@ -210,16 +210,16 @@ jobs:
             -p fabushi_ui_specs \
             -p fabushi_subscription \
             -p orca_ide \
-            -p gpui_telegram_core \
-            -p gpui_telegram_proto \
+            -p fabushi_core \
+            -p fabushi_proto \
             -p fabushi_remote_engine \
-            -p gpui_telegram_media \
-            -p gpui_telegram_webrtc \
-            -p gpui_telegram_agent \
-            -p gpui_telegram_community \
-            -p gpui_telegram_server \
-            -p gpui_telegram_client \
-            -p gpui_telegram_cli \
+            -p fabushi_media \
+            -p fabushi_webrtc \
+            -p fabushi_agent \
+            -p fabushi_community \
+            -p fabushi_server \
+            -p fabushi_client \
+            -p fabushi_cli \
             -p atproto_core \
             -p atproto_pds \
             -p atproto_relay \
@@ -239,13 +239,13 @@ jobs:
             -p bsky_feedgen --test feedgen_integration \
             -p bsky_ozone --test ozone_integration \
             -p fabushi_remote_engine --test engine_tests \
-            -p gpui_telegram_proto --test proto_tests --test api_rpc_endpoints_tests \
-            -p gpui_telegram_media --test waveform_5bit_codec_roundtrip \
-            -p gpui_telegram_agent --test agent_runtime_tests --test mcp_cua_talk_tests --test hermes_engine_tests --test community_tools_tests --test watch_runtime_tests \
-            -p gpui_telegram_server --test db_pts_messaging_tests --test server_routes_auth_tests --test hermes_gateway_and_bot_bugfix_tests --test mcp_oauth_official_mcp_remote_assist_tests --test community_rest_auth_media_tests --test community_bot_api_hermes_ws_tests --test marketplace_connectors_real_e2e --test atproto_bluesky_server_fusion_tests \
-            -p gpui_telegram_client --test auth_client_tests --test community_client_tests --test bluesky_atproto_client_e2e \
-            -p gpui_telegram_cli --test cli_integration_tests --test openbot_cli_tests \
-            -p gpui_telegram_desktop \
+            -p fabushi_proto --test proto_tests --test api_rpc_endpoints_tests \
+            -p fabushi_media --test waveform_5bit_codec_roundtrip \
+            -p fabushi_agent --test agent_runtime_tests --test mcp_cua_talk_tests --test hermes_engine_tests --test community_tools_tests --test watch_runtime_tests \
+            -p fabushi_server --test db_pts_messaging_tests --test server_routes_auth_tests --test hermes_gateway_and_bot_bugfix_tests --test mcp_oauth_official_mcp_remote_assist_tests --test community_rest_auth_media_tests --test community_bot_api_hermes_ws_tests --test marketplace_connectors_real_e2e --test atproto_bluesky_server_fusion_tests \
+            -p fabushi_client --test auth_client_tests --test community_client_tests --test bluesky_atproto_client_e2e \
+            -p fabushi_cli --test cli_integration_tests --test openbot_cli_tests \
+            -p fabushi_desktop \
               --test tdesktop_full_parity_integration_tests \
               --test desktop_views_tests \
               --test desktop_text_input_ime_tests \
@@ -273,7 +273,7 @@ jobs:
           cargo build --profile ci --bin gpui_telegram_desktop --bin fabushi --bin fabushi-remote-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: gpui-telegram-desktop-macos-arm64-fast
+          name: fabushi-desktop-macos-arm64-fast
           path: |
             target/ci/gpui_telegram_desktop
             target/ci/fabushi
@@ -339,12 +339,12 @@ jobs:
           set -euo pipefail
           cargo check --profile ci --workspace --lib --bins
           cargo test --profile ci \
-            -p gpui_telegram_community --features gpui_telegram_community/sqlite \
+            -p fabushi_community --features fabushi_community/sqlite \
             -p atproto_core \
             -p fabushi_harness \
             -p fabushi_ui_specs \
             --lib
-          cargo test --profile ci -p gpui_telegram_client --lib config::tests
+          cargo test --profile ci -p fabushi_client --lib config::tests
           cargo test --profile ci \
             -p fabushi_app --bin gpui_telegram_desktop \
             -p fabushi_cli_shim --bin fabushi-cli-shim \

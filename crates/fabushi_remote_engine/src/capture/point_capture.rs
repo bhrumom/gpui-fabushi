@@ -10,7 +10,7 @@ use crate::capture::{CaptureFormat, CapturedFrame, ScreenCaptureEngine};
 use crate::error::RemoteEngineError;
 use crate::grounding::{OcrProvider, OcrTextSpan, OsNativeOcrProvider};
 use crate::input::effective_logical_dimensions;
-use gpui_telegram_proto::remote_control_contracts::DisplayInfoDto;
+use fabushi_proto::remote_control_contracts::DisplayInfoDto;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use std::io::Cursor;
 

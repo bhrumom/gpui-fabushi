@@ -1,4 +1,4 @@
-//! Telegram / TDRP Message Mutations, Topic Dispatches, and Intent Processing.
+//! Fabushi / TDRP Message Mutations, Topic Dispatches, and Intent Processing.
 
 use super::*;
 

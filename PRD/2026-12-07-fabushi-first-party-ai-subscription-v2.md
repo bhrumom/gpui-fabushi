@@ -2,7 +2,7 @@
 
 > **Date**: 2026-12-07  
 > **Target Release**: `v2.26.0`  
-> **Scope**: `fabushi_subscription` (Layer 0/1 pure-Rust core), `gpui_telegram_proto` (billing wire contracts), `fabushi_harness` (first-party driver metadata), `gpui_telegram_server` (metered gateway, multi-rail checkout/webhooks, `BillingSweeper`, Admin ops), `gpui_telegram_client`, `gpui_telegram_desktop`, `deploy/*`  
+> **Scope**: `fabushi_subscription` (Layer 0/1 pure-Rust core), `fabushi_proto` (billing wire contracts), `fabushi_harness` (first-party driver metadata), `fabushi_server` (metered gateway, multi-rail checkout/webhooks, `BillingSweeper`, Admin ops), `fabushi_client`, `fabushi_desktop`, `deploy/*`  
 > **Governance**: Strictly complies with root [`AGENTS.md`](../AGENTS.md) — single harness kernel, `#![forbid(unsafe_code)]` in `fabushi_subscription`, `<= 800` lines/file, fail-closed cryptography, zero fake LLM stubs, and 100% backward compatibility with existing V51 ledgers and E2E suites.
 
 ---
@@ -143,7 +143,7 @@ All financial math uses exact integer arithmetic (`i64` / `i128` micro-dollars a
 
 - All new fields on `BillingSummary`, `CheckoutRequest`, `CheckoutResponse`, and `BillingInvoice` use `#[serde(default)]` (`skip_serializing_if = "Option::is_none"` for options) so older clients and persisted JSON deserialize seamlessly.
 - **Mandatory Gates**:
-  1. `cargo test -p fabushi_subscription -p gpui_telegram_proto -p fabushi_harness -p gpui_telegram_client -p gpui_telegram_server -p gpui_telegram_desktop --offline --locked`
+  1. `cargo test -p fabushi_subscription -p fabushi_proto -p fabushi_harness -p fabushi_client -p fabushi_server -p fabushi_desktop --offline --locked`
   2. `python3 scripts/check_opencode_guardrails.py` (R1–R6 green)
   3. `python3 scripts/check_fabushi_harness_guardrails.py` (H1–H7 green)
   4. `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/dev_fast.sh — Local Turbo Development Runner for GPUI-Telegram
+# scripts/dev_fast.sh — Local Turbo Development Runner for Fabushi
 # Usage:
 #   ./scripts/dev_fast.sh ui          # Fast incremental check of desktop UI (~2-4s after warm build)
 #   ./scripts/dev_fast.sh check       # Fast incremental check of desktop + server + client binaries
@@ -17,7 +17,7 @@ MODE="${1:-ui}"
 
 case "$MODE" in
   ui)
-    echo "[dev_fast] Incremental check: gpui_telegram_desktop..."
+    echo "[dev_fast] Incremental check: fabushi_desktop..."
     cargo dcheck
     ;;
   check)
@@ -26,10 +26,10 @@ case "$MODE" in
     ;;
   test)
     echo "[dev_fast] Running parallel nextest suite..."
-    AI_GATEWAY_URL="http://127.0.0.1:9/api/ai/chat/stream" cargo nextest run       -p gpui_telegram_proto --test proto_tests --test api_rpc_endpoints_tests       -p gpui_telegram_server --test db_pts_messaging_tests --test server_routes_auth_tests       -p gpui_telegram_client --test auth_client_tests       -p gpui_telegram_desktop         --test tdesktop_full_parity_integration_tests         --test desktop_views_tests         --test auth_wizard_tabs_tests         --test milestone_1_nav_calls_regression_tests         --test milestone_3_settings_regression_tests
+    AI_GATEWAY_URL="http://127.0.0.1:9/api/ai/chat/stream" cargo nextest run       -p fabushi_proto --test proto_tests --test api_rpc_endpoints_tests       -p fabushi_server --test db_pts_messaging_tests --test server_routes_auth_tests       -p fabushi_client --test auth_client_tests       -p fabushi_desktop         --test tdesktop_full_parity_integration_tests         --test desktop_views_tests         --test auth_wizard_tabs_tests         --test milestone_1_nav_calls_regression_tests         --test milestone_3_settings_regression_tests
     ;;
   run)
-    echo "[dev_fast] Launching GPUI Telegram Desktop (profile: release-fast)..."
+    echo "[dev_fast] Launching Fabushi Desktop (profile: release-fast)..."
     cargo frun
     ;;
   cache-build)

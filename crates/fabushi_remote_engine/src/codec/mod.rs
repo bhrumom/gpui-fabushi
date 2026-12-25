@@ -1,7 +1,7 @@
 use crate::capture::CapturedFrame;
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::is_headless_test_env;
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     ColorSubsampling, RemoteDirtyRectDto, RemoteSessionTelemetryDto, RemoteStreamSettingsDto,
     StreamCodec, StreamQuality,
 };

@@ -1,4 +1,4 @@
-//! Telegram / TDRP Message Retries, Retry Lanes, and Queue Validation.
+//! Fabushi / TDRP Message Retries, Retry Lanes, and Queue Validation.
 
 use super::*;
 

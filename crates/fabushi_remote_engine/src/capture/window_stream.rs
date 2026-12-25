@@ -18,7 +18,7 @@ use crate::codec::{compute_dirty_rects, compute_frame_hash};
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::is_headless_test_env;
 use crate::presence::CursorPresenceHub;
-use gpui_telegram_proto::{
+use fabushi_proto::{
     AgentCursorPresenceDto, RemoteDirtyRectDto, StreamTargetKind, WindowStreamFrameDto,
 };
 use image::RgbaImage;
@@ -1370,7 +1370,7 @@ impl WindowStreamHub {
     /// reuse a live frame with zero extra OS capture overhead.
     pub fn find_fresh_frame_for_target(
         &self,
-        target: &gpui_telegram_proto::ActionTarget,
+        target: &fabushi_proto::ActionTarget,
         max_age_ms: u64,
     ) -> Option<crate::capture::CapturedFrame> {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1385,13 +1385,13 @@ impl WindowStreamHub {
             let cfg_target = sess.config().target;
             let matches_target = match (target, &cfg_target) {
                 (
-                    gpui_telegram_proto::ActionTarget::Window { window_id, .. },
+                    fabushi_proto::ActionTarget::Window { window_id, .. },
                     StreamTargetKind::Window {
                         window_id: swid, ..
                     },
                 ) => *window_id > 0 && *window_id == *swid,
                 (
-                    gpui_telegram_proto::ActionTarget::Desktop { display_id },
+                    fabushi_proto::ActionTarget::Desktop { display_id },
                     StreamTargetKind::Desktop {
                         display_id: sdisp,
                     },

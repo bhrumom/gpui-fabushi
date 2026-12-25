@@ -2,7 +2,7 @@
  * Fabushi Desktop-aligned OAuth 2.1 Login & Consent HTML templates and
  * transparent legacy-origin HTML upgrader for Cloudflare Connect Gateway.
  *
- * Visual spec mirrors `crates/gpui_telegram_desktop/src/views/auth/auth_wizard_view.rs`,
+ * Visual spec mirrors `crates/fabushi_desktop/src/views/auth/auth_wizard_view.rs`,
  * `auth_wizard_tabs_render.rs`, and `theme/palette_presets.rs` (436px card, 74x74 #1E6BFF
  * rounded robot badge, Night/Day theme + ZH/EN pills, segmented tabs, crisp SVG QR codes).
  */

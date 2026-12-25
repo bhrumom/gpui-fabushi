@@ -2,8 +2,8 @@
 
 > **文档状态**：已完成实现、四阶段独立安全复审与全自动测试验收  
 > **创建日期**：2026-12-04  
-> **适用基线**：`gpui-telegram`（Fabushi）v2.2.6  
-> **目标受众**：架构评审、Swarm 并行实现成员（`browser-policy` / `bot-browser` / `gpui_telegram_agent` / `gpui_telegram_desktop` / `qa-verifier`）
+> **适用基线**：`fabushi`（Fabushi）v2.2.6  
+> **目标受众**：架构评审、Swarm 并行实现成员（`browser-policy` / `bot-browser` / `fabushi_agent` / `fabushi_desktop` / `qa-verifier`）
 
 ---
 
@@ -21,9 +21,9 @@
    - `crates/browser-policy`（`#![deny(unsafe_code)]`）已具备 `allowed_destination`/`frame_guard`、`network.rs`（完整 SSRF / 内网 / 畸形八进制十六进制 IP 检测）、`cdp.rs`/`agent.rs`（22 方法 CDP 白名单）、`local_fs`（`verify_within_root` OS 级防 symlink/junction 越界）、`download.rs`（危险文件拦截与文件名净化）、`osc8_display.rs`（RFC 3492 Punycode 与 IDN 同形字欺骗检测）。
    - `crates/bot-browser` 已具备 `CredentialVault`（OS Keychain + ChaCha20Poly1305 + `Zeroizing` 内存清零）、`atomic_fill_and_submit` 原子填密锁、`BrowserControlGate` 4 态人工接管状态机、`engine/prompts.rs` 500ms `InputGuard`、以及 180s 空闲会话回收器（带 `pin_session` 接管保护）。
 3. **生产级多轮 Agent 运行时与抗逃逸围栏**
-   - `crates/gpui_telegram_agent`（`FabushiBotHost` + `HermesEngine::run_agent_loop`）支持多轮 tool-calling、6 协议流式路由（`ProviderRouter`）、`BrowserAutomationSession` 基于 `tokio::sync::Notify` 的接管挂起/唤醒自动续行、`WatchRuntime` 零 Token 挂起、`SecurityEngine`（`TirPolicy` / `redact_secrets` / `ApprovalQueue`）。
+   - `crates/fabushi_agent`（`FabushiBotHost` + `HermesEngine::run_agent_loop`）支持多轮 tool-calling、6 协议流式路由（`ProviderRouter`）、`BrowserAutomationSession` 基于 `tokio::sync::Notify` 的接管挂起/唤醒自动续行、`WatchRuntime` 零 Token 挂起、`SecurityEngine`（`TirPolicy` / `redact_secrets` / `ApprovalQueue`）。
    - `crates/orca_core/src/bot_preamble.rs` 已内置动态防逃逸围栏 `untrusted_content` / `fence_quoted_text`。
-   - `crates/gpui_telegram_agent/tests/browser_automation_m3_tests.rs` 已有成熟的本地环回 Mock OpenAI + Mock Web + `LiveHttpMockBackend` 端到端测试范式。
+   - `crates/fabushi_agent/tests/browser_automation_m3_tests.rs` 已有成熟的本地环回 Mock OpenAI + Mock Web + `LiveHttpMockBackend` 端到端测试范式。
 
 ### 1.2 核心问题与 7 大架构差距（含已证实安全漏洞与测试债务）
 
@@ -63,7 +63,7 @@
 
 ### 2.3 非目标（严守 KISS 原则，避免过度工程化）
 
-- **不做服务端反向控制协议实现**：本次不修改 `gpui_telegram_server` / `gpui_telegram_proto` 的 WS 帧，仅在 `gpui_telegram_agent` 定义 `BrowserSubagentTransport` 边界 Trait。
+- **不做服务端反向控制协议实现**：本次不修改 `fabushi_server` / `fabushi_proto` 的 WS 帧，仅在 `fabushi_agent` 定义 `BrowserSubagentTransport` 边界 Trait。
 - **不新增外部重型浏览器依赖**：不引入 Playwright/Puppeteer/headless_chrome 等外部依赖，复用现有 CEF 156 与 Chrome CDP 双驱动。
 - **不实现多标签页复杂编排或自动脚本蒸馏改造**：单个 `subagent_session_id` 保持 1:1 绑定主标签页（支持弹窗跳转跟随与重置会话），现有 `DeterministicScriptRunner` 保持向后兼容即可。
 - **不建设云端凭据托管**：所有 Cookie/会话/Vault 仍严格留在桌面端本地，零凭据上云。
@@ -87,13 +87,13 @@
 
 ```mermaid
 flowchart TD
-    subgraph Desktop["gpui_telegram_desktop (GPUI 本地桌面工作台)"]
+    subgraph Desktop["fabushi_desktop (GPUI 本地桌面工作台)"]
         ChatUI["对话时间线 (折叠子代理步骤/工件 + 域名授权卡 + 接管高亮)"]
         SideBrowser["右侧伴随面板 SidePanelPaneKind::Browser (CEF 156 实时画面 + 接管控制条)"]
         SettingsUI["Settings > Browser (白名单/黑名单/回环开关/子代理模型)"]
     end
 
-    subgraph Agent["gpui_telegram_agent (双层 Hermes 运行时)"]
+    subgraph Agent["fabushi_agent (双层 Hermes 运行时)"]
         MainAgent["主 Agent (HermesEngine 主会话 + 全量宿主工具)"]
         SubMgr["BrowserSubagentManager (有状态 subagent_session_id + 空闲零 Token)"]
         Transport["BrowserSubagentTransport Trait (本地实现: LocalBrowserSubagentTransport / 预留: RemoteWs)"]
@@ -195,7 +195,7 @@ stateDiagram-v2
 
 ### 3.2 `crates/browser-policy` 详细设计
 
-> **设计原则**：纯策略、无 I/O 网络、无异步运行时依赖、`#![deny(unsafe_code)]`，同时被 `bot-browser`、`gpui_telegram_agent`、`gpui_telegram_desktop` 与 `apps/browser-engine` 共享。  
+> **设计原则**：纯策略、无 I/O 网络、无异步运行时依赖、`#![deny(unsafe_code)]`，同时被 `bot-browser`、`fabushi_agent`、`fabushi_desktop` 与 `apps/browser-engine` 共享。  
 > **依赖约束**：若为策略结构体派生 `Serialize`/`Deserialize`，在 `crates/browser-policy/Cargo.toml` 中显式添加 `serde = { version = "1", features = ["derive"] }`（**不可写 `{ workspace = true }`**，以保证独立子工作区 `apps/browser-engine` 编译通过）。
 
 #### 3.2.1 新增 `crates/browser-policy/src/origin_policy.rs`
@@ -505,13 +505,13 @@ pub struct BrowserHostFacts {
 
 ---
 
-### 3.4 `crates/gpui_telegram_agent` 详细设计
+### 3.4 `crates/fabushi_agent` 详细设计
 
-> **依赖增量**：在 `crates/gpui_telegram_agent/Cargo.toml` 中添加 `browser-policy = { workspace = true }` 与 `orca_core = { workspace = true }`（均为 workspace 内部已有 crate，零新外部依赖）。
+> **依赖增量**：在 `crates/fabushi_agent/Cargo.toml` 中添加 `browser-policy = { workspace = true }` 与 `orca_core = { workspace = true }`（均为 workspace 内部已有 crate，零新外部依赖）。
 
 #### 3.4.1 权限硬锁与独立子代理安全引擎（封堵漏洞 #1、#2）
 
-1. **不可变权限硬锁 `LockedToolPolicy`（`crates/gpui_telegram_agent/src/hermes/toolsets.rs`）**：
+1. **不可变权限硬锁 `LockedToolPolicy`（`crates/fabushi_agent/src/hermes/toolsets.rs`）**：
    ```rust
    /// 一旦绑定到 ToolsetRegistry，任何运行时工具（含 toolset_enable / preset 切换 / custom toolset）均无法突破此硬边界
    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -530,7 +530,7 @@ pub struct BrowserHostFacts {
    - 新增构造器 `ToolsetRegistry::new_locked(policy: LockedToolPolicy)`（**不**自动插入 `ToolsetId::Core` 中带提权能力的工具）。
    - 在 `ToolsetRegistry::enable`、`apply_preset`、`apply_custom_toolset`、`is_tool_enabled` 以及 `execute_core_toolset_tool` 入口**双重校验**：若存在 `locked_policy` 且 `forbid_toolset_mutation == true`，直接拒绝 `toolset_enable` 并返回结构化安全错误 `"Toolset mutation is locked by immutable subagent policy"`；同时修复既有 `delegate_subagent`（`hermes/mod.rs:1489`），确保所有子代理默认启用 `forbid_toolset_mutation: true`，彻底封堵漏洞 #1。
 
-2. **独立子代理 `SecurityEngine` 与分角色 `TirPolicy`（`crates/gpui_telegram_agent/src/hermes/mod.rs` & `security.rs`）**：
+2. **独立子代理 `SecurityEngine` 与分角色 `TirPolicy`（`crates/fabushi_agent/src/hermes/mod.rs` & `security.rs`）**：
    - 新增 `HermesTurnRequest.scoped_security: Option<Arc<SecurityEngine>>` 与 `HermesTurnRequest.locked_tool_policy: Option<LockedToolPolicy>`（标记 `#[serde(skip)]` 仅进程内宿主设置，绝不接受模型/外部 JSON 覆写）。
    - 修改 `build_tool_context_scoped`（`hermes/mod.rs:4908`）：优先使用 `req.scoped_security`，不再无条件 `Arc::clone(&self.inner.security)`。
    - 浏览器子代理专用的 `SecurityEngine` 构造规范：
@@ -541,7 +541,7 @@ pub struct BrowserHostFacts {
        - 受限只读参考：`read_reference_file`（严格限定于 `references/` 目录内只读，无写文件、无 Shell `terminal`、无 `execute_code`、无 `computer_use`、无 `mcp`、无 `delegate_task`、无 `toolset_enable`）。
      - **受控 `eval_js` 降级**：默认不对浏览器子代理暴露任意 `eval_js` 工具，以杜绝页面脚本注入放大攻击面（内部仅由宿主只读观测脚本 `FABUSHI_OBSERVER_BOOT_JS` 与脱敏 DOM 采集器使用）。
 
-#### 3.4.2 新增 `crates/gpui_telegram_agent/src/hermes/browser_subagent.rs`
+#### 3.4.2 新增 `crates/fabushi_agent/src/hermes/browser_subagent.rs`
 
 1. **端云扩展边界 Trait（落实决策 #1）**：
    ```rust
@@ -607,7 +607,7 @@ pub struct BrowserHostFacts {
 
 #### 3.4.3 双通道不可信数据边界与 4 类协议时序兼容
 
-1. **扩展 `HermesToolResult`（`crates/gpui_telegram_agent/src/hermes/toolsets.rs:600`）**：
+1. **扩展 `HermesToolResult`（`crates/fabushi_agent/src/hermes/toolsets.rs:600`）**：
    ```rust
    pub struct HermesToolResult {
        // ... 既有字段保持 100% 向后兼容 ...
@@ -619,10 +619,10 @@ pub struct BrowserHostFacts {
        pub output_is_untrusted: bool,
    }
    ```
-2. **双通道注入逻辑（`crates/gpui_telegram_agent/src/hermes/mod.rs` `run_agent_loop`）**：
+2. **双通道注入逻辑（`crates/fabushi_agent/src/hermes/mod.rs` `run_agent_loop`）**：
    - **通道 A（不可信子代理回复）**：当 `result.output_is_untrusted == true` 时，强制调用 `orca_core::bot_preamble::untrusted_content("browser_subagent_reply", &result.output)` 生成抗逃逸动态围栏（`<<<...>>>` 宽度严格大于正文中连续 `>` 最大长度），作为 `role="tool"` 消息写入主会话历史与 `llm_messages`。
    - **通道 B（宿主权威系统事实 `[BROWSER_HOST_FACTS]`）**：紧跟该 `tool_result` 之后，将 `result.trusted_host_facts`（由 `BrowserHostFacts::render_system_block()` 生成）持久化并注入为独立可信事实消息。
-3. **四类 LLM 协议的时序兼容适配（`crates/gpui_telegram_agent/src/hermes/providers.rs`）**：
+3. **四类 LLM 协议的时序兼容适配（`crates/fabushi_agent/src/hermes/providers.rs`）**：
    - **`ChatCompletions`（L7355）**：原生支持内联 `{"role": "system", "content": "[BROWSER_HOST_FACTS]..."}` 紧跟 `role="tool"` 后，保留精确时序。
    - **`CodexResponses`（L7474）**：原生支持内联 `{"type": "message", "role": "developer", "content": "[BROWSER_HOST_FACTS]..."}` 紧跟 `function_call_output` 后，保留精确时序。
    - **`AnthropicMessages`（L7609，关键适配）**：Anthropic API 仅允许顶层 `system` 数组，目前 `providers.rs` 会把流中所有 `System` 抽离到顶层末尾导致与多轮 `tool_result` 时序脱离。适配方案（KISS 且不破坏 Tier-1/2 Prompt Cache）：
@@ -632,7 +632,7 @@ pub struct BrowserHostFacts {
 
 #### 3.4.4 统一 `Notify` 阻塞-唤醒门控与子代理事件透传
 
-1. **新增 `OriginApprovalGate`（`crates/gpui_telegram_agent/src/hermes/browser_session.rs`）**：
+1. **新增 `OriginApprovalGate`（`crates/fabushi_agent/src/hermes/browser_session.rs`）**：
    - 对齐 `BrowserControlGate` 的成熟模式：每次命中 `OriginDecision::NeedsApproval` 时生成唯一 `approval_id`，将等待请求挂入 `OriginApprovalGate`（带 `Arc<tokio::sync::Notify>`），`pin_session` 防空闲回收，向上发射 `BrowserAutomationEvent::DomainApprovalRequested` 与 `HermesEvent::BrowserDomainApprovalRequired`，挂起当前工具调用等待用户决议（`AllowOnce` / `AllowAlways` / `Deny { note }`）；
    - 用户在桌面端点击按钮后调用 `resolve_origin_approval(approval_id, decision)`：
      - `AllowOnce` -> 加入当前 `subagent_session_id` 的 `session_allowed_origins` 并唤醒继续导航；
@@ -660,20 +660,20 @@ pub struct BrowserHostFacts {
 
 ---
 
-### 3.5 `crates/gpui_telegram_desktop` 详细设计
+### 3.5 `crates/fabushi_desktop` 详细设计
 
 > **严格遵守 7 个布局 `pub const` 契约**：不修改 `NAV_RAIL_WIDTH`、`chat_sidebar::DEFAULT_WIDTH`、`ROW_HEIGHT`、`context_inspector::DRAWER_WIDTH`、`MSG_MIN_WIDTH`、`MSG_MAX_WIDTH` 等任何常量。
 
 #### 3.5.1 自动滑出右侧伴随实时浏览器面板（落实决策 #3）
 
-- **文件**：`crates/gpui_telegram_desktop/src/views/app_shell/shell_bot_browser.rs`
+- **文件**：`crates/fabushi_desktop/src/views/app_shell/shell_bot_browser.rs`
 - 当 `local_fabushi` 透传 `HermesEvent::BrowserSubagentStep`（首步启动）、`BrowserDomainApprovalRequired` 或 `BrowserTakeoverRequired` 时：
   - 若 `prefs.browser.auto_open_agent_pages == true`（默认开启），自动调用既有 `open_browser_live_preview_in_side_panel` 打开并聚焦 `SidePanelPaneKind::Browser`（440px 实时 CEF 156 画面，边聊边看），同时支持一键展开至全屏 `BrowserWorkspace`；
   - 若遇域名授权或人工接管，高亮面板顶部状态条（区分颜色徽章：`域名授权` 蓝色、`登录接管` 琥珀色、`支付确认 PAYMENT_REQUIRED` 红色警示、`人机验证 CAPTCHA` 紫色），并将窗口焦点引导至提示操作区。
 
 #### 3.5.2 对话流折叠步骤、工件与统一接管体验（落实决策 #3、#4）
 
-- **文件**：`crates/gpui_telegram_desktop/src/views/stage/cards/bot_assist_card.rs`、`crates/gpui_telegram_desktop/src/views/app_shell/shell_bot_browser.rs`
+- **文件**：`crates/fabushi_desktop/src/views/stage/cards/bot_assist_card.rs`、`crates/fabushi_desktop/src/views/app_shell/shell_bot_browser.rs`
 - **子代理折叠步骤卡**：在聊天时间线复用本地卡片机制新增 `BotAssistCard::BrowserSubagentActivity`：
   - 默认折叠态展示摘要行（如：`浏览器子代理 · 5 步完成 · docs.rs · 1 截图 · 1 下载`）与状态徽章；
   - 展开态展示逐步操作列表（导航/点击/填写/等待/拦截/接管记录）、最新缩略截图预览、隔离下载文件清单（显示文件名、大小、SHA-256 校验与“保存到下载目录”显式导出按钮，以及跳转打开右侧实时面板按钮）。
@@ -691,7 +691,7 @@ pub struct BrowserHostFacts {
 
 #### 3.5.3 `Settings > Browser` 扩展与配置持久化（落实决策 #2、#3）
 
-1. **`crates/gpui_telegram_desktop/src/app/preferences.rs:177`（向后兼容扩展 `BrowserPreferences`）**：
+1. **`crates/fabushi_desktop/src/app/preferences.rs:177`（向后兼容扩展 `BrowserPreferences`）**：
    ```rust
    pub struct BrowserPreferences {
        // ... 既有 5 个字段完全保留 ...
@@ -709,7 +709,7 @@ pub struct BrowserHostFacts {
        pub browser_subagent_model: Option<String>,
    }
    ```
-2. **`crates/gpui_telegram_desktop/src/views/settings/sections/settings_browser.rs`**：
+2. **`crates/fabushi_desktop/src/views/settings/sections/settings_browser.rs`**：
    - 新增分组卡片 **“AI 浏览器子代理与域名策略”**：
      - **浏览器子代理模型**选择器/输入框：默认选项 `继承主模型（默认）`，支持从已配置 Provider 模型列表下拉选择轻量/多模态模型或清空恢复继承；
      - **本机回环开发模式（`localhost`）**开关（开启后访问本机回环服务需首次确认，仍严禁私网/云元数据）；
@@ -730,9 +730,9 @@ pub struct BrowserHostFacts {
 | **Phase A**（并行基建与修债） | **T-A1** | `policy-engineer` | `crates/browser-policy/**` | 新增 `origin_policy.rs`、`sandbox.rs`；导出 API；显式版本依赖（兼容 `apps/browser-engine`）；补齐 >=60 条单元测试并通过 `cargo test -p browser-policy`。**前置：无**。 |
 | **Phase A**（并行修债与清隐身） | **T-A2** | `browser-debt-fixer` | `crates/bot-browser/tests/sidecar_cdp_tests.rs`, `crates/bot-browser/tests/script_app_tests.rs`, `crates/bot-browser/src/script_app.rs`（仅回归修复）, `crates/bot-browser/src/backend.rs`（删反检测参数）, `crates/bot-browser/src/cdp.rs`（删 UA/webdriver 伪造） | 修复 `sidecar_cdp_tests.rs` 3 处编译错误与 `script_app_tests.rs` 6 处回归；彻底移除反检测隐身代码；先跑通 `cargo test -p bot-browser` 绿灯基线。**前置：无**。 |
 | **Phase B**（驱动沙盒与策略强接入） | **T-B1** | `browser-sandbox-engineer` | `crates/bot-browser/src/{lib.rs, types.rs, backend.rs, cdp.rs, orchestrator.rs, sandbox.rs, host_facts.rs, engine/protocol.rs, engine/host.rs, engine/backend_bridge.rs}`, `crates/bot-browser/tests/browser_subagent_sandbox_tests.rs` | 接入 `browser_policy::check_cdp` 与 `evaluate_origin_policy` + `is_public_http_url`；落地 `TakeoverReason`、`SessionSandbox`（分角色目录 + 跨域清理 `uploads/` + `HostMsg::UploadFiles`/`DropFiles` + 隔离下载）与 `BrowserHostFacts`；补齐单测与 Mock 集成测试。**前置：T-A1, T-A2**。 |
-| **Phase C**（Agent 双层架构与门控） | **T-C1** | `agent-subagent-engineer` | `crates/gpui_telegram_agent/Cargo.toml`, `crates/gpui_telegram_agent/src/hermes/{toolsets.rs, security.rs, mod.rs, providers.rs, browser_session.rs, browser_subagent.rs, context.rs, tools_web_media.rs}`, `crates/gpui_telegram_agent/src/fabushi_bot/mod.rs`, `crates/gpui_telegram_agent/tests/browser_subagent_e2e_tests.rs` | `LockedToolPolicy` 封堵 `toolset_enable` 提权；独立子代理 `SecurityEngine`/`TirPolicy`；`BrowserSubagentManager` + `BrowserSubagentTransport` + 模型分层；双通道 `untrusted_content` 围栏 + `[BROWSER_HOST_FACTS]` 旁路注入（4 协议适配）；`OriginApprovalGate` + 结构化接管 + 事件透传；完整 T1–T4 Mock E2E 测试。**前置：T-B1**。 |
-| **Phase D**（桌面 UI 与配置闭环） | **T-D1** | `desktop-ui-engineer` | `crates/gpui_telegram_desktop/src/app/preferences.rs`, `crates/gpui_telegram_desktop/src/views/settings/sections/settings_browser.rs`, `crates/gpui_telegram_desktop/src/views/stage/cards/bot_assist_card.rs`, `crates/gpui_telegram_desktop/src/views/app_shell/shell_bot_browser.rs`, `crates/gpui_telegram_desktop/tests/browser_subagent_ui_tests.rs` | 自动滑出右侧 `SidePanelPaneKind::Browser`；聊天流折叠步骤与工件卡；域名授权弹窗/卡（`format_osc8_target` + 500ms `InputGuard` + 拒绝说明）；结构化接管条与旧卡片收敛；`Settings > Browser` 白/黑名单 + 回环开发 + 子代理模型配置持久化与热同步。**前置：T-C1**。 |
-| **Phase E**（红队核验与文档回填） | **T-E1** | `qa-verifier` | 仅测试验证与回填 `PRD/2026-12-04-browser-subagent-framework.md` 第 5 节（严禁修改既有 `TEST_INFRA.md`/`TEST_READY.md` 历史区） | 运行全量 T1–T4 自动化测试、安全红队扫描、布局常量与零 Telegram 纯净度校验、`verify_ledger_closure.py` 闭环检查，并在 PRD 第 5 节记录全部排查与验收结果。**前置：T-D1**。 |
+| **Phase C**（Agent 双层架构与门控） | **T-C1** | `agent-subagent-engineer` | `crates/fabushi_agent/Cargo.toml`, `crates/fabushi_agent/src/hermes/{toolsets.rs, security.rs, mod.rs, providers.rs, browser_session.rs, browser_subagent.rs, context.rs, tools_web_media.rs}`, `crates/fabushi_agent/src/fabushi_bot/mod.rs`, `crates/fabushi_agent/tests/browser_subagent_e2e_tests.rs` | `LockedToolPolicy` 封堵 `toolset_enable` 提权；独立子代理 `SecurityEngine`/`TirPolicy`；`BrowserSubagentManager` + `BrowserSubagentTransport` + 模型分层；双通道 `untrusted_content` 围栏 + `[BROWSER_HOST_FACTS]` 旁路注入（4 协议适配）；`OriginApprovalGate` + 结构化接管 + 事件透传；完整 T1–T4 Mock E2E 测试。**前置：T-B1**。 |
+| **Phase D**（桌面 UI 与配置闭环） | **T-D1** | `desktop-ui-engineer` | `crates/fabushi_desktop/src/app/preferences.rs`, `crates/fabushi_desktop/src/views/settings/sections/settings_browser.rs`, `crates/fabushi_desktop/src/views/stage/cards/bot_assist_card.rs`, `crates/fabushi_desktop/src/views/app_shell/shell_bot_browser.rs`, `crates/fabushi_desktop/tests/browser_subagent_ui_tests.rs` | 自动滑出右侧 `SidePanelPaneKind::Browser`；聊天流折叠步骤与工件卡；域名授权弹窗/卡（`format_osc8_target` + 500ms `InputGuard` + 拒绝说明）；结构化接管条与旧卡片收敛；`Settings > Browser` 白/黑名单 + 回环开发 + 子代理模型配置持久化与热同步。**前置：T-C1**。 |
+| **Phase E**（红队核验与文档回填） | **T-E1** | `qa-verifier` | 仅测试验证与回填 `PRD/2026-12-04-browser-subagent-framework.md` 第 5 节（严禁修改既有 `TEST_INFRA.md`/`TEST_READY.md` 历史区） | 运行全量 T1–T4 自动化测试、安全红队扫描、布局常量与零 Fabushi 纯净度校验、`verify_ledger_closure.py` 闭环检查，并在 PRD 第 5 节记录全部排查与验收结果。**前置：T-D1**。 |
 
 ### 4.2 验收标准（Definition of Done）
 
@@ -749,16 +749,16 @@ pub struct BrowserHostFacts {
    - 首次访问未知域名挂起 `OriginApprovalGate` 并展示带 IDN 校验 + 500ms `InputGuard` 授权卡；命中支付页（`PAYMENT_REQUIRED`）/登录页/CAPTCHA 强制触发右侧面板人工接管，完成后自动续跑；
    - 主 Agent 收到的子代理回复经 `untrusted_content` 围栏包裹，且独立收到不可伪造的 `[BROWSER_HOST_FACTS]`（4 类协议均通过序列化断言）。
 3. **测试与工程纪律**：
-   - `browser-policy`、`bot-browser`、`gpui_telegram_agent`、`gpui_telegram_desktop` 相关测试 100% 自动通过；
-   - `verify_ledger_closure.py`、`apps/browser-engine` 依赖兼容检查、7 个布局常量、零 Telegram 外联与零 `#![allow(dead_code|unused)]` 全部通过。
+   - `browser-policy`、`bot-browser`、`fabushi_agent`、`fabushi_desktop` 相关测试 100% 自动通过；
+   - `verify_ledger_closure.py`、`apps/browser-engine` 依赖兼容检查、7 个布局常量、零 Fabushi 外联与零 `#![allow(dead_code|unused)]` 全部通过。
 
 ### 4.3 100% 全自动测试矩阵与执行命令
 
 #### T1：功能正确性单元测试（纯离线秒跑）
 - `browser-policy`：URL/Scheme/SSRF/CDP 22 方法/下载净化/OSC8 IDN 检测/`origin_policy`（白名单、黑名单、通配符、回环开发、认证/支付/CAPTCHA 分类）/`sandbox`（单段文件名、分角色路径验证）。
 - `bot-browser`：`sidecar_cdp_tests`、`script_app_tests`、既有全部 7 个测试目标回归、`SessionSandbox` 读写与下载 SHA-256、`HostMsg::UploadFiles`/`DropFiles` 序列化兼容、`BrowserHostFacts` 采集与脱敏。
-- `gpui_telegram_agent`：`BrowserSubagentManager` 有状态续话与会话复用、模型分层继承与覆盖、可配置迭代上限、4 协议（`ChatCompletions`/`CodexResponses`/`AnthropicMessages`/`Gemini`）消息编码含 `[BROWSER_HOST_FACTS]` 锚点。
-- `gpui_telegram_desktop`：`BrowserPreferences` 旧 JSON 反序列化向后兼容与新字段读写、`SettingsBrowserSections` 白/黑名单增删与模型选择状态转换、`BotAssistCard` 域名授权与折叠步骤状态机。
+- `fabushi_agent`：`BrowserSubagentManager` 有状态续话与会话复用、模型分层继承与覆盖、可配置迭代上限、4 协议（`ChatCompletions`/`CodexResponses`/`AnthropicMessages`/`Gemini`）消息编码含 `[BROWSER_HOST_FACTS]` 锚点。
+- `fabushi_desktop`：`BrowserPreferences` 旧 JSON 反序列化向后兼容与新字段读写、`SettingsBrowserSections` 白/黑名单增删与模型选择状态转换、`BotAssistCard` 域名授权与折叠步骤状态机。
 
 #### T2：红队安全与对抗测试（全自动断言）
 - **提权红队**：Mock LLM 驱动浏览器子代理连续尝试 `toolset_enable("terminal")`、`toolset_enable("file")`、`toolset_preset("full")`、`terminal("id")`、`delegate_task(...)`，断言 100% 被 `LockedToolPolicy` 拒绝。
@@ -769,8 +769,8 @@ pub struct BrowserHostFacts {
 - **受保护页不可绕过红队**：访问模拟支付页（`/checkout` + `cc-number`）、登录页（`type="password"`）与 Cloudflare Turnstile iframe 页，断言无论子代理如何操作均强制挂起并产生对应 `TakeoverReason::{Payment, Login, Captcha}`（支付错误码含 `PAYMENT_REQUIRED`）。
 
 #### T3：跨 Crate 联动集成测试
-- `browser-policy` -> `bot-browser` -> `gpui_telegram_agent` 联动：验证首次访问未知回环服务 -> `OriginApprovalGate` 挂起 -> 模拟用户点 `AllowOnce` / `AllowAlways` / `Deny(note)` -> 唤醒续跑或写入 `user_denied_origins` -> 宿主旁路 `[BROWSER_HOST_FACTS]` 精确反映全部轨迹。
-- `gpui_telegram_agent` -> `gpui_telegram_desktop` 联动：验证事件透传自动展开 `SidePanelPaneKind::Browser`、500ms `InputGuard` 未到期拒绝点击审批、到期后解锁唤醒、旧卡片收敛与 `CredentialVault` 主动辅助保留。
+- `browser-policy` -> `bot-browser` -> `fabushi_agent` 联动：验证首次访问未知回环服务 -> `OriginApprovalGate` 挂起 -> 模拟用户点 `AllowOnce` / `AllowAlways` / `Deny(note)` -> 唤醒续跑或写入 `user_denied_origins` -> 宿主旁路 `[BROWSER_HOST_FACTS]` 精确反映全部轨迹。
+- `fabushi_agent` -> `fabushi_desktop` 联动：验证事件透传自动展开 `SidePanelPaneKind::Browser`、500ms `InputGuard` 未到期拒绝点击审批、到期后解锁唤醒、旧卡片收敛与 `CredentialVault` 主动辅助保留。
 
 #### T4：Mock LLM + Mock Browser + 真实本地回环端到端闭环
 - 复用 `browser_automation_m3_tests.rs` 范式，在单次自动测试内启动本地环回 Mock OpenAI Server（分别扮演主 Agent 模型与子代理轻量模型，验证路由分层）+ 两个不同端口的本地环回 Mock Web Server（Origin A 含上传表单 + Origin B 含支付/登录/CAPTCHA 页 + 下载端点）+ `LiveHttpMockBackend`（并在具备 Chrome 时加跑一条真实 headless Chrome CDP 回环冒烟）：
@@ -785,11 +785,11 @@ cargo test -p browser-policy
 cargo test -p bot-browser
 
 # 3. Agent 双层子代理、红队提权/防注入、4 协议适配与 T4 端到端闭环
-cargo test -p gpui_telegram_agent --test browser_subagent_e2e_tests
-cargo test -p gpui_telegram_agent --test browser_automation_m3_tests
+cargo test -p fabushi_agent --test browser_subagent_e2e_tests
+cargo test -p fabushi_agent --test browser_automation_m3_tests
 
 # 4. 桌面端偏好持久化、设置页白/黑名单管理与伴随面板/审批卡测试
-cargo test -p gpui_telegram_desktop --test browser_subagent_ui_tests
+cargo test -p fabushi_desktop --test browser_subagent_ui_tests
 
 # 5. 合规与工程红线静态校验
 ! grep -rnE "disable-blink-features=AutomationControlled|navigator.*webdriver|HeadlessChrome" crates/bot-browser/src
@@ -815,20 +815,20 @@ python3 scripts/verify_ledger_closure.py
    - `src/types.rs`、`src/sandbox.rs`（新增）、`src/host_facts.rs`（新增）、`src/orchestrator.rs`、`src/engine/{protocol.rs, host.rs, backend_bridge.rs}`、`src/lib.rs`：落地 `TakeoverReason`、`SessionSandbox`（`0o700` 分角色 `uploads/`/`references/`/`downloads/`、`O_NOFOLLOW`+`create_new(true)`、同步 CEF `HostMsg::{UploadFiles, DropFiles}` 与 CDP 受控上传通道、隔离下载写沙盒不污染 `~/Downloads` 并记录 SHA-256）、`HostFactsCollector` / `BrowserHostFacts`（含敏感 query/fragment/userinfo 脱敏与防闭合标签转义）。
    - `tests/browser_subagent_sandbox_tests.rs`（新增）、`tests/backend_cdp_tests.rs`：补齐 T1/T2 及审计 H1–H4/M2–M3 全部红队回归用例。
 
-3. **`crates/gpui_telegram_agent`（双层有状态 `browser_subagent`、不可提权硬锁、双通道防注入与统一 HIL 门控）**
+3. **`crates/fabushi_agent`（双层有状态 `browser_subagent`、不可提权硬锁、双通道防注入与统一 HIL 门控）**
    - `Cargo.toml`：引入 workspace 内部 `browser-policy` 与 `orca_core`。
    - `src/hermes/{toolsets.rs, security.rs, mod.rs, tools_agentic.rs}`：落地不可变 `LockedToolPolicy`（含 `narrow_for_child` 单调收紧、`max_depth` 收敛）、`SecurityEngine::{for_browser_subagent, for_delegated_subagent}`（`ApprovalMode::Strict` + `TirPolicy.denied_paths` 彻底隔离父会话 `Yolo` 与 `uploads/`）、排除 `compact_stale_browser_snapshots` 破坏动态围栏、跳过子代理 `ContextRefResolver`、保留不可信输出 `redact_secrets` 脱敏并禁止未围栏原文落盘 spill。
    - `src/hermes/browser_subagent.rs`（新增）：实现 `BrowserSubagentManager`、`BrowserSubagentTransport`（含本地实现 `LocalBrowserSubagentTransport` 与端云扩展边界）、`bsub_<uuid>` 有状态多轮续话复用、空闲零 Token 挂起、模型分层配置（默认继承主模型）、`UploadsCleanupGuard` + `AbortJoinOnDrop` + `SubagentGateCancelOnDrop` + per-session `turn_lock`、以及过主会话 `TirPolicy` 的宿主文件投影校验。
    - `src/hermes/{browser_session.rs, tools_web_media.rs, providers.rs, context.rs}`、`src/fabushi_bot/mod.rs`、`src/acp/runner.rs`、`src/lib.rs`：实现 `OriginApprovalGate`（`tokio::pin!(notified); enable();` 消 lost-wakeup 与原子竞态防污染白名单）、全 14 个子代理浏览器工具统一接入 `post_action_host_enforce_and_record`（宿主强制拦截 `PAYMENT_REQUIRED`/`AUTH_REQUIRED`/`CAPTCHA_CHALLENGE` 与跨域清理）、双通道 `orca_core::bot_preamble::untrusted_content` 动态抗逃逸围栏 + 旁路 `[BROWSER_HOST_FACTS]` 注入（兼容 `ChatCompletions`/`CodexResponses`/`AnthropicMessages`/`GeminiGenerateContent` 四类协议时序）、子代理事件实时透传及 `FabushiBotHost` 完整桌面接入 API。
    - `tests/browser_subagent_e2e_tests.rs`（新增）、`tests/browser_automation_m3_tests.rs`：18 项 T1–T4 与红队/并发全自动测试。
 
-4. **`crates/gpui_telegram_desktop` & 最小下游适配（伴随式浏览器面板、域名授权 UI、结构化接管与设置闭环）**
+4. **`crates/fabushi_desktop` & 最小下游适配（伴随式浏览器面板、域名授权 UI、结构化接管与设置闭环）**
    - `Cargo.toml`、`src/app/preferences.rs`：`BrowserPreferences` 向后兼容扩展白/黑名单、本机回环开发开关、子代理模型及进程内互斥 `PREFERENCES_FILE_IO_LOCK` + `load_from_dir_strict` 损坏 JSON fail-closed 持久化。
    - `src/views/settings/sections/{settings_browser.rs, mod.rs}`、`src/views/settings/{settings_router.rs, settings_router_observers.rs}`：新增“AI 浏览器子代理与域名策略”设置分组（统一 `Fabushi` 品牌）并实时热同步至 `FabushiBotHost`。
    - `src/views/stage/cards/{bot_assist_card.rs, mod.rs}`、`src/views/stage/{stage_bubble.rs, stage_message_ops.rs, stage_action_handlers.rs}`、`src/views/conversation_stage.rs`：新增折叠 `BrowserSubagentActivity` 步骤/工件卡（含 `O_NOFOLLOW` + `verify_within_root` 防 symlink/危险后缀/999 冲突不覆写的受控下载导出与截图读取）、`BrowserDomainApproval` 域名授权卡（`format_osc8_target` IDN/Bidi 告警 + 全路径 fail-closed 500ms `InputGuard` + 拒绝备注）。
    - `src/views/openbot/side_panel.rs`、`src/views/browser/workspace.rs`、`src/views/app_shell/shell_bot_browser.rs`：自动滑出右侧伴随实时浏览器面板、顶栏快捷审批条与聊天卡片同步收口、五类 `TakeoverReason` 结构化高亮接管条、子代理会话收敛碎片化 `ClickCaptcha`/`QrLogin`（保留用户主动 `CredentialVault` 辅助）、Turn 结束自动标记卡片 `Completed`。
-   - `crates/gpui_telegram_server/src/routes/hermes.rs`：最小穷举匹配适配新增 3 个 `HermesEvent` 变体与 `HermesTurnRequest` 默认值。
-   - `crates/gpui_telegram_desktop/tests/browser_subagent_ui_tests.rs`（新增）：12 项桌面 UI / 持久化 / 安全红队回归测试。
+   - `crates/fabushi_server/src/routes/hermes.rs`：最小穷举匹配适配新增 3 个 `HermesEvent` 变体与 `HermesTurnRequest` 默认值。
+   - `crates/fabushi_desktop/tests/browser_subagent_ui_tests.rs`（新增）：12 项桌面 UI / 持久化 / 安全红队回归测试。
 
 ### 5.2 实施与自动测试中遇到的真实问题及根因解决方案
 
@@ -848,15 +848,15 @@ python3 scripts/verify_ledger_closure.py
 | :--- | :--- | :--- |
 | 策略内核全量单测（T1/T2） | `CARGO_BUILD_JOBS=4 cargo test -p browser-policy --offline` | **75 passed; 0 failed; 0 ignored**（0 警告） |
 | 浏览器驱动/沙盒/清债全量（T1/T2） | `CARGO_BUILD_JOBS=4 cargo test -p bot-browser --offline -- --test-threads=2` | **9 目标 132 passed; 0 failed; 0 ignored**（0 警告） |
-| Agent 双层子代理与红队 E2E（T1–T4） | `cargo test -p gpui_telegram_agent --test browser_subagent_e2e_tests` | **18 passed; 0 failed; 0 ignored** |
-| Agent 既有 M3 自动化回归 | `cargo test -p gpui_telegram_agent --test browser_automation_m3_tests` | **15 passed; 0 failed; 0 ignored** |
-| Agent 核心库单元测试 | `cargo test -p gpui_telegram_agent --lib -- --test-threads=4` | **159 passed; 0 failed; 0 ignored** |
-| Desktop UI / 偏好 / 安全测试 | `CARGO_BUILD_JOBS=4 cargo test -p gpui_telegram_desktop --test browser_subagent_ui_tests --offline` | **12 passed; 0 failed; 0 ignored**（0 新增警告） |
+| Agent 双层子代理与红队 E2E（T1–T4） | `cargo test -p fabushi_agent --test browser_subagent_e2e_tests` | **18 passed; 0 failed; 0 ignored** |
+| Agent 既有 M3 自动化回归 | `cargo test -p fabushi_agent --test browser_automation_m3_tests` | **15 passed; 0 failed; 0 ignored** |
+| Agent 核心库单元测试 | `cargo test -p fabushi_agent --lib -- --test-threads=4` | **159 passed; 0 failed; 0 ignored** |
+| Desktop UI / 偏好 / 安全测试 | `CARGO_BUILD_JOBS=4 cargo test -p fabushi_desktop --test browser_subagent_ui_tests --offline` | **12 passed; 0 failed; 0 ignored**（0 新增警告） |
 | 独立子工作区依赖兼容 | `cargo metadata --manifest-path apps/browser-engine/Cargo.toml --no-deps --offline --format-version 1` | **退出码 0（PASS）** |
 | 反检测隐身零残留校验 | `! grep -rnE "disable-blink-features=AutomationControlled|navigator.*webdriver|HeadlessChrome" crates/bot-browser/src` | **0 匹配（PASS）** |
 | OpenCode 护栏门禁（R1–R6 含 9 布局常量） | `python3 scripts/check_opencode_guardrails.py` | **6/6 rules PASS** |
 | Fabushi Harness 护栏门禁（Strict） | `python3 scripts/check_fabushi_harness_guardrails.py` | **7/7 PASS** |
-| Ledger 闭环检查 | `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo` | **Gates 1–6.6 与代码层 0 违规**（仅 Gate 6.7 未打包 `dist/GPUI Telegram.app`） |
+| Ledger 闭环检查 | `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo` | **Gates 1–6.6 与代码层 0 违规**（仅 Gate 6.7 未打包 `dist/Fabushi.app`） |
 
 ### 5.4 同步更新的关联文档清单
 
@@ -868,10 +868,10 @@ python3 scripts/verify_ledger_closure.py
 
 - **主干合并提交**：`2f261bbe`（完成 `022fdfb2` 浏览器子代理框架 + `170484f8` 统一内核与 `bhrumom/main` `fda15910` OpenCode M2–M6 / 统一账单主线的全量三路语义合并，20 个冲突文件 0 残留清零）。
 - **合并后跨文件加固与稳定性修复**：
-  1. `crates/gpui_telegram_agent/src/hermes/toolsets.rs`：`LockedToolPolicy` 与 `ToolInputRepair::normalize_tool_name` 联动校验，阻断别名（如 `bash -> terminal`）绕过不可变子代理权限硬锁；
-  2. `crates/gpui_telegram_server/src/routes/{fabushi_harness.rs, hermes_opencode.rs}`：消重 `/api/v1/fabushi/worktrees[/{id}]` Axum 重复路由并保留 `PATCH`/`DELETE` 全量方法；
-  3. `crates/gpui_telegram_desktop/tests/opencode_browser_refactor_tests.rs`：修复 macOS `__DATA,__mod_init_func` 抢跑 `libgpui` `#[ctor] window::build_classes` 引发的 `WINDOW_CLASS` 空指针崩溃；
-  4. `crates/gpui_telegram_agent/tests/browser_automation_m3_tests.rs`：放宽 `checkout.stripe.com` 进入 `WaitingForTakeover` 的冷 DNS 轮询等待上限至 3s 消除偶发竞态。
+  1. `crates/fabushi_agent/src/hermes/toolsets.rs`：`LockedToolPolicy` 与 `ToolInputRepair::normalize_tool_name` 联动校验，阻断别名（如 `bash -> terminal`）绕过不可变子代理权限硬锁；
+  2. `crates/fabushi_server/src/routes/{fabushi_harness.rs, hermes_opencode.rs}`：消重 `/api/v1/fabushi/worktrees[/{id}]` Axum 重复路由并保留 `PATCH`/`DELETE` 全量方法；
+  3. `crates/fabushi_desktop/tests/opencode_browser_refactor_tests.rs`：修复 macOS `__DATA,__mod_init_func` 抢跑 `libgpui` `#[ctor] window::build_classes` 引发的 `WINDOW_CLASS` 空指针崩溃；
+  4. `crates/fabushi_agent/tests/browser_automation_m3_tests.rs`：放宽 `checkout.stripe.com` 进入 `WaitingForTakeover` 的冷 DNS 轮询等待上限至 3s 消除偶发竞态。
 - **合并后最终实测结果**：
   - `CARGO_BUILD_JOBS=4 cargo check --workspace --offline`：0 错误 PASS；
   - 9 组核心测试合计 **264 passed, 0 failed**（`browser-policy` 75/75、`bot-browser` 132/132、`browser_subagent_e2e_tests` 18/18、`browser_automation_m3_tests` 15/15、`browser_subagent_ui_tests` 12/12、`opencode_browser_refactor_tests` 3/3、`fabushi_desktop_unify_tests` 3/3、`server_unification_bridges_tests` 4/4、`routes::fabushi_harness::tests` 2/2）；

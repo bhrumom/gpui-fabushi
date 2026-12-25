@@ -1,8 +1,8 @@
 use futures::{SinkExt, StreamExt};
-use gpui_telegram_proto::ws::{WsClientFrame, WsServerFrame};
-pub use gpui_telegram_test_harness::temp_dir::TempTestDir;
+use fabushi_proto::ws::{WsClientFrame, WsServerFrame};
+pub use fabushi_test_harness::temp_dir::TempTestDir;
 #[allow(unused_imports)]
-pub use gpui_telegram_test_harness::tier4_e2e::{E2eSystemDriver, EphemeralTestServer};
+pub use fabushi_test_harness::tier4_e2e::{E2eSystemDriver, EphemeralTestServer};
 use reqwest::Method;
 use serde_json::json;
 use std::time::Duration;
@@ -27,7 +27,7 @@ pub fn new_test_dir(prefix: &str) -> TempTestDir {
     TempTestDir::new(&sanitized).expect("allocate temp test directory")
 }
 
-/// Boots an ephemeral full-featured Telegram backend server on `127.0.0.1:0`.
+/// Boots an ephemeral full-featured Fabushi backend server on `127.0.0.1:0`.
 pub async fn boot_test_server() -> anyhow::Result<EphemeralTestServer> {
     EphemeralTestServer::start().await
 }

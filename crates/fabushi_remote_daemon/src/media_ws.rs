@@ -23,10 +23,10 @@ use fabushi_remote_engine::capture::window_stream::{
 };
 use fabushi_remote_engine::cua_runtime::{FabushiCuaRuntime, TargetedActionRequest};
 use futures::{SinkExt, StreamExt};
-use gpui_telegram_proto::computer_contracts::{
+use fabushi_proto::computer_contracts::{
     AgentCursorPresenceDto, InputDeliveryMode, TakeoverController,
 };
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     CursorShape, RemoteControlMode, RemoteControllerKind, RemoteSessionDto, StreamTargetKind,
     WindowStreamFrameDto, WindowStreamPolicyDto,
 };

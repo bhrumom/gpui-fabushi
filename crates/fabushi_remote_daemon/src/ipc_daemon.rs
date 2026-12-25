@@ -21,10 +21,10 @@ use fabushi_remote_engine::power::PowerManager;
 use fabushi_remote_engine::terminal::{PtyMuxServer, handle_terminal_ipc_method};
 use fabushi_remote_engine::verify_state::VerifyStateRequest;
 use fabushi_remote_engine::{EngineResult, RemoteEngineError};
-use gpui_telegram_proto::computer_contracts::{
+use fabushi_proto::computer_contracts::{
     ActionTarget, InputDeliveryMode, RichCuaAction, StatePredicateDto, WindowCaptureMode,
 };
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     ClipboardPayloadDto, LocalIpcRequest, LocalIpcResponse, PowerActionKind, RemoteSessionDto,
 };
 use serde_json::Value;

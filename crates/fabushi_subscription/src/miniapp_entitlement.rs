@@ -12,7 +12,7 @@
 //! - bounded offline lease expiry (`exp`, default 14 days, hard cap 30 days)
 //! - optional `subscription_expires_at`: underlying subscription cutoff.
 
-pub use gpui_telegram_proto::miniapp_auth_payments_contracts::MiniAppEntitlementKind;
+pub use fabushi_proto::miniapp_auth_payments_contracts::MiniAppEntitlementKind;
 use serde::{Deserialize, Serialize};
 
 use crate::actor_jwt::{ActorJwtSigner, JwksDocument, verify_es256_jws};

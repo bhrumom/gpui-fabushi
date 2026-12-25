@@ -1,6 +1,6 @@
 //! Pure-Rust deterministic headless `ui-probe` evaluator covering all 15 canonical scenarios.
 //!
-//! Zero GPUI dependency — shared by both `gpui_telegram_cli` and `gpui_telegram_desktop`.
+//! Zero GPUI dependency — shared by both `fabushi_cli` and `gpui_telegram_desktop`.
 
 pub mod fusion;
 
@@ -78,7 +78,7 @@ impl fmt::Display for UiProbeError {
 
 impl std::error::Error for UiProbeError {}
 
-/// Live database-backed snapshot passed from `gpui_telegram_cli` / runtime into `ui-probe`.
+/// Live database-backed snapshot passed from `fabushi_cli` / runtime into `ui-probe`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveFusionSnapshot {
     pub projected_agent_peers: usize,

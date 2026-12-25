@@ -4,7 +4,7 @@
 >
 > **Scope**: 100% Local Execution · Zero Cloud Streaming · Zero Video Fallback
 >
-> **Canonical Core**: `crates/fabushi_harness/src/{world_engine,scenes}/`, `crates/bot-browser/src/engine/`, `crates/gpui_telegram_desktop/src/views/{scenes,browser}/`
+> **Canonical Core**: `crates/fabushi_harness/src/{world_engine,scenes}/`, `crates/bot-browser/src/engine/`, `crates/fabushi_desktop/src/views/{scenes,browser}/`
 
 ---
 

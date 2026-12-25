@@ -1,6 +1,6 @@
 # FUS-D001–D004: truthful initial conversation state
 
-Status: implementation authorized, acceptance pending. Parent: `docs/verification/fusion-20261108/coordination.md`. This slice is a prerequisite to full Telegram/Fabushi parity, not a replacement for it.
+Status: implementation authorized, acceptance pending. Parent: `docs/verification/fusion-20261108/coordination.md`. This slice is a prerequisite to full Fabushi/Fabushi parity, not a replacement for it.
 
 ## Problem and target
 
@@ -10,10 +10,10 @@ The initial authenticated workspace must show only authoritative conversations a
 
 ## Boundaries and interfaces
 
-- D001 exclusively owns `crates/gpui_telegram_desktop/src/views/chat_sidebar.rs` and new `crates/gpui_telegram_desktop/tests/fusion_sidebar_truth_tests.rs`.
-- D002 exclusively owns `crates/gpui_telegram_desktop/src/views/conversation_stage.rs` and new `crates/gpui_telegram_desktop/tests/fusion_stage_truth_tests.rs`.
-- D003 exclusively owns `crates/gpui_telegram_desktop/src/views/context_inspector.rs` and new `crates/gpui_telegram_desktop/tests/fusion_inspector_truth_tests.rs`.
-- D004 integration worker exclusively owns `crates/gpui_telegram_desktop/src/views/shell.rs` and new `crates/gpui_telegram_desktop/tests/fusion_shell_truth_tests.rs`. It uses the unchanged public signatures of D001–D003; coordinator handles existing test adaptation after all workers finish. No worker modifies shared models, Cargo manifests, ledgers, other tests or other workers' files.
+- D001 exclusively owns `crates/fabushi_desktop/src/views/chat_sidebar.rs` and new `crates/fabushi_desktop/tests/fusion_sidebar_truth_tests.rs`.
+- D002 exclusively owns `crates/fabushi_desktop/src/views/conversation_stage.rs` and new `crates/fabushi_desktop/tests/fusion_stage_truth_tests.rs`.
+- D003 exclusively owns `crates/fabushi_desktop/src/views/context_inspector.rs` and new `crates/fabushi_desktop/tests/fusion_inspector_truth_tests.rs`.
+- D004 integration worker exclusively owns `crates/fabushi_desktop/src/views/shell.rs` and new `crates/fabushi_desktop/tests/fusion_shell_truth_tests.rs`. It uses the unchanged public signatures of D001–D003; coordinator handles existing test adaptation after all workers finish. No worker modifies shared models, Cargo manifests, ledgers, other tests or other workers' files.
 
 Preserve public signatures for `new`, `configure_for_cloud_workspace`, `set_chat`, and `set_peer`. Do not add dependencies. Existing dirty content is the baseline; edits must preserve unrelated changes. If useful for old fixture-based tests, retain illustrative data only behind an explicitly named `new_demo` constructor never called by production.
 
@@ -32,4 +32,4 @@ Workers add meaningful constructor/reset/selection tests, including resetting a 
 
 Coordinator reviews incremental diffs against per-file preimages, runs focused tests, then checks affected integration and real GPUI empty/loading/loaded/error interactions. No release claim from unit tests alone. Rollback uses the owned incremental patch, never a repository reset. No production deployments, account messages or secret reads belong to this slice.
 
-Source oracle: Telegram dialog/history/profile selection and empty-state behavior in `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Telegram/SourceFiles/{dialogs,history,info}`; existing specifications 01/02/04/05 provide the wider migration scope.
+Source oracle: Fabushi dialog/history/profile selection and empty-state behavior in `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Fabushi/SourceFiles/{dialogs,history,info}`; existing specifications 01/02/04/05 provide the wider migration scope.

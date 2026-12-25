@@ -1,7 +1,7 @@
 # PRD：Fabushi 统一自动化引擎与标准 `.zip` 插件脚本规范 (`fabushi.automation/v1`)
 
 - **文档日期**：2026-12-11
-- **适用架构**：Fabushi 统一四层 Harness（`fabushi_ui_specs` / `fabushi_harness` / `gpui_telegram_agent` / `gpui_telegram_cli` / `gpui_telegram_server` / `gpui_telegram_desktop`）
+- **适用架构**：Fabushi 统一四层 Harness（`fabushi_ui_specs` / `fabushi_harness` / `fabushi_agent` / `fabushi_cli` / `fabushi_server` / `fabushi_desktop`）
 - **协议标识**：`fabushi.automation/v1`
 - **核心理念**：单一真实内核、零 Token 确定性优先、两级自动化分层（轻量定时 Prompt vs 标准 `.zip` 自动化插件包）、零噪音状态语义、Fail-Closed 静态与沙盒安全治理
 
@@ -191,7 +191,7 @@ my-invoice-monitor.zip
 ### 6.2 Agent / CLI / Server 一致性
 
 - **Agent (`workflow_tools.rs`, `context.rs`)**：支持标准脚本引导与静态校验、`package_plugin` / `distill_to_plugin` 一键打包安装为标准 `.zip` 插件、强制 Dry-Run 门禁；`FabushiBotWorkflowAiDriver` 隔离执行上下文与工具策略，彻底根治“晨间简报”失控循环。
-- **CLI (`gpui_telegram_cli`)**：新增 `fabushi workflow package <id> --out <file.zip>`、`fabushi workflow kv get|set <id> <key> [value]`，清晰展示 `Skipped (exit 10)` / `PausedForTakeover (exit 20)` 与插件来源，严格维持**零 `gpui_telegram_desktop` 反向依赖**（护栏 H5）。
+- **CLI (`fabushi_cli`)**：新增 `fabushi workflow package <id> --out <file.zip>`、`fabushi workflow kv get|set <id> <key> [value]`，清晰展示 `Skipped (exit 10)` / `PausedForTakeover (exit 20)` 与插件来源，严格维持**零 `fabushi_desktop` 反向依赖**（护栏 H5）。
 - **Server (`/api/v1/fabushi/workflows/*`)**：提供自动化打包导出、状态与检查点查询及 `Skipped` 非报错语义对齐，绝不触碰 R3 计费与鉴权路由。
 
 ---

@@ -231,7 +231,7 @@ fn test_history_store_frecency_highlight_and_privacy_filter() {
     let dir = TempDir::new().unwrap();
     let store = HistoryStore::open(dir.path().join("history.sqlite")).unwrap();
 
-    store.record("https://github.com/bhrumom/gpui-telegram", "Fabushi Desktop", None);
+    store.record("https://github.com/bhrumom/gpui-fabushi", "Fabushi Desktop", None);
     store.record("https://docs.rs/gpui", "GPUI Docs", None);
     // Private/non-web/credentialed URLs must NEVER be stored
     store.record("about:blank", "Blank", None);

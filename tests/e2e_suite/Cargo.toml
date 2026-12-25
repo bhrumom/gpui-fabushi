@@ -10,16 +10,16 @@ autotests = false
 path = "src/lib.rs"
 
 [dependencies]
-gpui_telegram_core = { workspace = true }
-gpui_telegram_proto = { workspace = true }
-gpui_telegram_community = { workspace = true, features = ["storage"] }
-gpui_telegram_media = { workspace = true }
-gpui_telegram_webrtc = { workspace = true }
-gpui_telegram_agent = { workspace = true }
-gpui_telegram_server = { workspace = true }
-gpui_telegram_client = { workspace = true }
-gpui_telegram_desktop = { workspace = true }
-gpui_telegram_test_harness = { workspace = true }
+fabushi_core = { workspace = true }
+fabushi_proto = { workspace = true }
+fabushi_community = { workspace = true, features = ["storage"] }
+fabushi_media = { workspace = true }
+fabushi_webrtc = { workspace = true }
+fabushi_agent = { workspace = true }
+fabushi_server = { workspace = true }
+fabushi_client = { workspace = true }
+fabushi_desktop = { workspace = true }
+fabushi_test_harness = { workspace = true }
 bot-browser = { workspace = true }
 fabushi_miniapp = { workspace = true, features = ["server"] }
 gpui = { workspace = true }

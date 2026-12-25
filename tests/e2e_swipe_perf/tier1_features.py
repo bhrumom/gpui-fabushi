@@ -306,7 +306,7 @@ def t1_f04_02_no_silent_try_current_noop(ctx: RunContext) -> None:
 
 def t1_f04_03_set_feed_sequence_wired_in_desktop(ctx: RunContext) -> None:
     desktop = _desktop_scenes_joined(ctx) + "\n" + ctx.read_repo_file(
-        "crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs"
+        "crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs"
     )
     check_in(
         ".set_feed_sequence(",
@@ -414,7 +414,7 @@ def t1_f06_01_single_hash_verified_proof_propagation(ctx: RunContext) -> None:
 
 def t1_f06_02_per_app_expected_sha_fetcher_race_fix(ctx: RunContext) -> None:
     shell_scenes = ctx.read_repo_file(
-        "crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs"
+        "crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs"
     )
     enclosing_fns = extract_rust_enclosing_fns(shell_scenes, "set_remote_fapp_archive_fetcher")
     check(
@@ -452,7 +452,7 @@ def t1_f06_02_per_app_expected_sha_fetcher_race_fix(ctx: RunContext) -> None:
 
 
 def t1_f06_03_stage_slug_normalized_with_sanitize(ctx: RunContext) -> None:
-    state_rs = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/state.rs")
+    state_rs = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/state.rs")
     body = extract_fn_body(state_rs, "stage_slug")
     check(body is not None, "SP-F06: stage_slug method not found in state.rs")
     check_in(
@@ -488,7 +488,7 @@ def t1_f06_05_bounded_single_entry_cover_extraction(ctx: RunContext) -> None:
 
 
 def t1_f07_01_macos_native_scroll_wheel_override(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
     check_in("scrollWheel:", wk, "SP-F07: GPUIWKWebView must override `scrollWheel:`")
     check_regex(
         r"momentumPhase",
@@ -498,7 +498,7 @@ def t1_f07_01_macos_native_scroll_wheel_override(ctx: RunContext) -> None:
 
 
 def t1_f07_02_browse_vs_explore_game_scroll_gating(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
     m = re.search(r"sel!\s*\(\s*scrollWheel:\s*\)\s*,\s*([A-Za-z0-9_]+)", wk)
     check(m is not None, "SP-F07: GPUIWKWebView must register a `scrollWheel:` selector handler")
     handler_body = extract_fn_body(wk, m.group(1))
@@ -520,7 +520,7 @@ def t1_f07_02_browse_vs_explore_game_scroll_gating(ctx: RunContext) -> None:
 
 
 def t1_f07_03_finger_drag_and_velocity_spring_handoff(ctx: RunContext) -> None:
-    deck_m = ctx.read_repo_file("crates/gpui_telegram_desktop/native/macos_scene_deck.m")
+    deck_m = ctx.read_repo_file("crates/fabushi_desktop/native/macos_scene_deck.m")
     body = extract_fn_body(deck_m, "fabushi_make_swipe_spring", lang="objc")
     check(body is not None, "SP-F07: fabushi_make_swipe_spring not found in macos_scene_deck.m")
     code = strip_c_comments(body)
@@ -536,7 +536,7 @@ def t1_f07_03_finger_drag_and_velocity_spring_handoff(ctx: RunContext) -> None:
 
 
 def t1_f07_04_cef_swipe_browse_passthrough(ctx: RunContext) -> None:
-    surf = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
     check_in(
         "swipe_browse_passthrough",
         surf,
@@ -545,7 +545,7 @@ def t1_f07_04_cef_swipe_browse_passthrough(ctx: RunContext) -> None:
 
 
 def t1_f07_05_momentum_tail_double_jump_blocked(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
     ws = _desktop_scenes_joined(ctx)
     check_regex(
         r"momentumPhase",
@@ -565,7 +565,7 @@ def t1_f07_05_momentum_tail_double_jump_blocked(ctx: RunContext) -> None:
 
 
 def t1_f08_01_off_thread_cached_cgimage_in_deck(ctx: RunContext) -> None:
-    deck_m = ctx.read_repo_file("crates/gpui_telegram_desktop/native/macos_scene_deck.m")
+    deck_m = ctx.read_repo_file("crates/fabushi_desktop/native/macos_scene_deck.m")
     check_regex(
         r"NSCache|posterImageCache|cgimage_cache|dispatch_async\s*\(\s*dispatch_get_global_queue",
         deck_m,
@@ -574,7 +574,7 @@ def t1_f08_01_off_thread_cached_cgimage_in_deck(ctx: RunContext) -> None:
 
 
 def t1_f08_02_dirty_check_in_set_slot_presentation(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
     body = extract_fn_body(wk, "set_slot_presentation")
     check(body is not None, "SP-F08: MacSceneDeck::set_slot_presentation not found")
     check_regex(
@@ -585,7 +585,7 @@ def t1_f08_02_dirty_check_in_set_slot_presentation(ctx: RunContext) -> None:
 
 
 def t1_f08_03_cached_media_suspended_replaces_force_storm(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
     body = extract_fn_body(wk, "sync_rust_state_for_deck_role")
     check(body is not None, "SP-F08: sync_rust_state_for_deck_role not found")
     code = strip_rust_comments(body)
@@ -602,7 +602,7 @@ def t1_f08_03_cached_media_suspended_replaces_force_storm(ctx: RunContext) -> No
 
 
 def t1_f08_04_true_caspring_settling_duration(ctx: RunContext) -> None:
-    deck_m = ctx.read_repo_file("crates/gpui_telegram_desktop/native/macos_scene_deck.m")
+    deck_m = ctx.read_repo_file("crates/fabushi_desktop/native/macos_scene_deck.m")
     check_in(
         "settlingDuration",
         deck_m,
@@ -630,7 +630,7 @@ def t1_f08_05_animation_only_window_and_rapid_debounce(ctx: RunContext) -> None:
 
 
 def t1_f09_01_shared_persistent_loopback_datastore(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
     ws = _desktop_scenes_joined(ctx)
     check_in("hosted_web_isolated", wk, "SP-F09: third-party hosted_web_isolated isolation MUST remain intact")
     check_regex(
@@ -645,7 +645,7 @@ def t1_f09_01_shared_persistent_loopback_datastore(ctx: RunContext) -> None:
 
 
 def t1_f09_02_one_deep_stable_fps_gated_prewarm(ctx: RunContext) -> None:
-    pool_rs = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/pool.rs")
+    pool_rs = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/pool.rs")
     m_delay = re.search(
         r"pub\s+const\s+(?:PREWARM_STABILIZE(?:_DELAY)?_MS|PREWARM_STABLE_DELAY_MS)\s*:\s*u(?:64|32|size)\s*=\s*([0-9_]+)\s*;",
         pool_rs,
@@ -678,7 +678,7 @@ def t1_f09_02_one_deep_stable_fps_gated_prewarm(ctx: RunContext) -> None:
 
 
 def t1_f09_03_warm_iosurface_resident_behind_active(ctx: RunContext) -> None:
-    deck_m = ctx.read_repo_file("crates/gpui_telegram_desktop/native/macos_scene_deck.m")
+    deck_m = ctx.read_repo_file("crates/fabushi_desktop/native/macos_scene_deck.m")
     check_regex(
         r"kFabushiSlot(?:Warm|Occluded|Standby|Ready|Resident)\w*",
         deck_m,
@@ -707,7 +707,7 @@ def t1_f09_04_background_prewarm_error_and_6s_timeout_recovery(ctx: RunContext) 
 
 
 def t1_f09_05_no_release_webgl_on_recycle_and_deferred_poster_capture(ctx: RunContext) -> None:
-    ws = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/workspace.rs")
+    ws = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/workspace.rs")
     park_body = extract_fn_body(ws, "park_and_release_recycled_slot")
     check(park_body is not None, "SP-F09: park_and_release_recycled_slot not found")
     check_not_in(
@@ -739,7 +739,7 @@ def t1_f10_01_cef_pool_recycles_tabs_no_close_churn(ctx: RunContext) -> None:
 
 
 def t1_f10_02_set_tab_id_equality_guard_before_resize(ctx: RunContext) -> None:
-    surf = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
     body = extract_fn_body(surf, "set_tab_id")
     check(body is not None, "SP-F10: CefEngineSurface::set_tab_id not found")
     check_regex(
@@ -750,7 +750,7 @@ def t1_f10_02_set_tab_id_equality_guard_before_resize(ctx: RunContext) -> None:
 
 
 def t1_f10_03_set_palette_equality_guard_before_color_scheme(ctx: RunContext) -> None:
-    surf = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
     body = extract_fn_body(surf, "set_palette")
     check(body is not None, "SP-F10: CefEngineSurface::set_palette not found")
     check_regex(
@@ -761,7 +761,7 @@ def t1_f10_03_set_palette_equality_guard_before_color_scheme(ctx: RunContext) ->
 
 
 def t1_f10_04_vsync_raf_replaces_8ms_gpui_spring_timer(ctx: RunContext) -> None:
-    ws = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/workspace.rs")
+    ws = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/workspace.rs")
     body = extract_fn_body(ws, "begin_swipe_spring_transition")
     check(body is not None, "SP-F10: begin_swipe_spring_transition not found")
     check_in(
@@ -806,7 +806,7 @@ def t1_f10_05_fworld_vsync_frame_pacing(ctx: RunContext) -> None:
 
 
 def t1_f11_01_etag_catalog_sync_wired(ctx: RunContext) -> None:
-    ss = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs")
+    ss = ctx.read_repo_file("crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs")
     check_in(
         "list_fapp_catalog_if_modified",
         ss,
@@ -815,7 +815,7 @@ def t1_f11_01_etag_catalog_sync_wired(ctx: RunContext) -> None:
 
 
 def t1_f11_02_coalesced_startup_feed_rebuilds(ctx: RunContext) -> None:
-    ss = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs")
+    ss = ctx.read_repo_file("crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs")
     check_regex(
         r"catalog_etag|last_feed_fingerprint|coalesce|snapshot_hash|feed_revision",
         ss,
@@ -824,7 +824,7 @@ def t1_f11_02_coalesced_startup_feed_rebuilds(ctx: RunContext) -> None:
 
 
 def t1_f11_03_macos_skips_cpu_rgba_cover_decode(ctx: RunContext) -> None:
-    ss = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs")
+    ss = ctx.read_repo_file("crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs")
     body = extract_fn_body(ss, "fetch_plugin_cover_from_server")
     check(body is not None, "SP-F11: fetch_plugin_cover_from_server not found")
     check_in(
@@ -854,7 +854,7 @@ def t1_f11_04_unified_cover_cache_deduplication(ctx: RunContext) -> None:
 
 
 def t1_f11_05_codescene_prefetch_and_reduced_telemetry_notify(ctx: RunContext) -> None:
-    ss = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs")
+    ss = ctx.read_repo_file("crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs")
     ws = _desktop_scenes_joined(ctx)
     check_regex(
         r"prefetch_(?:next_)?code_scene|code_scene_(?:etag|prefetch)|scenes_bundle_etag|code_scene_cache_etag|prefetch_code_bundle|next_code_scene_prefetch",
@@ -1011,17 +1011,17 @@ def t1_f14_01_harness_scenes_cargo_suite_green(ctx: RunContext) -> None:
 def t1_f14_02_desktop_scenes_tests_green(ctx: RunContext) -> None:
     rc, out, err = run_cargo_serialized(
         ctx,
-        ["test", "--offline", "-p", "gpui_telegram_desktop", "--test", "fabushi_scenes_desktop_tests", "--", "--test-threads=1"],
+        ["test", "--offline", "-p", "fabushi_desktop", "--test", "fabushi_scenes_desktop_tests", "--", "--test-threads=1"],
     )
     check_eq(rc, 0, f"SP-F14: fabushi_scenes_desktop_tests failed:\n{out[-800:]}\n{err[-800:]}")
 
 
 def t1_f14_03_desktop_scenes_perf_tests_green(ctx: RunContext) -> None:
-    perf_test = ctx.repo_root / "crates" / "gpui_telegram_desktop" / "tests" / "fabushi_scenes_perf_tests.rs"
-    check(perf_test.exists(), "SP-F14: missing crates/gpui_telegram_desktop/tests/fabushi_scenes_perf_tests.rs")
+    perf_test = ctx.repo_root / "crates" / "fabushi_desktop" / "tests" / "fabushi_scenes_perf_tests.rs"
+    check(perf_test.exists(), "SP-F14: missing crates/fabushi_desktop/tests/fabushi_scenes_perf_tests.rs")
     rc, out, err = run_cargo_serialized(
         ctx,
-        ["test", "--offline", "-p", "gpui_telegram_desktop", "--test", "fabushi_scenes_perf_tests", "--", "--test-threads=1"],
+        ["test", "--offline", "-p", "fabushi_desktop", "--test", "fabushi_scenes_perf_tests", "--", "--test-threads=1"],
     )
     check_eq(rc, 0, f"SP-F14: fabushi_scenes_perf_tests failed:\n{out[-800:]}\n{err[-800:]}")
 
@@ -1029,7 +1029,7 @@ def t1_f14_03_desktop_scenes_perf_tests_green(ctx: RunContext) -> None:
 def t1_f14_04_server_scenes_routes_tests_green(ctx: RunContext) -> None:
     rc, out, err = run_cargo_serialized(
         ctx,
-        ["test", "--offline", "-p", "gpui_telegram_server", "--test", "fabushi_scenes_routes_tests", "--", "--test-threads=2"],
+        ["test", "--offline", "-p", "fabushi_server", "--test", "fabushi_scenes_routes_tests", "--", "--test-threads=2"],
     )
     check_eq(rc, 0, f"SP-F14: fabushi_scenes_routes_tests failed:\n{out[-800:]}\n{err[-800:]}")
 
@@ -1073,7 +1073,7 @@ def t1_f15_04_zero_allow_dead_code_or_prod_simulate(ctx: RunContext) -> None:
     v_harness = check_h1_r1_dir(ctx.repo_root / "crates" / "fabushi_harness" / "src", max_lines=800, check_simulate=True)
     check(not v_harness, f"SP-F15: H1/H2/R1 violations in fabushi_harness: {v_harness[:5]}")
     v_desk = check_h1_r1_dir(
-        ctx.repo_root / "crates" / "gpui_telegram_desktop" / "src" / "views" / "scenes",
+        ctx.repo_root / "crates" / "fabushi_desktop" / "src" / "views" / "scenes",
         max_lines=100_000,
         check_simulate=True,
     )
@@ -1081,12 +1081,12 @@ def t1_f15_04_zero_allow_dead_code_or_prod_simulate(ctx: RunContext) -> None:
 
 
 def t1_f15_05_macos_objc_arc_and_rustfmt_ast_valid(ctx: RunContext) -> None:
-    deck_m = ctx.read_repo_file("crates/gpui_telegram_desktop/native/macos_scene_deck.m")
+    deck_m = ctx.read_repo_file("crates/fabushi_desktop/native/macos_scene_deck.m")
     arc_issues = check_objc_arc_selectors(deck_m)
     check(not arc_issues, f"SP-F15: macos_scene_deck.m ARC/MetalFX issues: {arc_issues}")
     for rel in (
-        "crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs",
-        "crates/gpui_telegram_desktop/src/views/scenes/workspace.rs",
+        "crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs",
+        "crates/fabushi_desktop/src/views/scenes/workspace.rs",
     ):
         proc = subprocess.run(
             ["rustfmt", "--edition", "2024", "--emit", "stdout", str(ctx.repo_root / rel)],
@@ -1109,7 +1109,7 @@ def t1_f16_01_cargo_toml_version_2_69_0(ctx: RunContext) -> None:
 
 def t1_f16_02_cargo_lock_lockstep_2_69_0(ctx: RunContext) -> None:
     lock = ctx.read_repo_file("Cargo.lock")
-    for pkg in ("fabushi_harness", "gpui_telegram_desktop", "gpui_telegram_server"):
+    for pkg in ("fabushi_harness", "fabushi_desktop", "fabushi_server"):
         m = re.search(rf'name\s*=\s*"{pkg}"\s*\nversion\s*=\s*"([^"]+)"', lock)
         check(m is not None, f"SP-F16: package `{pkg}` missing from Cargo.lock")
         check_eq(m.group(1), "2.69.0", f"SP-F16: Cargo.lock version for `{pkg}` must be 2.69.0")
@@ -1126,7 +1126,7 @@ def t1_f16_03_installers_lockstep_2_69_0(ctx: RunContext) -> None:
 
 def t1_f16_04_whats_new_bilingual_brand_clean_2_69_0(ctx: RunContext) -> None:
     entries = json.loads(
-        ctx.read_repo_file("crates/gpui_telegram_desktop/assets/whats_new_releases.json")
+        ctx.read_repo_file("crates/fabushi_desktop/assets/whats_new_releases.json")
     )
     check(isinstance(entries, list) and len(entries) > 0, "SP-F16: whats_new_releases.json empty")
     top = entries[0]
@@ -1254,9 +1254,9 @@ def build_tier1_tests() -> list[TestCase]:
         TestCase("T1-F13-05", 1, "SP-F13", "TEST_INFRA.md & TEST_READY.md append-only publication verified", t1_f13_05_append_only_docs_published),
         # SP-F14
         TestCase("T1-F14-01", 1, "SP-F14", "fabushi_harness --lib scenes:: Cargo test suite green", t1_f14_01_harness_scenes_cargo_suite_green, requires_cargo=True),
-        TestCase("T1-F14-02", 1, "SP-F14", "gpui_telegram_desktop fabushi_scenes_desktop_tests green", t1_f14_02_desktop_scenes_tests_green, requires_cargo=True),
-        TestCase("T1-F14-03", 1, "SP-F14", "gpui_telegram_desktop fabushi_scenes_perf_tests green", t1_f14_03_desktop_scenes_perf_tests_green, requires_cargo=True),
-        TestCase("T1-F14-04", 1, "SP-F14", "gpui_telegram_server fabushi_scenes_routes_tests green", t1_f14_04_server_scenes_routes_tests_green, requires_cargo=True),
+        TestCase("T1-F14-02", 1, "SP-F14", "fabushi_desktop fabushi_scenes_desktop_tests green", t1_f14_02_desktop_scenes_tests_green, requires_cargo=True),
+        TestCase("T1-F14-03", 1, "SP-F14", "fabushi_desktop fabushi_scenes_perf_tests green", t1_f14_03_desktop_scenes_perf_tests_green, requires_cargo=True),
+        TestCase("T1-F14-04", 1, "SP-F14", "fabushi_server fabushi_scenes_routes_tests green", t1_f14_04_server_scenes_routes_tests_green, requires_cargo=True),
         TestCase("T1-F14-05", 1, "SP-F14", "Empirical Before-vs-After speedup gate passes on --after-json", t1_f14_05_before_vs_after_speedup_gate_pass, requires_after_json=True),
         # SP-F15
         TestCase("T1-F15-01", 1, "SP-F15", "check_opencode_guardrails.py (R1-R6) passes 6/6", t1_f15_01_opencode_guardrails_pass),

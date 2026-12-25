@@ -2,7 +2,7 @@
 //! (`fabushi_harness::apps::interactive_spec`).
 //!
 //! Defines the canonical `manifest.interactive` & `manifest.interactive.tour` schema mirrored in
-//! `gpui_telegram_proto`, static HTML/JS interactive & camera-tour detection, offline Three.js
+//! `fabushi_proto`, static HTML/JS interactive & camera-tour detection, offline Three.js
 //! r180 vendor URL normalization, and deterministic `.fapp` packaging.
 
 use std::collections::BTreeMap;

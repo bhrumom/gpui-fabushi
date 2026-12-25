@@ -1,6 +1,6 @@
 //! Pure-Rust zero-GPUI workflow runtime, scheduling, run-node, and trace UI contracts.
 //!
-//! Shared between Desktop Workflows Studio, Global Tasks/Schedules UI, and `gpui_telegram_cli`
+//! Shared between Desktop Workflows Studio, Global Tasks/Schedules UI, and `fabushi_cli`
 //! without pulling GPUI or heavy runtime crates into CLI dependencies.
 
 use std::collections::BTreeMap;

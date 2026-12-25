@@ -2,7 +2,7 @@
 
 - **Date**: 2026-12-15
 - **Release**: `v2.66.2` (superseding `v2.66.1` [`0185013a`]; `apps/browser-engine` retained at `2.65.4` / CEF `156.0.26.18` to reuse published 3-OS browser engine artifacts)
-- **Scope**: `assets/market_plugins/{*.fapp,catalog.json}`, `scripts/optimize_3d_games_v266.py`, `crates/fabushi_harness/src/{lib.rs,scenes/*}`, `crates/gpui_telegram_desktop/{build.rs,native/macos_scene_deck.m,src/components/bots/macos_wkwebview.rs,src/views/{mod.rs,scenes/*,openbot/workflow_interactive.rs},tests/fabushi_scenes_desktop_tests.rs,assets/whats_new_releases.json}`
+- **Scope**: `assets/market_plugins/{*.fapp,catalog.json}`, `scripts/optimize_3d_games_v266.py`, `crates/fabushi_harness/src/{lib.rs,scenes/*}`, `crates/fabushi_desktop/{build.rs,native/macos_scene_deck.m,src/components/bots/macos_wkwebview.rs,src/views/{mod.rs,scenes/*,openbot/workflow_interactive.rs},tests/fabushi_scenes_desktop_tests.rs,assets/whats_new_releases.json}`
 
 ---
 
@@ -10,7 +10,7 @@
 
 Live user testing of `v2.66.1` on macOS revealed a critical P0 visual fidelity defect: auto-activating a synthetic procedural wedge renderer (`fabushi_harness::native_scene` + `views::scenes_native` + `macos_native_3d_engine.m`) replaced authentic, 100+-shader Three.js worlds (such as `world-slices-xl-gemini`, "世界切片 XL · 地球八国浮空圆盘") with simplified grey procedural wedges and stripped out real landmarks, buildings, bullet trains, whales, water shaders, audio, and interactive HTML overlays.
 
-In accordance with `AGENTS.md` Rule 1 & Rule 4 ("严禁新增假浏览器 / 严禁静默假成功"), **`v2.66.2` permanently removes the synthetic placeholder renderer** (`crates/fabushi_harness/src/native_scene/`, `scripts/bake_native_3d_scenes.py`, `crates/gpui_telegram_desktop/src/views/scenes_native/`, `crates/gpui_telegram_desktop/native/macos_native_3d_engine.m`, and `tests/native_3d_engine_tests.rs`) so **100% (`108/108`) of Swipe Feed scenes render their authentic, full-detail interactive Three.js / WebGL2 worlds**, while achieving locked 60–120 FPS through three genuine, 100%-visual-preserving architectural layers:
+In accordance with `AGENTS.md` Rule 1 & Rule 4 ("严禁新增假浏览器 / 严禁静默假成功"), **`v2.66.2` permanently removes the synthetic placeholder renderer** (`crates/fabushi_harness/src/native_scene/`, `scripts/bake_native_3d_scenes.py`, `crates/fabushi_desktop/src/views/scenes_native/`, `crates/fabushi_desktop/native/macos_native_3d_engine.m`, and `tests/native_3d_engine_tests.rs`) so **100% (`108/108`) of Swipe Feed scenes render their authentic, full-detail interactive Three.js / WebGL2 worlds**, while achieving locked 60–120 FPS through three genuine, 100%-visual-preserving architectural layers:
 
 1. **Deep Mathematically & Visually Equivalent `.fapp` Source Optimizations (`scripts/optimize_3d_games_v266.py`, `106/106` bundles)**:
    - **`world-slices-xxl.fapp` ("世界切片 XXL · 大翻转十六国")**:
@@ -38,5 +38,5 @@ In accordance with `AGENTS.md` Rule 1 & Rule 4 ("严禁新增假浏览器 / 严�
 ## 2. Verification & Guardrail Summary (`v2.66.2`)
 
 - **`.fapp` Fleet & JS Verification**: `python3 scripts/optimize_3d_games_v266.py --verify-only` (`106/106` non-ZIP64 PKZIP/SHA-256/`fabushi-official-v1` Ed25519/SAST/covers PASS; `438/438` JS units `node --check` `0` errors).
-- **Cargo Test Suites**: `fabushi_harness --lib scenes` (`39/39`), `fabushi_harness --lib apps` (`104/104`), `gpui_telegram_desktop --test fabushi_scenes_desktop_tests` (`20/20`, incl. `flagship_3d_worlds_use_authentic_live_webview_4_slot_deck_without_synthetic_hijack`), `gpui_telegram_desktop --test openbot_ui_fusion_tests` (`5/5`), `gpui_telegram_desktop --test browser_task_spaces_and_overlay_tests` (`14/14`), `gpui_telegram_server --test fabushi_scenes_routes_tests` (`1/1`), `cargo check --offline --locked -p gpui_telegram_desktop --all-targets` PASS.
+- **Cargo Test Suites**: `fabushi_harness --lib scenes` (`39/39`), `fabushi_harness --lib apps` (`104/104`), `fabushi_desktop --test fabushi_scenes_desktop_tests` (`20/20`, incl. `flagship_3d_worlds_use_authentic_live_webview_4_slot_deck_without_synthetic_hijack`), `fabushi_desktop --test openbot_ui_fusion_tests` (`5/5`), `fabushi_desktop --test browser_task_spaces_and_overlay_tests` (`14/14`), `fabushi_server --test fabushi_scenes_routes_tests` (`1/1`), `cargo check --offline --locked -p fabushi_desktop --all-targets` PASS.
 - **Mandatory Guardrails**: `clean_build_garbage.py` CLEAN; `check_opencode_guardrails.py` (`6/6` PASS); `check_fabushi_harness_guardrails.py` (`7/7` strict PASS, 368 files `<= 799 <= 800` lines); `verify_ledger_closure.py --ci-without-upstream --skip-cargo` (Gates `1–6.6` + `CAP-01..05` PASS); `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions).

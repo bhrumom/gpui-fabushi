@@ -7,20 +7,20 @@ use std::collections::HashSet;
 // Production Type Re-Exports (Migrated from M4 Mock Harnesses)
 // ============================================================================
 
-pub use gpui_telegram_agent::{
+pub use fabushi_agent::{
     FloorControlQueue, FloorPriority, LoopBudget, LoopBudgetExceededError, ScopedCapabilityToken,
     SharedGroupWorkspace, DEFAULT_MAX_LOOP_HOPS,
 };
-pub use gpui_telegram_proto::cards::{
+pub use fabushi_proto::cards::{
     GenerativeCard, GenerativeCardLayout, GenerativeComponent,
 };
-pub use gpui_telegram_proto::miniapp_contracts::{AgentManifest, MiniAppActionSpec};
-pub use gpui_telegram_proto::semantic_tree::{
+pub use fabushi_proto::miniapp_contracts::{AgentManifest, MiniAppActionSpec};
+pub use fabushi_proto::semantic_tree::{
     ActionExecutionStatus, SemanticAction, SemanticActionReceipt, SemanticComposerNode,
     SemanticInspectorNode, SemanticModalNode, SemanticNavRailNode, SemanticSidebarNode,
     SemanticStageNode, SemanticWindowNode, SemanticWorkspaceTree,
 };
-pub use gpui_telegram_server::search::hybrid_memory::{
+pub use fabushi_server::search::hybrid_memory::{
     EntityRelationEdge, HybridMemoryEngine, HybridSearchHit, MemoryDocument,
 };
 

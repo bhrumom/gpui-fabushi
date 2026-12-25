@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Automated Windows release packager for Fabushi (GPUI Telegram Desktop Client).
+Automated Windows release packager for Fabushi (Fabushi Desktop Client).
 
 Produces in dist/:
 1. Fabushi-{version}-windows-x86_64.zip              (portable archive with Fabushi.exe, thin bin/fabushi.exe launcher, bin/fabushi-remote-daemon.exe)
@@ -26,7 +26,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-GITHUB_REPO = "bhrumom/gpui-telegram"
+GITHUB_REPO = "bhrumom/gpui-fabushi"
 
 
 def log(msg: str) -> None:
@@ -162,7 +162,7 @@ def main() -> int:
         verify_windows_binary_version(dst, version)
 
     # Stage desktop runtime assets (including assets/openbot_plush and assets/shanhaijing_avatars)
-    src_assets = repo_root / "crates" / "gpui_telegram_desktop" / "assets"
+    src_assets = repo_root / "crates" / "fabushi_desktop" / "assets"
     if src_assets.is_dir():
         dest_assets = stage_dir / "assets"
         shutil.copytree(
@@ -240,8 +240,8 @@ def main() -> int:
         if is_beta
         else "{{8E92D6F1-7C4B-4F3A-9C35-2F7A61E9B4C2}"
     )
-    beta_icon = repo_root / "crates" / "gpui_telegram_desktop" / "assets" / "AppIcon-Beta.ico"
-    stable_icon = repo_root / "crates" / "gpui_telegram_desktop" / "assets" / "AppIcon.ico"
+    beta_icon = repo_root / "crates" / "fabushi_desktop" / "assets" / "AppIcon-Beta.ico"
+    stable_icon = repo_root / "crates" / "fabushi_desktop" / "assets" / "AppIcon.ico"
     icon_path = beta_icon if (is_beta and beta_icon.is_file()) else stable_icon
 
     if iscc and iss_script.is_file():

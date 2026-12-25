@@ -9,7 +9,7 @@
 //! - Validates optional evidence URLs via `browser_policy` SSRF guards
 //! - Formats clear bilingual ZH/EN messages for `@FabushiReviewBot` DM & inbox notifications.
 
-use gpui_telegram_proto::{
+use fabushi_proto::{
     ContentVisibility, FABUSHI_MODERATION_BOT_DISPLAY_NAME, FABUSHI_MODERATION_BOT_USERNAME,
     ModerationContentDomain, ModerationVerdictDto,
 };

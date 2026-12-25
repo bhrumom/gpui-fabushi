@@ -1,13 +1,13 @@
 fn main() {
-    println!("cargo:rerun-if-changed=../gpui_telegram_desktop/assets/AppIcon.ico");
+    println!("cargo:rerun-if-changed=../fabushi_desktop/assets/AppIcon.ico");
 
     #[cfg(windows)]
     {
         if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
             let mut res = winresource::WindowsResource::new();
-            let icon_path = std::path::Path::new("../gpui_telegram_desktop/assets/AppIcon.ico");
+            let icon_path = std::path::Path::new("../fabushi_desktop/assets/AppIcon.ico");
             if icon_path.exists() {
-                res.set_icon(icon_path.to_str().unwrap_or("../gpui_telegram_desktop/assets/AppIcon.ico"));
+                res.set_icon(icon_path.to_str().unwrap_or("../fabushi_desktop/assets/AppIcon.ico"));
             }
             res.set("ProductName", "Fabushi");
             res.set("FileDescription", "Fabushi Desktop");

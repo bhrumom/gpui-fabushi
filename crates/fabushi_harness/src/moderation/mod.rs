@@ -26,7 +26,7 @@ use fabushi_subscription::moderation_models::{
     ModerationDomainKind, designated_moderation_models_for_domain,
     validate_moderation_model_strict,
 };
-use gpui_telegram_proto::{
+use fabushi_proto::{
     ContentVisibility, ModerationContentDomain, ModerationOutcomeStatus, ModerationVerdictDto,
     ReportReasonCategory,
 };

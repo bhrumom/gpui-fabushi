@@ -1,7 +1,7 @@
 //! Fabushi Community E2E — Bot Loop Guard Self-Trigger & Hop Limit Boundaries.
 
-use gpui_telegram_community::{BotGuardRejection, BotLoopGuard};
-use gpui_telegram_proto::ActorKind;
+use fabushi_community::{BotGuardRejection, BotLoopGuard};
+use fabushi_proto::ActorKind;
 
 #[test]
 fn community_bot_loop_guard_blocks_self_trigger_and_caps_hops() {

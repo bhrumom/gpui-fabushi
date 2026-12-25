@@ -6,7 +6,7 @@ use crate::ax_platform::{
 use crate::codec::VideoCodecEngine;
 use crate::focus_guard::FocusGuard;
 use crate::is_headless_test_env;
-use gpui_telegram_proto::{CapabilityEntryDto, HostCapabilitiesDto};
+use fabushi_proto::{CapabilityEntryDto, HostCapabilitiesDto};
 use std::collections::BTreeMap;
 
 /// Detects the active host display server without fabricating capabilities.

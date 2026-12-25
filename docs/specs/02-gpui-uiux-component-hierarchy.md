@@ -4,14 +4,14 @@
 **Revision**: `3.0.0` (Milestone 1, Explorer Gen 3)  
 **Date**: `2026-11-06`  
 **Status**: Authoritative Technical Specification & UI/UX Blueprint  
-**Target Repository**: `/Users/bhrum/teamwork_projects/gpui_telegram`  
+**Target Repository**: `/Users/bhrum/teamwork_projects/fabushi`  
 **Target Path**: `docs/specs/02-gpui-uiux-component-hierarchy.md`  
 
 ---
 
 ## 1. Executive Summary & Design System Principles
 
-This specification defines the complete, production-grade **GPUI 0.2.2 (Rust)** UI/UX component hierarchy, layout geometry, interaction models, and pixel-for-pixel design tokens to reconstruct **Telegram Desktop** with 1:1 fidelity, while seamlessly embedding advanced agentic, task, and hardware control capabilities.
+This specification defines the complete, production-grade **GPUI 0.2.2 (Rust)** UI/UX component hierarchy, layout geometry, interaction models, and pixel-for-pixel design tokens to reconstruct **Fabushi Desktop** with 1:1 fidelity, while seamlessly embedding advanced agentic, task, and hardware control capabilities.
 
 ### 1.1 Core Rendering & Layout Principles in GPUI
 1. **GPU-Accelerated Native Rendering**:
@@ -23,7 +23,7 @@ This specification defines the complete, production-grade **GPUI 0.2.2 (Rust)** 
 3. **IME Composition Protection**:
    - The CanonicalComposer protects multi-byte IME inputs (CJK candidates) to prevent premature message dispatch during composition.
 4. **Strict Upstream Metric Parity**:
-   - Every spacing, padding, radius, font, and color token is extracted directly from upstream `tdesktop/Telegram/SourceFiles/*.style` files.
+   - Every spacing, padding, radius, font, and color token is extracted directly from upstream `tdesktop/Fabushi/SourceFiles/*.style` files.
 
 ---
 
@@ -54,13 +54,13 @@ The primary application shell is structured as a 4-pane responsive layout:
 ```
 
 ### 2.1 Pane 1: Custom Metal Window Frame & Titlebar
-- **Upstream Anchors**: `Telegram/SourceFiles/window/window_main_menu.cpp`, `window/window.style`
+- **Upstream Anchors**: `Fabushi/SourceFiles/window/window_main_menu.cpp`, `window/window.style`
 - **Dimensions & Geometry**:
   * Titlebar Height: 38px
   * macOS Traffic Lights Margin: Left 14px, Top 12px
   * Window Border Radius: 10px (macOS Sonoma / Sequoia native curvature)
 - **GPUI Implementation Structure**:
-  * Component: `CustomWindowFrame` (`crates/gpui_telegram_desktop/src/views/app_shell/window_frame.rs`)
+  * Component: `CustomWindowFrame` (`crates/fabushi_desktop/src/views/app_shell/window_frame.rs`)
   * Draggable Area: Entire header bar excluding window controls, search box, and action buttons via `window.on_mouse_down()` window drag handler.
   * Active Chat Header: Avatar (32px), Peer Name (font 14px bold), Presence / Member subtitle (font 12px muted), Action icons (Audio Call, Video Call, Search, Right Drawer Toggle).
 
@@ -81,17 +81,17 @@ The primary application shell is structured as a 4-pane responsive layout:
     9. Settings Gear (Open settings modal)
     10. Connection Status Dot (Green: Connected, Orange: Connecting / Updating PTS)
 - **GPUI Implementation**:
-  * Component: `PrimaryNavRail` (`crates/gpui_telegram_desktop/src/views/app_shell/primary_nav_rail.rs`)
+  * Component: `PrimaryNavRail` (`crates/fabushi_desktop/src/views/app_shell/primary_nav_rail.rs`)
   * Event Routing: Emits `NavSelectionChanged(NavDestination)` to parent `AppShell`.
 
 ### 2.3 Pane 3: Chat Sidebar (ChatSidebar)
 - **Width**: Default **288px** (resizable between 240px and 360px via mouse drag handle)
-- **Upstream Anchors**: `Telegram/SourceFiles/dialogs/dialogs_widget.cpp`, `dialogs/dialogs.style`
+- **Upstream Anchors**: `Fabushi/SourceFiles/dialogs/dialogs_widget.cpp`, `dialogs/dialogs.style`
 - **Sub-Components**:
   1. **Universal Search Header**:
      * Height: 48px
      * Search Input Field: Rounded 16px background, search magnifying glass icon, shortcut placeholder (`Cmd+K`).
-     * Menu Button: Hamburger icon for legacy Telegram menu.
+     * Menu Button: Hamburger icon for legacy Fabushi menu.
   2. **Folder Tabs Strip (Filter Chips)**:
      * Height: 36px
      * Tabs: Horizontal scrollable strip (`All`, `Personal`, `Work`, `Bots`, `Unread`, `+ Add Folder`)
@@ -110,7 +110,7 @@ The primary application shell is structured as a 4-pane responsive layout:
 
 ### 2.4 Pane 4: Main Conversation Stage & CanonicalComposer
 - **Stage Layout**: Flex-grow 1, vertical column container.
-- **Upstream Anchors**: `Telegram/SourceFiles/history/history.cpp`, `ui/chat/chat.style`
+- **Upstream Anchors**: `Fabushi/SourceFiles/history/history.cpp`, `ui/chat/chat.style`
 - **Sub-Components**:
   1. **Pinned Message Sticky Banner**:
      * Height: 44px sticky bar at top of stage.
@@ -131,7 +131,7 @@ The primary application shell is structured as a 4-pane responsive layout:
 
 ### 2.5 Context Inspector Drawer (Unified Right Panel)
 - **Width**: Exactly **320px** fixed width (Toggleable via header button or `Cmd+I`)
-- **Upstream Anchors**: `Telegram/SourceFiles/info/info_wrap_widget.cpp`, `info/info.style`
+- **Upstream Anchors**: `Fabushi/SourceFiles/info/info_wrap_widget.cpp`, `info/info.style`
 - **Tab Panes**:
   1. **Profile Pane**: Peer avatar (80px), Name, Username, Phone number, Bio, Notifications toggle.
   2. **Members Pane**: Member list with admin badges, search member, add member button.
@@ -143,7 +143,7 @@ The primary application shell is structured as a 4-pane responsive layout:
 
 ## 3. The 11 Canonical Message Card Types
 
-Every message rendered in `ConversationStage` maps to one of **11 canonical card types**. Each card enforces strict Telegram Desktop visual geometry, bubble curvature rules, and interactive state machines.
+Every message rendered in `ConversationStage` maps to one of **11 canonical card types**. Each card enforces strict Fabushi Desktop visual geometry, bubble curvature rules, and interactive state machines.
 
 ### 3.1 Bubble Geometry & Corner Radius Invariants
 - **Bubble Radii**:
@@ -154,7 +154,7 @@ Every message rendered in `ConversationStage` maps to one of **11 canonical card
 - **Padding**: `margins(11px, 8px, 11px, 8px)` (`st::msgPadding`)
 - **Bubble Colors (Day Blue)**:
   * Incoming: `#ffffff` with `#e0e0e0` subtle border / `#f0f2f5` background
-  * Outgoing: `#d7f0ff` (Telegram Day Blue sent bubble) with `#40a7e3` accent text highlights
+  * Outgoing: `#d7f0ff` (Fabushi Day Blue sent bubble) with `#40a7e3` accent text highlights
 - **Bubble Colors (Night)**:
   * Incoming: `#182533` with `#2b5278` links
   * Outgoing: `#2b5278` with `#5ca7d4` highlights
@@ -162,7 +162,7 @@ Every message rendered in `ConversationStage` maps to one of **11 canonical card
 ---
 
 ### 3.2 Card 1: Text Message Card (`card_text.rs`)
-- **Upstream Anchor**: `Telegram/SourceFiles/history/view/history_view_message.cpp`
+- **Upstream Anchor**: `Fabushi/SourceFiles/history/view/history_view_message.cpp`
 - **Visual Structure**:
   * Sender Name (In group chats): Font 13px bold, colored by author index (`historyPeer1..8NameFg`).
   * Reply-To Header (Optional): 2px left vertical quote bar (`historyReplyPadding: margins(11px, 2px, 6px, 2px)`), small thumbnail (32px), author name, single-line text preview.
@@ -170,7 +170,7 @@ Every message rendered in `ConversationStage` maps to one of **11 canonical card
   * Metadata Footer: Embedded timestamp (font 12px muted) and delivery tick mark (clock, single check, double check).
 
 ### 3.3 Card 2: Photo / Video Message Card (`card_media.rs`)
-- **Upstream Anchor**: `Telegram/SourceFiles/history/view/media/history_view_photo.cpp`, `history_view_video.cpp`
+- **Upstream Anchor**: `Fabushi/SourceFiles/history/view/media/history_view_photo.cpp`, `history_view_video.cpp`
 - **Metrics**:
   * Max Media Width: **430px** (`st::maxMediaSize`)
   * Min Media Width: **100px** (`st::minPhotoSize`)
@@ -183,7 +183,7 @@ Every message rendered in `ConversationStage` maps to one of **11 canonical card
   * Click Interaction: Opens Media Viewer Lightbox (`TCG-N10`).
 
 ### 3.4 Card 3: Voice Note Card (`card_voice.rs`)
-- **Upstream Anchor**: `Telegram/SourceFiles/history/view/controls/history_view_voice_record_bar.style`, `data_document.cpp`
+- **Upstream Anchor**: `Fabushi/SourceFiles/history/view/controls/history_view_voice_record_bar.style`, `data_document.cpp`
 - **Metrics**:
   * Waveform Sample Count: Exactly **100 vertical bars**
   * Bar Width: 2px, Bar Gap: 1px (Total waveform width ~300px)
@@ -195,7 +195,7 @@ Every message rendered in `ConversationStage` maps to one of **11 canonical card
   * Playback Progress: Realtime audio playback position turns played bars from muted gray (`#a0a0a0`) to active accent (`#40a7e3`).
 
 ### 3.5 Card 4: Document / File Attachment Card (`card_document.rs`)
-- **Upstream Anchor**: `Telegram/SourceFiles/history/view/media/history_view_document.cpp`, `ui/chat/chat.style`
+- **Upstream Anchor**: `Fabushi/SourceFiles/history/view/media/history_view_document.cpp`, `ui/chat/chat.style`
 - **Metrics**:
   * Thumbnail Box: 44px x 44px square (`st::historyFileThumbSize`) with 4px rounded corners (`st::roundRadiusLarge`).
   * File Extension Badge: Colored by type (`msgFile1Bg` Blue: PDF/DOC; `msgFile2Bg` Green: XLS/CSV; `msgFile3Bg` Red: PPT/ZIP; `msgFile4Bg` Orange: Audio/Code).
@@ -204,7 +204,7 @@ Every message rendered in `ConversationStage` maps to one of **11 canonical card
   * Right: File Name (font 14px semibold, truncated with ellipsis), File Size & Download Status (e.g. `24.5 MB / 100%`).
 
 ### 3.6 Card 5: Sticker & Lottie Animated Card (`card_sticker.rs`)
-- **Upstream Anchor**: `Telegram/SourceFiles/history/view/media/history_view_sticker.cpp`, `chat_helpers/stickers_list_widget.cpp`
+- **Upstream Anchor**: `Fabushi/SourceFiles/history/view/media/history_view_sticker.cpp`, `chat_helpers/stickers_list_widget.cpp`
 - **Metrics**:
   * Max Sticker Width/Height: **224px** (`st::maxStickerSize`)
   * Bubble Background: Completely transparent (frameless borderless rendering directly on chat wallpaper).
@@ -214,7 +214,7 @@ Every message rendered in `ConversationStage` maps to one of **11 canonical card
   * Click: Opens Sticker Pack info modal with "Add Sticker Pack" action button.
 
 ### 3.7 Card 6: Poll & Quiz Card (`card_poll.rs`)
-- **Upstream Anchor**: `Telegram/SourceFiles/poll/poll_widget.cpp`, `history/view/media/history_view_poll.cpp`
+- **Upstream Anchor**: `Fabushi/SourceFiles/poll/poll_widget.cpp`, `history/view/media/history_view_poll.cpp`
 - **Visual Structure**:
   * Header: Poll Question (font 15px bold), Poll Subtitle ("Anonymous Poll" or "Quiz", total votes counter).
   * Option Rows: Radio button (single-choice) or Checkbox (multi-choice), Option label text, percentage bar background.
@@ -255,7 +255,7 @@ Every message rendered in `ConversationStage` maps to one of **11 canonical card
   * Click Interaction: Focuses canvas for direct keyboard/mouse forwarding to remote computer.
 
 ### 3.12 Card 11: WebApp & Payment Card (`card_webapp_payment.rs` / `TCG-N28`)
-- **Upstream Anchor**: `Telegram/SourceFiles/payments/ui/payments.style`, `boxes/url_auth_box_content.cpp`
+- **Upstream Anchor**: `Fabushi/SourceFiles/payments/ui/payments.style`, `boxes/url_auth_box_content.cpp`
 - **Visual Structure**:
   * Card Header: Merchant / MiniApp branding, verified bot badge.
   * Payment Details: Item name, quantity, price breakdown in Stars (`⭐`) or fiat currency.
@@ -288,7 +288,7 @@ Premature message dispatch during Japanese/Chinese/Korean character selection co
   * Only when `ime_state == Idle` or `CompositionEnded` does Return/Enter trigger message dispatch.
 
 ### 4.2 Voice Record Gesture State Machine
-- **Upstream Anchor**: `Telegram/SourceFiles/history/view/controls/history_view_voice_record_bar.style`, `media_audio_capture.cpp`
+- **Upstream Anchor**: `Fabushi/SourceFiles/history/view/controls/history_view_voice_record_bar.style`, `media_audio_capture.cpp`
 - **Exact Upstream Dimensions**:
   * Lock Dimension: `historyRecordLockSize = size(75px, 133px)`
   * Lock Icon: `historyRecordLockIconSize = size(14px, 17px)`
@@ -359,7 +359,7 @@ Premature message dispatch during Japanese/Chinese/Korean character selection co
 
 ### 5.2 Color Palettes: Day Blue & Night Schemes
 
-Extracted directly from `Telegram/SourceFiles/window/themes/window_themes_embedded.cpp:353-395`:
+Extracted directly from `Fabushi/SourceFiles/window/themes/window_themes_embedded.cpp:353-395`:
 
 ```rust
 pub struct PaletteTokens {
@@ -395,7 +395,7 @@ pub const DAY_BLUE_PALETTE: PaletteTokens = PaletteTokens {
 };
 
 pub const NIGHT_PALETTE: PaletteTokens = PaletteTokens {
-    window_bg: gpui::rgb(0x0e1621),          // Telegram dark background
+    window_bg: gpui::rgb(0x0e1621),          // Fabushi dark background
     window_fg: gpui::rgb(0xf5f5f5),
     accent: gpui::rgb(0x5288c1),             // Upstream Night accent
     bubble_in_bg: gpui::rgb(0x182533),       // Upstream Night received bubble
@@ -415,7 +415,7 @@ pub const NIGHT_PALETTE: PaletteTokens = PaletteTokens {
 
 ## 6. Overlays, Modals & Lightbox Layer
 
-All modals in GPUI Telegram are managed by an authoritative `ModalManager` layer rendering on top of the 4-pane AppShell:
+All modals in Fabushi are managed by an authoritative `ModalManager` layer rendering on top of the 4-pane AppShell:
 
 1. **Media Viewer Lightbox (`TCG-N10`)**:
    - Semi-transparent backdrop (`#000000` with 90% opacity).

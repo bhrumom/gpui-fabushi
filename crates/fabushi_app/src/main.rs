@@ -94,7 +94,7 @@ fn run_cli_mode(cli_args: &[String]) -> ! {
         .expect("Failed to initialize Tokio runtime for Fabushi CLI");
 
     let exit_code = rt.block_on(async {
-        match gpui_telegram_cli::run_cli_with_args_outcome(cli_args).await {
+        match fabushi_cli::run_cli_with_args_outcome(cli_args).await {
             Ok(outcome) => {
                 if !outcome.stdout.is_empty() {
                     if outcome.stdout.ends_with('\n') {
@@ -123,7 +123,7 @@ fn main() {
         run_cli_mode(&cli_args);
     }
 
-    gpui_telegram_desktop::run_desktop_gui();
+    fabushi_desktop::run_desktop_gui();
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Telegram / TDRP Reactions, Remote Reaction Projection, Replay, and History Sync Recovery.
+//! Fabushi / TDRP Reactions, Remote Reaction Projection, Replay, and History Sync Recovery.
 
 use super::*;
 

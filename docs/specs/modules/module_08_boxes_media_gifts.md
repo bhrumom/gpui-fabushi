@@ -1,9 +1,9 @@
 # Module 08: Media Boxes, Star Gifts, Sticker Packs, Language & Filter Settings Spec
 
 ## 1. Executive Summary & Architectural Scope
-This specification defines the 1:1 parity architecture between upstream Telegram Desktop (tdesktop C++) modal boxes and the GPUI-based Telegram Desktop implementation in `crates/gpui_telegram_desktop/src/views/boxes/`.
+This specification defines the 1:1 parity architecture between upstream Fabushi Desktop (tdesktop C++) modal boxes and the GPUI-based Fabushi Desktop implementation in `crates/fabushi_desktop/src/views/boxes/`.
 
-In upstream Telegram Desktop, media, star gifts, sticker management, chat filters, and personalization dialogs inherit from `Ui::BoxContent` or configure `Ui::GenericBox` and are invoked across conversations, profile views, and settings panels. This module covers six core dialog domains:
+In upstream Fabushi Desktop, media, star gifts, sticker management, chat filters, and personalization dialogs inherit from `Ui::BoxContent` or configure `Ui::GenericBox` and are invoked across conversations, profile views, and settings panels. This module covers six core dialog domains:
 1. **Star Gifts & Collectibles Ecosystem**: `star_gift_box`, `star_gift_preview_box`, `star_gift_auction_box`, `star_gift_resale_box`, `star_gift_craft_box`, `star_gift_cover_box`, `star_gift_craft_animation`, `transfer_gift_box`. Includes stars-to-TON conversion, resale commission splits, auction countdowns, 3D craft dice forge animations, and collectible ownership transfers.
 2. **Stickers & Custom Emoji Management**: `sticker_set_box`, `stickers_box`, `sticker_creator_box`. Covers sticker set previewing, installation status finite state machine (FSM), set reordering, tabbed organization (Installed, Featured, Archived, Attached, Masks), and in-client sticker/emoji creator (512x512 canvas, 30fps WebM/TGS/WebP).
 3. **Language Selection & Live Translation**: `language_box`, `ui/boxes/choose_language_box`. Provides cloud language pack enumeration, fuzzy search filtering, instant runtime switching, and granular chat translation controls.
@@ -18,50 +18,50 @@ Every file assigned in the ledger and upstream repository has been completely in
 
 | # | Upstream Source Path | Lines | Core Logic & Extracted State | Target GPUI Component |
 |---|----------------------|-------|------------------------------|-----------------------|
-| 1 | `Telegram/SourceFiles/boxes/star_gift_box.h` | 234 | `StarGiftUpgradeArgs`, `GiftsDescriptor`, `GiftsListMode`, `SendGiftBox`, `ShowStarGiftBox` declarations | `views/boxes/star_gift_box.rs` |
-| 2 | `Telegram/SourceFiles/boxes/star_gift_box.cpp` | 5376 | `kPriceTabAll` (0), `kPriceTabMy` (-1), `kPriceTabCollectibles` (-2), `kSentToastDuration` (3s), `kSwitchUpgradeCoverInterval` (3s), `kUpgradeDoneToastDuration` (4s), `kResellPriceCacheLifetime` (60s), pricing tiers, TON conversion, recipient selection | `views/boxes/star_gift_box.rs` |
-| 3 | `Telegram/SourceFiles/boxes/star_gift_preview_box.h` | 33 | `StarGiftPreviewBox`, `UniqueGiftAttributes`, `GiftAttributeIdType` declarations | `views/boxes/star_gift_preview_box.rs` |
-| 4 | `Telegram/SourceFiles/boxes/star_gift_preview_box.cpp` | 1605 | `kSwitchTimeout` (3s), `kGiftsPerRow` (3), `AttributeDescriptor`, `AttributeDelegate`, model/pattern/backdrop layer renderers | `views/boxes/star_gift_preview_box.rs` |
-| 5 | `Telegram/SourceFiles/boxes/star_gift_auction_box.h` | 83 | `ShowStarGiftAuction`, `AuctionBidBoxArgs`, `AuctionButtonCountdownType`, `ActiveAuctionsTitle` | `views/boxes/star_gift_auction_box.rs` |
-| 6 | `Telegram/SourceFiles/boxes/star_gift_auction_box.cpp` | 2123 | `kAuctionAboutShownPref`, `kBidPlacedToastDuration` (5s), `kSwitchPreviewCoverInterval` (3s), `kMaxShownBid` (30k), `kShowTopPlaces` (3), `BidType` FSM (Setting/Winning/Loosing) | `views/boxes/star_gift_auction_box.rs` |
-| 7 | `Telegram/SourceFiles/boxes/star_gift_resale_box.h` | 55 | `ShowResaleGiftBoughtToast`, `ShowStarGiftResale`, `AddResaleGiftsList` declarations | `views/boxes/star_gift_resale_box.rs` |
-| 8 | `Telegram/SourceFiles/boxes/star_gift_resale_box.cpp` | 842 | `kFiltersCount` (4), `kResaleBoughtToastDuration` (4s), `ResaleGiftsSort` (Date, Price, Number), resale filter bar & commission calculations | `views/boxes/star_gift_resale_box.rs` |
-| 9 | `Telegram/SourceFiles/boxes/star_gift_craft_box.h` | 51 | `ShowGiftCraftInfoBox`, `ShowTestGiftCraftBox`, `ShowCraftLaterError`, `ShowCraftAddressError` | `views/boxes/star_gift_craft_box.rs` |
-| 10 | `Telegram/SourceFiles/boxes/star_gift_craft_box.cpp` | 1770 | `CraftBackdrops` (5 color schemes), `ForgeBgOverlay`, `ForgeFailOverlay`, 4-corner gift slot assembly, success permille calculation | `views/boxes/star_gift_craft_box.rs` |
-| 11 | `Telegram/SourceFiles/boxes/star_gift_cover_box.h` | 147 | `UniqueGiftCoverArgs`, `UniqueGiftCoverWidget`, `CraftContext`, backdrop/pattern/model paint pipeline | `views/boxes/star_gift_cover_box.rs` |
-| 12 | `Telegram/SourceFiles/boxes/star_gift_cover_box.cpp` | 1774 | `kCrossfadeDuration` (400ms), `kGradientButtonBgOpacity` (0.6), `kFadedActionOpacity` (0.5), `kSpinnerBackdrops` (6), `kBackdropSpinDuration` (300ms), `kPatternSpinDuration` (600ms) | `views/boxes/star_gift_cover_box.rs` |
-| 13 | `Telegram/SourceFiles/boxes/star_gift_craft_animation.h` | 224 | `CraftState`, `CraftDoneAnimation`, `CraftFailAnimation`, `CraftAnimationState`, `StartCraftAnimation` | `views/boxes/star_gift_craft_animation.rs` |
-| 14 | `Telegram/SourceFiles/boxes/star_gift_craft_animation.cpp` | 1996 | `kFrameDuration` (16.6ms), `kFlightDuration` (400ms), `kLoadingFadeInDuration` (150ms), `kSuccessExpandDuration` (400ms), `FormatPercent` permille formatting | `views/boxes/star_gift_craft_animation.rs` |
-| 15 | `Telegram/SourceFiles/boxes/transfer_gift_box.h` | 98 | `ShowTransferToBox`, `ShowTransferGiftBox`, `ShowGiftSaleAcceptBox`, `ShowBuyResaleGiftBox`, theme transfer | `views/boxes/transfer_gift_box.rs` |
-| 16 | `Telegram/SourceFiles/boxes/transfer_gift_box.cpp` | 2091 | `kPlateGroupsPerLine` (4), `kMovedToWalletToastDuration` (5s), `kTmpPasswordPeriod` (600s), `kPasswordStateTimeout` (10s), `kGiftMoveKeepOnProfilePref`, 2FA cloud password auth | `views/boxes/transfer_gift_box.rs` |
-| 17 | `Telegram/SourceFiles/boxes/sticker_set_box.h` | 95 | `StickerPremiumMark`, `StickerSetBox`, `Error::NotFound`, sticker preview and pack action slots | `views/boxes/sticker_set_box.rs` |
-| 18 | `Telegram/SourceFiles/boxes/sticker_set_box.cpp` | 2916 | `kStickersPerRow` (5), `kEmojiPerRow` (8), `kMinRepaintDelay` (33ms), `kGrayLockOpacity` (0.3), `kStickerMoveDuration` (200ms), install status FSM, sticker set link sharing | `views/boxes/sticker_set_box.rs` |
-| 19 | `Telegram/SourceFiles/boxes/stickers_box.h` | 165 | `StickersBox::Section` (Installed, Featured, Archived, Attached, Masks), multi-tab layout, reorder order ref | `views/boxes/stickers_box.rs` |
-| 20 | `Telegram/SourceFiles/boxes/stickers_box.cpp` | 2901 | `kArchivedLimitFirstRequest` (10), `kArchivedLimitPerPage` (30), `kHandleMegagroupSetAddressChangeTimeout` (1s), tab slider, unread badge, archive pagination | `views/boxes/stickers_box.rs` |
-| 21 | `Telegram/SourceFiles/boxes/stickers_box.style` | 25 | `contactsNameStyle`, `groupStickersRemove`, `groupStickersField` (32px), `groupStickersSubTitleHeight` (48px) | `views/boxes/stickers_box.rs` |
-| 22 | `Telegram/SourceFiles/boxes/sticker_creator_box.h` | 48 | `OpenCreateStickerFlow`, `OpenCreateEmojiFlow`, `AdaptStickerToEmoji`, `AdaptGifToSet` | `views/boxes/sticker_creator_box.rs` |
-| 23 | `Telegram/SourceFiles/boxes/sticker_creator_box.cpp` | 914 | `kStickerSide` (512), `kPreviewSide` (256), `kWebpQuality` (95), `kMaxEmojis` (7), `kVideoStickerMaxDuration` (3s), `kVideoStickerMinDuration` (200ms), `kVideoStickerFps` (30) | `views/boxes/sticker_creator_box.rs` |
-| 24 | `Telegram/SourceFiles/boxes/language_box.h` | 58 | `LanguageBox`, `Rows`, `setupTop`, `LanguageId` highlighters and translate toggles | `views/boxes/language_box.rs` |
-| 25 | `Telegram/SourceFiles/boxes/language_box.cpp` | 1737 | Language list filtration, official vs cloud packs, `Lang::CurrentCloudManager().switchToLanguage` flow, translation settings toggles | `views/boxes/language_box.rs` |
-| 26 | `Telegram/SourceFiles/ui/boxes/choose_language_box.h` | 23 | `ChooseLanguageBox` declaration for translation target language picker | `views/boxes/language_box.rs` |
-| 27 | `Telegram/SourceFiles/ui/boxes/choose_language_box.cpp` | 384 | `kLanguageNamePrefix`, `kTranslateToPrefix`, standard ISO language code lists, search filtering | `views/boxes/language_box.rs` |
-| 28 | `Telegram/SourceFiles/boxes/reactions_settings_box.h` | 43 | `AddReactionAnimatedIcon`, `AddReactionCustomIcon`, `ReactionsSettingsBox` | `views/boxes/reactions_settings_box.rs` |
-| 29 | `Telegram/SourceFiles/boxes/reactions_settings_box.cpp` | 996 | `kCenterSizeMultiplier` (1.6), `kMaxLandingWait` (3s), quick reaction strip selection, custom reaction picker | `views/boxes/reactions_settings_box.rs` |
-| 30 | `Telegram/SourceFiles/boxes/choose_filter_box.h` | 73 | `ChooseFilterValidator`, `LimitData`, `FillChooseFilterMenu`, `SetupFilterDragAndDrop` | `views/boxes/choose_filter_box.rs` |
-| 31 | `Telegram/SourceFiles/boxes/choose_filter_box.cpp` | 623 | `kScale` (0.75), filter validator rules, community chat limits, folder drag & drop reordering | `views/boxes/choose_filter_box.rs` |
-| 32 | `Telegram/SourceFiles/boxes/filters/edit_filter_box.h` | 32 | `EditFilterBox`, `EditExistingFilter` entry points | `views/boxes/filters/edit_filter_box.rs` |
-| 33 | `Telegram/SourceFiles/boxes/filters/edit_filter_box.cpp` | 1179 | `kMaxFilterTitleLength` (12), filter name input, icon picker panel, included/excluded list actions | `views/boxes/filters/edit_filter_box.rs` |
-| 34 | `Telegram/SourceFiles/boxes/filters/edit_filter_chats_list.h` | 90 | `EditFilterChatsListController`, `FilterChatsTypeName`, `PaintFilterChatsTypeIcon` | `views/boxes/filters/edit_filter_chats_list.rs` |
-| 35 | `Telegram/SourceFiles/boxes/filters/edit_filter_chats_list.cpp` | 575 | `kAllTypes` (10 filter flags: NewChats, ExistingChats, Contacts, NonContacts, Groups, Channels, Bots, NoMuted, NoRead, NoArchived) | `views/boxes/filters/edit_filter_chats_list.rs` |
-| 36 | `Telegram/SourceFiles/boxes/filters/edit_filter_chats_preview.h` | 65 | `FilterChatsPreview`, `FlagButton`, `PeerButton`, dynamic height calculation | `views/boxes/filters/edit_filter_chats_preview.rs` |
-| 37 | `Telegram/SourceFiles/boxes/filters/edit_filter_chats_preview.cpp` | 212 | Removable chips for included/excluded filter categories and individual peers with inline delete buttons | `views/boxes/filters/edit_filter_chats_preview.rs` |
-| 38 | `Telegram/SourceFiles/boxes/filters/edit_filter_links.h` | 64 | `CollectFilterLinkChats`, `GoodForExportFilterLink`, `ExportFilterLink`, `ShowLinkBox` | `views/boxes/filters/edit_filter_links.rs` |
-| 39 | `Telegram/SourceFiles/boxes/filters/edit_filter_links.cpp` | 1212 | `kMaxLinkTitleLength` (32), shareable folder link generation, included chats toggle list, QR export | `views/boxes/filters/edit_filter_links.rs` |
-| 40 | `Telegram/SourceFiles/boxes/background_box.h` | 51 | `BackgroundBox`, `chosen`, `resetForPeer`, `chooseFromFile` | `views/boxes/background_box.rs` |
-| 41 | `Telegram/SourceFiles/boxes/background_box.cpp` | 861 | `kBackgroundsInRow` (3), default patterns, solid color presets, wallpaper selection callbacks | `views/boxes/background_box.rs` |
-| 42 | `Telegram/SourceFiles/boxes/background_preview_box.h` | 150 | `BackgroundPreviewBox`, `BackgroundPreviewArgs`, `applyForPeer`, `createDimmingSlider` | `views/boxes/background_preview_box.rs` |
-| 43 | `Telegram/SourceFiles/boxes/background_preview_box.cpp` | 1174 | `kMaxWallPaperSlugLength` (255), background blur filter, continuous dimming slider (0-100%), mock message preview | `views/boxes/background_preview_box.rs` |
-| 44 | `Telegram/SourceFiles/boxes/background_preview_box.style` | 57 | `backgroundCheckbox`, `backgroundCheck`, `backgroundConfirm` (44px), `backgroundConfirmCancel` | `views/boxes/background_preview_box.rs` |
+| 1 | `Fabushi/SourceFiles/boxes/star_gift_box.h` | 234 | `StarGiftUpgradeArgs`, `GiftsDescriptor`, `GiftsListMode`, `SendGiftBox`, `ShowStarGiftBox` declarations | `views/boxes/star_gift_box.rs` |
+| 2 | `Fabushi/SourceFiles/boxes/star_gift_box.cpp` | 5376 | `kPriceTabAll` (0), `kPriceTabMy` (-1), `kPriceTabCollectibles` (-2), `kSentToastDuration` (3s), `kSwitchUpgradeCoverInterval` (3s), `kUpgradeDoneToastDuration` (4s), `kResellPriceCacheLifetime` (60s), pricing tiers, TON conversion, recipient selection | `views/boxes/star_gift_box.rs` |
+| 3 | `Fabushi/SourceFiles/boxes/star_gift_preview_box.h` | 33 | `StarGiftPreviewBox`, `UniqueGiftAttributes`, `GiftAttributeIdType` declarations | `views/boxes/star_gift_preview_box.rs` |
+| 4 | `Fabushi/SourceFiles/boxes/star_gift_preview_box.cpp` | 1605 | `kSwitchTimeout` (3s), `kGiftsPerRow` (3), `AttributeDescriptor`, `AttributeDelegate`, model/pattern/backdrop layer renderers | `views/boxes/star_gift_preview_box.rs` |
+| 5 | `Fabushi/SourceFiles/boxes/star_gift_auction_box.h` | 83 | `ShowStarGiftAuction`, `AuctionBidBoxArgs`, `AuctionButtonCountdownType`, `ActiveAuctionsTitle` | `views/boxes/star_gift_auction_box.rs` |
+| 6 | `Fabushi/SourceFiles/boxes/star_gift_auction_box.cpp` | 2123 | `kAuctionAboutShownPref`, `kBidPlacedToastDuration` (5s), `kSwitchPreviewCoverInterval` (3s), `kMaxShownBid` (30k), `kShowTopPlaces` (3), `BidType` FSM (Setting/Winning/Loosing) | `views/boxes/star_gift_auction_box.rs` |
+| 7 | `Fabushi/SourceFiles/boxes/star_gift_resale_box.h` | 55 | `ShowResaleGiftBoughtToast`, `ShowStarGiftResale`, `AddResaleGiftsList` declarations | `views/boxes/star_gift_resale_box.rs` |
+| 8 | `Fabushi/SourceFiles/boxes/star_gift_resale_box.cpp` | 842 | `kFiltersCount` (4), `kResaleBoughtToastDuration` (4s), `ResaleGiftsSort` (Date, Price, Number), resale filter bar & commission calculations | `views/boxes/star_gift_resale_box.rs` |
+| 9 | `Fabushi/SourceFiles/boxes/star_gift_craft_box.h` | 51 | `ShowGiftCraftInfoBox`, `ShowTestGiftCraftBox`, `ShowCraftLaterError`, `ShowCraftAddressError` | `views/boxes/star_gift_craft_box.rs` |
+| 10 | `Fabushi/SourceFiles/boxes/star_gift_craft_box.cpp` | 1770 | `CraftBackdrops` (5 color schemes), `ForgeBgOverlay`, `ForgeFailOverlay`, 4-corner gift slot assembly, success permille calculation | `views/boxes/star_gift_craft_box.rs` |
+| 11 | `Fabushi/SourceFiles/boxes/star_gift_cover_box.h` | 147 | `UniqueGiftCoverArgs`, `UniqueGiftCoverWidget`, `CraftContext`, backdrop/pattern/model paint pipeline | `views/boxes/star_gift_cover_box.rs` |
+| 12 | `Fabushi/SourceFiles/boxes/star_gift_cover_box.cpp` | 1774 | `kCrossfadeDuration` (400ms), `kGradientButtonBgOpacity` (0.6), `kFadedActionOpacity` (0.5), `kSpinnerBackdrops` (6), `kBackdropSpinDuration` (300ms), `kPatternSpinDuration` (600ms) | `views/boxes/star_gift_cover_box.rs` |
+| 13 | `Fabushi/SourceFiles/boxes/star_gift_craft_animation.h` | 224 | `CraftState`, `CraftDoneAnimation`, `CraftFailAnimation`, `CraftAnimationState`, `StartCraftAnimation` | `views/boxes/star_gift_craft_animation.rs` |
+| 14 | `Fabushi/SourceFiles/boxes/star_gift_craft_animation.cpp` | 1996 | `kFrameDuration` (16.6ms), `kFlightDuration` (400ms), `kLoadingFadeInDuration` (150ms), `kSuccessExpandDuration` (400ms), `FormatPercent` permille formatting | `views/boxes/star_gift_craft_animation.rs` |
+| 15 | `Fabushi/SourceFiles/boxes/transfer_gift_box.h` | 98 | `ShowTransferToBox`, `ShowTransferGiftBox`, `ShowGiftSaleAcceptBox`, `ShowBuyResaleGiftBox`, theme transfer | `views/boxes/transfer_gift_box.rs` |
+| 16 | `Fabushi/SourceFiles/boxes/transfer_gift_box.cpp` | 2091 | `kPlateGroupsPerLine` (4), `kMovedToWalletToastDuration` (5s), `kTmpPasswordPeriod` (600s), `kPasswordStateTimeout` (10s), `kGiftMoveKeepOnProfilePref`, 2FA cloud password auth | `views/boxes/transfer_gift_box.rs` |
+| 17 | `Fabushi/SourceFiles/boxes/sticker_set_box.h` | 95 | `StickerPremiumMark`, `StickerSetBox`, `Error::NotFound`, sticker preview and pack action slots | `views/boxes/sticker_set_box.rs` |
+| 18 | `Fabushi/SourceFiles/boxes/sticker_set_box.cpp` | 2916 | `kStickersPerRow` (5), `kEmojiPerRow` (8), `kMinRepaintDelay` (33ms), `kGrayLockOpacity` (0.3), `kStickerMoveDuration` (200ms), install status FSM, sticker set link sharing | `views/boxes/sticker_set_box.rs` |
+| 19 | `Fabushi/SourceFiles/boxes/stickers_box.h` | 165 | `StickersBox::Section` (Installed, Featured, Archived, Attached, Masks), multi-tab layout, reorder order ref | `views/boxes/stickers_box.rs` |
+| 20 | `Fabushi/SourceFiles/boxes/stickers_box.cpp` | 2901 | `kArchivedLimitFirstRequest` (10), `kArchivedLimitPerPage` (30), `kHandleMegagroupSetAddressChangeTimeout` (1s), tab slider, unread badge, archive pagination | `views/boxes/stickers_box.rs` |
+| 21 | `Fabushi/SourceFiles/boxes/stickers_box.style` | 25 | `contactsNameStyle`, `groupStickersRemove`, `groupStickersField` (32px), `groupStickersSubTitleHeight` (48px) | `views/boxes/stickers_box.rs` |
+| 22 | `Fabushi/SourceFiles/boxes/sticker_creator_box.h` | 48 | `OpenCreateStickerFlow`, `OpenCreateEmojiFlow`, `AdaptStickerToEmoji`, `AdaptGifToSet` | `views/boxes/sticker_creator_box.rs` |
+| 23 | `Fabushi/SourceFiles/boxes/sticker_creator_box.cpp` | 914 | `kStickerSide` (512), `kPreviewSide` (256), `kWebpQuality` (95), `kMaxEmojis` (7), `kVideoStickerMaxDuration` (3s), `kVideoStickerMinDuration` (200ms), `kVideoStickerFps` (30) | `views/boxes/sticker_creator_box.rs` |
+| 24 | `Fabushi/SourceFiles/boxes/language_box.h` | 58 | `LanguageBox`, `Rows`, `setupTop`, `LanguageId` highlighters and translate toggles | `views/boxes/language_box.rs` |
+| 25 | `Fabushi/SourceFiles/boxes/language_box.cpp` | 1737 | Language list filtration, official vs cloud packs, `Lang::CurrentCloudManager().switchToLanguage` flow, translation settings toggles | `views/boxes/language_box.rs` |
+| 26 | `Fabushi/SourceFiles/ui/boxes/choose_language_box.h` | 23 | `ChooseLanguageBox` declaration for translation target language picker | `views/boxes/language_box.rs` |
+| 27 | `Fabushi/SourceFiles/ui/boxes/choose_language_box.cpp` | 384 | `kLanguageNamePrefix`, `kTranslateToPrefix`, standard ISO language code lists, search filtering | `views/boxes/language_box.rs` |
+| 28 | `Fabushi/SourceFiles/boxes/reactions_settings_box.h` | 43 | `AddReactionAnimatedIcon`, `AddReactionCustomIcon`, `ReactionsSettingsBox` | `views/boxes/reactions_settings_box.rs` |
+| 29 | `Fabushi/SourceFiles/boxes/reactions_settings_box.cpp` | 996 | `kCenterSizeMultiplier` (1.6), `kMaxLandingWait` (3s), quick reaction strip selection, custom reaction picker | `views/boxes/reactions_settings_box.rs` |
+| 30 | `Fabushi/SourceFiles/boxes/choose_filter_box.h` | 73 | `ChooseFilterValidator`, `LimitData`, `FillChooseFilterMenu`, `SetupFilterDragAndDrop` | `views/boxes/choose_filter_box.rs` |
+| 31 | `Fabushi/SourceFiles/boxes/choose_filter_box.cpp` | 623 | `kScale` (0.75), filter validator rules, community chat limits, folder drag & drop reordering | `views/boxes/choose_filter_box.rs` |
+| 32 | `Fabushi/SourceFiles/boxes/filters/edit_filter_box.h` | 32 | `EditFilterBox`, `EditExistingFilter` entry points | `views/boxes/filters/edit_filter_box.rs` |
+| 33 | `Fabushi/SourceFiles/boxes/filters/edit_filter_box.cpp` | 1179 | `kMaxFilterTitleLength` (12), filter name input, icon picker panel, included/excluded list actions | `views/boxes/filters/edit_filter_box.rs` |
+| 34 | `Fabushi/SourceFiles/boxes/filters/edit_filter_chats_list.h` | 90 | `EditFilterChatsListController`, `FilterChatsTypeName`, `PaintFilterChatsTypeIcon` | `views/boxes/filters/edit_filter_chats_list.rs` |
+| 35 | `Fabushi/SourceFiles/boxes/filters/edit_filter_chats_list.cpp` | 575 | `kAllTypes` (10 filter flags: NewChats, ExistingChats, Contacts, NonContacts, Groups, Channels, Bots, NoMuted, NoRead, NoArchived) | `views/boxes/filters/edit_filter_chats_list.rs` |
+| 36 | `Fabushi/SourceFiles/boxes/filters/edit_filter_chats_preview.h` | 65 | `FilterChatsPreview`, `FlagButton`, `PeerButton`, dynamic height calculation | `views/boxes/filters/edit_filter_chats_preview.rs` |
+| 37 | `Fabushi/SourceFiles/boxes/filters/edit_filter_chats_preview.cpp` | 212 | Removable chips for included/excluded filter categories and individual peers with inline delete buttons | `views/boxes/filters/edit_filter_chats_preview.rs` |
+| 38 | `Fabushi/SourceFiles/boxes/filters/edit_filter_links.h` | 64 | `CollectFilterLinkChats`, `GoodForExportFilterLink`, `ExportFilterLink`, `ShowLinkBox` | `views/boxes/filters/edit_filter_links.rs` |
+| 39 | `Fabushi/SourceFiles/boxes/filters/edit_filter_links.cpp` | 1212 | `kMaxLinkTitleLength` (32), shareable folder link generation, included chats toggle list, QR export | `views/boxes/filters/edit_filter_links.rs` |
+| 40 | `Fabushi/SourceFiles/boxes/background_box.h` | 51 | `BackgroundBox`, `chosen`, `resetForPeer`, `chooseFromFile` | `views/boxes/background_box.rs` |
+| 41 | `Fabushi/SourceFiles/boxes/background_box.cpp` | 861 | `kBackgroundsInRow` (3), default patterns, solid color presets, wallpaper selection callbacks | `views/boxes/background_box.rs` |
+| 42 | `Fabushi/SourceFiles/boxes/background_preview_box.h` | 150 | `BackgroundPreviewBox`, `BackgroundPreviewArgs`, `applyForPeer`, `createDimmingSlider` | `views/boxes/background_preview_box.rs` |
+| 43 | `Fabushi/SourceFiles/boxes/background_preview_box.cpp` | 1174 | `kMaxWallPaperSlugLength` (255), background blur filter, continuous dimming slider (0-100%), mock message preview | `views/boxes/background_preview_box.rs` |
+| 44 | `Fabushi/SourceFiles/boxes/background_preview_box.style` | 57 | `backgroundCheckbox`, `backgroundCheck`, `backgroundConfirm` (44px), `backgroundConfirmCancel` | `views/boxes/background_preview_box.rs` |
 
 ---
 
@@ -77,7 +77,7 @@ Every file assigned in the ledger and upstream repository has been completely in
 - `transfer_gift_box.cpp:L78-L83`, `L210-L320`
 
 ### 3.2 Pricing Tiers, Currency Conversions & Resale Commission
-In upstream Telegram, star gifts can be purchased with Telegram Stars (`CreditsAmount`).
+In upstream Fabushi, star gifts can be purchased with Fabushi Stars (`CreditsAmount`).
 - **Standard Stars Pricing Tiers**: 15, 25, 50, 100, 250, 500, 1,000, 2,500, 5,000, 10,000 Stars.
 - **TON Conversion Formula**: `StarsFromTon` and `TonFromStars` convert between nanoTON (10^9) and Stars using dynamic server conversion rates (default: ~50 Stars per TON, or `ton_nanos = stars * 20_000_000`).
 - **Resale Commission Split**: Upstream enforces a platform commission of 20% on secondary market resale of unique gifts:
@@ -110,7 +110,7 @@ In `star_gift_craft_box.cpp:L66-L100` and `star_gift_craft_animation.cpp:L47-L60
 
 ### 3.5 Unique Gift Transfer & 2FA Security
 In `transfer_gift_box.cpp:L78-L83`:
-- Destination: either internal Telegram recipient or external TON Blockchain wallet address.
+- Destination: either internal Fabushi recipient or external TON Blockchain wallet address.
 - Transfer lock time: newly minted/transferred gifts have cooldown lock (`ShowTransferGiftLater`).
 - Security: requires 2FA cloud password authorization check (`kTmpPasswordPeriod = 600s`, `kPasswordStateTimeout = 10000ms`).
 - Profile badge: `kGiftMoveKeepOnProfilePref = "gift_move_keep_on_profile"`.
@@ -197,7 +197,7 @@ In `edit_filter_chats_list.cpp:L33-L44`:
 4. `NonContacts`: 1-on-1 private chats with strangers.
 5. `Groups`: Basic groups and supergroups.
 6. `Channels`: Broadcast channels.
-7. `Bots`: Telegram bots.
+7. `Bots`: Fabushi bots.
 8. `NoMuted`: Exclude muted / silenced notifications.
 9. `NoRead`: Exclude read / marked-as-read dialogs.
 10. `NoArchived`: Exclude archived chat items.
@@ -205,7 +205,7 @@ In `edit_filter_chats_list.cpp:L33-L44`:
 ### 6.3 Chat Filter Metrics & Limits
 - Title length: `kMaxFilterTitleLength = 12` characters.
 - Folder link name length: `kMaxLinkTitleLength = 32` characters.
-- Icon grid: standard Telegram folder icons (Cat, Crown, Star, Book, Game, Music, Work, Private, etc.) with `kScale = 0.75` scaled render cache.
+- Icon grid: standard Fabushi folder icons (Cat, Crown, Star, Book, Game, Music, Work, Private, etc.) with `kScale = 0.75` scaled render cache.
 - Premium limit: standard users up to 10 folders (100 chats each), Premium users up to 30 folders (200 chats each).
 
 ---
@@ -234,7 +234,7 @@ In `edit_filter_chats_list.cpp:L33-L44`:
 
 ## 8. Verification Strategy & Subsystem Test Matrix
 
-The test suite in `crates/gpui_telegram_desktop/tests/boxes_media_gifts_subsystem_tests.rs` validates all 18 box components across their domain invariants:
+The test suite in `crates/fabushi_desktop/tests/boxes_media_gifts_subsystem_tests.rs` validates all 18 box components across their domain invariants:
 1. `test_star_gift_pricing_and_resale_commission`: validates stars tiers, 80/20 resale split, and nanoTON conversion.
 2. `test_star_gift_auction_state_machine`: validates `BidType` transitions, top 3 place awards, and countdown timing.
 3. `test_star_gift_craft_permille_and_animation_timing`: validates 4-slot permille summing, format rounding, and 60 FPS frame durations.

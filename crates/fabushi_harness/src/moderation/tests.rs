@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use gpui_telegram_proto::{
+use fabushi_proto::{
     ContentVisibility, ModerationContentDomain, ModerationOutcomeStatus, ModerationViolationDto,
     ReportReasonCategory,
 };

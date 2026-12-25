@@ -1,6 +1,6 @@
 //! Fabushi Community E2E — Starter Dataset & Identity Trust Scoring.
 
-use gpui_telegram_community::{build_starter_dataset, compute_trust_score, extract_entities};
+use fabushi_community::{build_starter_dataset, compute_trust_score, extract_entities};
 
 #[test]
 fn community_starter_dataset_and_entity_extraction_smoke() {

@@ -8,7 +8,7 @@
 //! - Moment (`动态专用 AI 审核员`)
 //! - CommunityPost (`推文/社区帖专用 AI 审核员`)
 
-use gpui_telegram_proto::ModerationContentDomain;
+use fabushi_proto::ModerationContentDomain;
 
 use super::rubrics_core::DomainRubricSpec;
 

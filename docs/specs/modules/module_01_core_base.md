@@ -2,10 +2,10 @@
 
 ## 1. Module Overview & Architectural Objectives
 
-Module 01 (`core & base`) forms the foundational layer of the Telegram Desktop Rust/GPUI rewrite. In the upstream C++ implementation (`Telegram/SourceFiles/core/` and related `_other/` files), this subsystem is responsible for process bootstrapping, environment sandboxing, application lifecycle coordination, cross-window management, persistent user settings, cryptographic password hashing (SRP-6A), proxy management and automatic rotation, shortcut dispatch, deadlock health monitoring, and crash reporting.
+Module 01 (`core & base`) forms the foundational layer of the Fabushi Desktop Rust/GPUI rewrite. In the upstream C++ implementation (`Fabushi/SourceFiles/core/` and related `_other/` files), this subsystem is responsible for process bootstrapping, environment sandboxing, application lifecycle coordination, cross-window management, persistent user settings, cryptographic password hashing (SRP-6A), proxy management and automatic rotation, shortcut dispatch, deadlock health monitoring, and crash reporting.
 
-In this Rust/GPUI architecture, `gpui_telegram_core` re-implements these core primitives without C++ legacy bloat or fake placeholder stubs. It links directly with existing workspace components:
-- `fabushi-messaging-core`: Telegram domain types, TDRP projections, and engine actors.
+In this Rust/GPUI architecture, `fabushi_core` re-implements these core primitives without C++ legacy bloat or fake placeholder stubs. It links directly with existing workspace components:
+- `fabushi-messaging-core`: Fabushi domain types, TDRP projections, and engine actors.
 - `mahayana-node-agent-coordinator`: TDRP coordinators, passkeys, and cloud settings.
 - `mahayana-host-runtime`: Task runners, approval gates, and ACP executor engines.
 
@@ -15,34 +15,34 @@ In this Rust/GPUI architecture, `gpui_telegram_core` re-implements these core pr
 
 | Upstream C++ Source | Upstream C++ Classes / Types | Target Rust File | Target Rust Symbol | Subsystem / Responsibility |
 |---|---|---|---|---|
-| `core/application.h`, `application.cpp` | `Core::Application`, `LaunchState`, `QuitReason`, `ProxyChange` | `crates/gpui_telegram_core/src/core/application.rs` | `Application` | Central runtime singleton, window lifecycle, session orchestration |
-| `core/core_settings.h`, `core_settings.cpp` | `Core::Settings`, `WindowPosition`, `WindowTitleContent`, `RecentEmoji` | `crates/gpui_telegram_core/src/core/core_settings.rs` | `CoreSettings` | Global configuration state, window positions, volume, auto-lock |
-| `core/core_settings_proxy.h`, `core_settings_proxy.cpp` | `Core::SettingsProxy`, `ProxyData` | `crates/gpui_telegram_core/src/core/core_settings_proxy.rs` | `CoreSettingsProxy` | Proxy list, active proxy selection, IPv6, proxy rotation settings |
-| `core/launcher.h`, `launcher.cpp` | `Core::Launcher`, `UpdaterLaunch` | `crates/gpui_telegram_core/src/core/launcher.rs` | `Launcher` | CLI argument parser, working directory resolver, instance hash |
-| `core/sandbox.h`, `sandbox.cpp` | `Core::Sandbox`, `LocalClient`, `PostponedCall` | `crates/gpui_telegram_core/src/core/sandbox.rs` | `Sandbox` | Single-instance lockfile, event loop hook, postponed tasks |
-| `core/shortcuts.h`, `shortcuts.cpp` | `Shortcuts::Command`, `Shortcuts::Request`, `KeySequence` | `crates/gpui_telegram_core/src/core/shortcuts.rs` | `Shortcuts` | Keyboard shortcut router, command binding map, switch chat |
-| `core/version.h` | `AppId`, `AppVersion`, `AppVersionStr`, `AppBetaVersion` | `crates/gpui_telegram_core/src/core/version.rs` | `Version` | Semantic version constants, AppId, beta/alpha flags |
-| `core/update_checker.h`, `update_checker.cpp` | `Core::UpdateChecker`, `UpdateChecker::State`, `Progress` | `crates/gpui_telegram_core/src/core/update_checker.rs` | `UpdateChecker` | Background update checking FSM, download tracking, verification |
-| `core/crash_report_window.h`, `crash_report_window.cpp` | `LastCrashedWindow`, `PreLaunchWindow`, `NetworkSettingsWindow` | `crates/gpui_telegram_core/src/core/crash_report_window.rs` | `CrashReportWindow` | Crash diagnostic modal, minidump report preview, crash recovery |
-| `core/crash_reports.h`, `crash_reports.cpp` | `CrashReports::Status`, `StartResult`, `SetAnnotation` | `crates/gpui_telegram_core/src/core/crash_reports.rs` | `CrashReports` | Crash report writer, panic hook, breadcrumb annotations |
-| `core/core_screenshot_protection.h` | `Core::ScreenshotProtection`, `Reason`, `Applied` | `crates/gpui_telegram_core/src/core/core_screenshot_protection.rs` | `CoreScreenshotProtection` | OS-level window display affinity, DRM screenshot guard |
-| `core/core_cloud_password.h`, `core_cloud_password.cpp` | `CloudPasswordAlgoModPow`, `CloudPasswordCheckRequest`, SRP-6A | `crates/gpui_telegram_core/src/core/core_cloud_password.rs` | `CoreCloudPassword` | 2FA Cloud Password SRP-6A calculation and verification |
-| `core/deadlock_detector.h` | `DeadlockDetector::Pinger`, `PingThread` | `crates/gpui_telegram_core/src/core/deadlock_detector.rs` | `DeadlockDetector` | Heartbeat watchdog timer, hang detection (60s tick, 30s timeout) |
-| `core/external_control.h`, `external_control.cpp` | `Core::HandleExternalControl`, JSON automation IPC | `crates/gpui_telegram_core/src/core/external_control.rs` | `ExternalControl` | Local IPC command router, window activation, automation queries |
-| `config.h` | `ApiId`, `ApiHash`, `MaxSelectedItems`, `AutoSearchTimeout` | `crates/gpui_telegram_core/src/core/config.rs` | `Config` | Telegram API credentials, UI limits, timeout constants |
-| `core/changelogs.h`, `changelogs.cpp` | `Core::Changelogs`, `FormatVersionDisplay` | `crates/gpui_telegram_core/src/core/changelogs.rs` | `Changelogs` | Local & cloud release changelogs fetcher and formatter |
-| `apiwrap.h`, `apiwrap.cpp` | `ApiWrap`, subsystem manager interfaces | `crates/gpui_telegram_core/src/core/apiwrap.rs` | `Apiwrap` | High-level API dispatcher coordinating updates, auth, privacy |
-| `logs.h` | `Logs::start`, `writeMain`, `writeDebug`, `writeMtp` | `crates/gpui_telegram_core/src/core/logs.rs` | `Logs` | Structured rotating file logger, MTP packet logger |
-| `_other/packer.h`, `packer.cpp` | `Updates::MakeUpdateVersion`, `Updates::VerifyUpdate` | `crates/gpui_telegram_core/src/core/packer.rs` | `Packer` | Binary update package builder, LZMA compression, manifest sign |
-| `stdafx.h` | Global shared headers, core re-exports | `crates/gpui_telegram_core/src/core/stdafx.rs` | `Stdafx` | Common prelude re-exports for core data structures |
-| `core/utils.h`, `utils.cpp` | `HashMd5`, `hashSha256`, `translitRusEng`, `rowscount` | `crates/gpui_telegram_core/src/core/utils.rs` | `Utils` | Cryptographic digests, string transliteration, math utils |
-| `core/websocket_client.h`, `websocket_client.cpp` | `Core::WebSocketClient`, RFC 6455 frame parser | `crates/gpui_telegram_core/src/core/websocket_client.rs` | `WebsocketClient` | Async WebSocket client over TLS, frame masking, ping/pong |
-| `_other/zxcvbn_translit.cpp` | `Ui::TransliterateCyrillic`, `DecodeUtf8` | `crates/gpui_telegram_core/src/core/zxcvbn_translit.rs` | `ZxcvbnTranslit` | Cyrillic-to-Latin transliteration table for password entropy |
-| `core/current_geo_location.h` | `Core::GeoLocation`, `GeoAddress`, `GeoLocationAccuracy` | `crates/gpui_telegram_core/src/core/current_geo_location.rs` | `CurrentGeoLocation` | Geolocation coordinate container, reverse geocoding resolver |
-| `core/credits_amount.h` | `CreditsAmount`, `CreditsType` (Stars / Ton), nano normalization | `crates/gpui_telegram_core/src/core/credits_amount.rs` | `CreditsAmount` | Telegram Stars & TON fixed-point currency type ($10^9$ nanos) |
-| `core/proxy_rotation_manager.h` | `Core::ProxyRotationManager`, proxy probe scheduler | `crates/gpui_telegram_core/src/core/proxy_rotation_manager.rs` | `ProxyRotationManager` | Multi-proxy health checker, automatic failover selector |
-| `core/cached_webview_availability.h` | `Webview::Availability`, `Webview::Available` | `crates/gpui_telegram_core/src/core/cached_webview_availability.rs` | `CachedWebviewAvailability` | Platform webview engine availability cache (WebKit/WebView2) |
-| `core/base_integration.h`, `base_integration.cpp` | `Core::BaseIntegration`, event loop trampoline | `crates/gpui_telegram_core/src/core/base_integration.rs` | `BaseIntegration` | Core logging, crash annotation bridge, and event dispatch |
+| `core/application.h`, `application.cpp` | `Core::Application`, `LaunchState`, `QuitReason`, `ProxyChange` | `crates/fabushi_core/src/core/application.rs` | `Application` | Central runtime singleton, window lifecycle, session orchestration |
+| `core/core_settings.h`, `core_settings.cpp` | `Core::Settings`, `WindowPosition`, `WindowTitleContent`, `RecentEmoji` | `crates/fabushi_core/src/core/core_settings.rs` | `CoreSettings` | Global configuration state, window positions, volume, auto-lock |
+| `core/core_settings_proxy.h`, `core_settings_proxy.cpp` | `Core::SettingsProxy`, `ProxyData` | `crates/fabushi_core/src/core/core_settings_proxy.rs` | `CoreSettingsProxy` | Proxy list, active proxy selection, IPv6, proxy rotation settings |
+| `core/launcher.h`, `launcher.cpp` | `Core::Launcher`, `UpdaterLaunch` | `crates/fabushi_core/src/core/launcher.rs` | `Launcher` | CLI argument parser, working directory resolver, instance hash |
+| `core/sandbox.h`, `sandbox.cpp` | `Core::Sandbox`, `LocalClient`, `PostponedCall` | `crates/fabushi_core/src/core/sandbox.rs` | `Sandbox` | Single-instance lockfile, event loop hook, postponed tasks |
+| `core/shortcuts.h`, `shortcuts.cpp` | `Shortcuts::Command`, `Shortcuts::Request`, `KeySequence` | `crates/fabushi_core/src/core/shortcuts.rs` | `Shortcuts` | Keyboard shortcut router, command binding map, switch chat |
+| `core/version.h` | `AppId`, `AppVersion`, `AppVersionStr`, `AppBetaVersion` | `crates/fabushi_core/src/core/version.rs` | `Version` | Semantic version constants, AppId, beta/alpha flags |
+| `core/update_checker.h`, `update_checker.cpp` | `Core::UpdateChecker`, `UpdateChecker::State`, `Progress` | `crates/fabushi_core/src/core/update_checker.rs` | `UpdateChecker` | Background update checking FSM, download tracking, verification |
+| `core/crash_report_window.h`, `crash_report_window.cpp` | `LastCrashedWindow`, `PreLaunchWindow`, `NetworkSettingsWindow` | `crates/fabushi_core/src/core/crash_report_window.rs` | `CrashReportWindow` | Crash diagnostic modal, minidump report preview, crash recovery |
+| `core/crash_reports.h`, `crash_reports.cpp` | `CrashReports::Status`, `StartResult`, `SetAnnotation` | `crates/fabushi_core/src/core/crash_reports.rs` | `CrashReports` | Crash report writer, panic hook, breadcrumb annotations |
+| `core/core_screenshot_protection.h` | `Core::ScreenshotProtection`, `Reason`, `Applied` | `crates/fabushi_core/src/core/core_screenshot_protection.rs` | `CoreScreenshotProtection` | OS-level window display affinity, DRM screenshot guard |
+| `core/core_cloud_password.h`, `core_cloud_password.cpp` | `CloudPasswordAlgoModPow`, `CloudPasswordCheckRequest`, SRP-6A | `crates/fabushi_core/src/core/core_cloud_password.rs` | `CoreCloudPassword` | 2FA Cloud Password SRP-6A calculation and verification |
+| `core/deadlock_detector.h` | `DeadlockDetector::Pinger`, `PingThread` | `crates/fabushi_core/src/core/deadlock_detector.rs` | `DeadlockDetector` | Heartbeat watchdog timer, hang detection (60s tick, 30s timeout) |
+| `core/external_control.h`, `external_control.cpp` | `Core::HandleExternalControl`, JSON automation IPC | `crates/fabushi_core/src/core/external_control.rs` | `ExternalControl` | Local IPC command router, window activation, automation queries |
+| `config.h` | `ApiId`, `ApiHash`, `MaxSelectedItems`, `AutoSearchTimeout` | `crates/fabushi_core/src/core/config.rs` | `Config` | Fabushi API credentials, UI limits, timeout constants |
+| `core/changelogs.h`, `changelogs.cpp` | `Core::Changelogs`, `FormatVersionDisplay` | `crates/fabushi_core/src/core/changelogs.rs` | `Changelogs` | Local & cloud release changelogs fetcher and formatter |
+| `apiwrap.h`, `apiwrap.cpp` | `ApiWrap`, subsystem manager interfaces | `crates/fabushi_core/src/core/apiwrap.rs` | `Apiwrap` | High-level API dispatcher coordinating updates, auth, privacy |
+| `logs.h` | `Logs::start`, `writeMain`, `writeDebug`, `writeMtp` | `crates/fabushi_core/src/core/logs.rs` | `Logs` | Structured rotating file logger, MTP packet logger |
+| `_other/packer.h`, `packer.cpp` | `Updates::MakeUpdateVersion`, `Updates::VerifyUpdate` | `crates/fabushi_core/src/core/packer.rs` | `Packer` | Binary update package builder, LZMA compression, manifest sign |
+| `stdafx.h` | Global shared headers, core re-exports | `crates/fabushi_core/src/core/stdafx.rs` | `Stdafx` | Common prelude re-exports for core data structures |
+| `core/utils.h`, `utils.cpp` | `HashMd5`, `hashSha256`, `translitRusEng`, `rowscount` | `crates/fabushi_core/src/core/utils.rs` | `Utils` | Cryptographic digests, string transliteration, math utils |
+| `core/websocket_client.h`, `websocket_client.cpp` | `Core::WebSocketClient`, RFC 6455 frame parser | `crates/fabushi_core/src/core/websocket_client.rs` | `WebsocketClient` | Async WebSocket client over TLS, frame masking, ping/pong |
+| `_other/zxcvbn_translit.cpp` | `Ui::TransliterateCyrillic`, `DecodeUtf8` | `crates/fabushi_core/src/core/zxcvbn_translit.rs` | `ZxcvbnTranslit` | Cyrillic-to-Latin transliteration table for password entropy |
+| `core/current_geo_location.h` | `Core::GeoLocation`, `GeoAddress`, `GeoLocationAccuracy` | `crates/fabushi_core/src/core/current_geo_location.rs` | `CurrentGeoLocation` | Geolocation coordinate container, reverse geocoding resolver |
+| `core/credits_amount.h` | `CreditsAmount`, `CreditsType` (Stars / Ton), nano normalization | `crates/fabushi_core/src/core/credits_amount.rs` | `CreditsAmount` | Fabushi Stars & TON fixed-point currency type ($10^9$ nanos) |
+| `core/proxy_rotation_manager.h` | `Core::ProxyRotationManager`, proxy probe scheduler | `crates/fabushi_core/src/core/proxy_rotation_manager.rs` | `ProxyRotationManager` | Multi-proxy health checker, automatic failover selector |
+| `core/cached_webview_availability.h` | `Webview::Availability`, `Webview::Available` | `crates/fabushi_core/src/core/cached_webview_availability.rs` | `CachedWebviewAvailability` | Platform webview engine availability cache (WebKit/WebView2) |
+| `core/base_integration.h`, `base_integration.cpp` | `Core::BaseIntegration`, event loop trampoline | `crates/fabushi_core/src/core/base_integration.rs` | `BaseIntegration` | Core logging, crash annotation bridge, and event dispatch |
 
 ---
 
@@ -189,7 +189,7 @@ Router Architecture:
 
 ## 8. Verification Strategy
 
-1. **Compilation**: `cargo check -p gpui_telegram_core` must pass with 0 errors.
+1. **Compilation**: `cargo check -p fabushi_core` must pass with 0 errors.
 2. **Zero Boilerplate**: 0 occurrences of Pattern A, B, C, or D boilerplate.
 3. **Symbol Parity**: All assigned symbols exported and matching expected ledger entries.
 4. **Hygiene**: `python3 scripts/clean_build_garbage.py` executed after check.
@@ -206,7 +206,7 @@ In the desktop environment, file interaction spans opening URLs, revealing files
 
 ### 9.2 Path & Filename Sanitation
 1. **Default Download Path**:
-   - Resolves via `QStandardPaths::DownloadLocation` + subfolder (`Telegram Desktop` or `Telegram Lite`).
+   - Resolves via `QStandardPaths::DownloadLocation` + subfolder (`Fabushi Desktop` or `Fabushi Lite`).
    - If sandbox restricts default download path, falls back to session temp directory.
 2. **Auto-Increment Filename Generator** (`filedialogNextFilename` / `filedialogDefaultName`):
    - Format: `<prefix>_YYYY-MM-DD_HH-mm-ss.<ext>`.
@@ -232,11 +232,11 @@ The `FileLocation` struct (`core/file_location.h`) tracks persistent media cache
 ### 10.1 Upstream Architecture
 Upstream source files: `core/mime_type.h`, `core/mime_type.cpp`.
 
-Desktop Telegram implements strict MIME classification and filename extension analysis to protect users from malicious file execution, IP leaks through embedded external resources, and incorrect rendering.
+Desktop Fabushi implements strict MIME classification and filename extension analysis to protect users from malicious file execution, IP leaks through embedded external resources, and incorrect rendering.
 
 ### 10.2 Known MIME Types & Custom Formats
 - `image/webp`: WebP images & static stickers (magic bytes check: `RIFF....WEBP`).
-- `application/x-tgsticker`: Animated Telegram Lottie stickers (`.tgs`, gzip-compressed JSON).
+- `application/x-tgsticker`: Animated Fabushi Lottie stickers (`.tgs`, gzip-compressed JSON).
 - `application/x-tgwallpattern`: Wallpaper patterns (`.tgv`).
 - `application/x-tdesktop-theme`, `application/x-tgtheme-tdesktop`: Desktop themes (`.tdesktop-theme`).
 - `application/x-tdesktop-palette`: Palette overrides (`.tdesktop-palette`).
@@ -266,7 +266,7 @@ Certain file formats can trigger outbound network requests when opened or previe
 ### 11.1 Upstream Architecture
 Upstream source files: `core/click_handler_types.h`, `core/click_handler_types.cpp`, `core/basic_click_handlers.h`, `core/bank_card_click_handler.h`, `core/phone_click_handler.h`.
 
-In GPUI Telegram, rich text elements, formatted message entities, mentions, hashtags, and interactive widgets attach `ClickHandler` instances. When clicked or activated via keyboard, the handler executes contextual actions:
+In Fabushi, rich text elements, formatted message entities, mentions, hashtags, and interactive widgets attach `ClickHandler` instances. When clicked or activated via keyboard, the handler executes contextual actions:
 
 ```
                   ┌──────────────────────┐
@@ -289,9 +289,9 @@ BotGameUrlClickHandler HashtagClickHandler    PhoneClickHandler
 
 ### 11.2 Context & Execution Semantics
 - `ClickHandlerContext`: Encapsulates message item ID (`FullMsgId`), delegate callbacks, weak session window pointer, UI show controller, bot auto-login suppression flags, and external URL confirmation overrides.
-- `UrlRequiresConfirmation`: External links prompt user with target domain inspection, except verified Telegram internal domains (`telegram.org`, `t.me`, `telesco.pe`).
+- `UrlRequiresConfirmation`: External links prompt user with target domain inspection, except verified Fabushi internal domains (`fabushi.org`, `t.me`, `telesco.pe`).
 - `BankCardClickHandler`: Formats bank card numbers with Luhn check validation, allows one-click copy with toast notification, and routes to payment forms.
-- `PhoneClickHandler`: Formats E.164 phone numbers, provides quick actions to initiate Telegram Voice Call, send message to contact, or copy phone number.
+- `PhoneClickHandler`: Formats E.164 phone numbers, provides quick actions to initiate Fabushi Voice Call, send message to contact, or copy phone number.
 - `MentionNameClickHandler`: Handles inline user mentions by user ID + access hash, routing to peer profile view without requiring a public username.
 - `TonAddressClickHandler`: Detects TON wallet raw (`0:...`) and user-friendly base64url (`EQ...` / `UQ...`) addresses, routing to wallet send flow or blockchain explorer.
 
@@ -302,7 +302,7 @@ BotGameUrlClickHandler HashtagClickHandler    PhoneClickHandler
 ### 12.1 Deep Links Architecture
 Upstream source files: `core/deep_links/deep_links_types.h`, `core/deep_links/deep_links_router.h`, `core/deep_links/deep_links_router.cpp`, `core/deep_links/deep_links_chats.cpp`, `core/deep_links/deep_links_contacts.cpp`, `core/deep_links/deep_links_new.cpp`, `core/deep_links/deep_links_settings.cpp`, `core/local_url_handlers.cpp`.
 
-Telegram deep links follow two equivalent representations:
+Fabushi deep links follow two equivalent representations:
 1. Custom URI scheme: `tg://<command>[?<params>]`
 2. HTTPS canonical redirect: `https://t.me/<command>[?<params>]`
 
@@ -332,7 +332,7 @@ The `DeepLinksRouter` normalizes and parses the command into:
 | `tg://new/channel` | `new/channel` | Opens New Channel wizard | |
 | `tg://newbot?manager=<bot>&name=<n>` | `newbot` | Opens Managed Bot creation wizard | Requires bot owner permissions |
 | `tg://socks` / `tg://proxy` | `proxy` | Opens Proxy configuration modal | `server`, `port`, `user`, `pass`, `secret` |
-| `tg://passport` | `passport` | Opens Telegram Passport credentials form | Nonce, bot_id, scope |
+| `tg://passport` | `passport` | Opens Fabushi Passport credentials form | Nonce, bot_id, scope |
 | `tg://tonconnect?v=2&id=<id>` | `tonconnect` | Intercepts TonConnect v2 wallet request | Connects to dApp via internal wallet |
 
 ---
@@ -342,7 +342,7 @@ The `DeepLinksRouter` normalizes and parses the command into:
 ### 13.1 Architecture & Security Model
 Upstream source files: `_other/updater.h`, `_other/updater_linux.cpp`, `_other/updater_osx.m`, `_other/updater_win.cpp`, `core/update_channel.h`, `core/update_keys.h`, `core/update_unpack.h`, `core/update_verify.h`.
 
-Telegram Desktop updates are packaged in a cryptographically signed binary container:
+Fabushi Desktop updates are packaged in a cryptographically signed binary container:
 ```
 ┌──────────────────────────────────────────────────────────┐
 │ Magic: "TDUP" (4 bytes)                                  │
@@ -375,14 +375,14 @@ Telegram Desktop updates are packaged in a cryptographically signed binary conta
 
 ### 13.3 Platform-Specific Updater Implementations
 - **Windows (`updater_win.rs`, `_other/updater_win.cpp`)**:
-  - Waits for parent `Telegram.exe` process to terminate using `WaitForSingleObject(processHandle, 60000)`.
-  - Replaces `Telegram.exe` and DLLs atomically via `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING)`.
+  - Waits for parent `Fabushi.exe` process to terminate using `WaitForSingleObject(processHandle, 60000)`.
+  - Replaces `Fabushi.exe` and DLLs atomically via `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING)`.
   - Relaunches main application with `-workdir` and clean startup flags.
 - **macOS (`updater_osx.rs`, `_other/updater_osx.m`)**:
   - Updates `.app` bundle via atomic folder swap.
   - Fixes file quarantine attributes (`com.apple.quarantine`) and code signature cache.
 - **Linux (`updater_linux.rs`, `_other/updater_linux.cpp`)**:
-  - Atomic rename into `~/.local/share/TelegramDesktop/` or system binary path.
+  - Atomic rename into `~/.local/share/FabushiDesktop/` or system binary path.
   - Updates desktop entry file (`telegramdesktop.desktop`) and icon resources.
 
 ---
@@ -391,7 +391,7 @@ Telegram Desktop updates are packaged in a cryptographically signed binary conta
 
 ### 14.1 System Tray & Multi-Account Menu
 Upstream source files: `tray.h`, `tray.cpp`, `tray_accounts_menu.h`, `tray_accounts_menu.cpp`, `tray_accounts_menu_dummy.cpp`.
-- `Tray`: Manages system status indicator, tray icon badge counters (unread chats count, mention badges), and tooltip formatting (`"Telegram Desktop (3)"`).
+- `Tray`: Manages system status indicator, tray icon badge counters (unread chats count, mention badges), and tooltip formatting (`"Fabushi Desktop (3)"`).
 - Context menu actions: Minimize/Restore, Toggle Mute Notifications, Settings, Multi-Account Quick Switcher, Quit.
 - `TrayAccountsMenu`: Dynamically enumerates active `Main::Account` instances, displays user avatars, handles unread counts per account, and switches active domain session on click.
 

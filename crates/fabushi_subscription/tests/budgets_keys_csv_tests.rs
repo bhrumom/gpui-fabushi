@@ -10,7 +10,7 @@ use fabushi_subscription::budgets::{
     month_window_bounds_utc, policy_matches_actor, policy_matches_model,
 };
 use fabushi_subscription::csv_export::{USAGE_CSV_HEADER, csv_escape_field, format_usage_csv};
-use gpui_telegram_proto::{
+use fabushi_proto::{
     ApiKeyAccountKind, ApiKeyPermissionLevel, ApiKeyResourceScope, BillingUsageExportRow,
     BudgetAudienceType, BudgetCoverage, BudgetPer, BudgetPolicy, BudgetScope, ScopedApiKey,
 };

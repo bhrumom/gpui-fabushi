@@ -9,7 +9,7 @@
 //! segments anchored 16pt behind the tip, click ripple, click squish, and transient key-combo
 //! chip opacity.
 
-use gpui_telegram_proto::CursorMotionStyle;
+use fabushi_proto::CursorMotionStyle;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 

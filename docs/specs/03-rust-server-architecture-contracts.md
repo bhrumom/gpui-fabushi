@@ -4,14 +4,14 @@
 **Revision**: `3.0.0` (Milestone 1, Explorer Gen 3)  
 **Date**: `2026-11-06`  
 **Status**: Authoritative Technical Specification & Server Blueprint  
-**Target Repository**: `/Users/bhrum/teamwork_projects/gpui_telegram`  
+**Target Repository**: `/Users/bhrum/teamwork_projects/fabushi`  
 **Target Path**: `docs/specs/03-rust-server-architecture-contracts.md`  
 
 ---
 
 ## 1. Executive Summary & Architectural Mandates
 
-This specification defines the complete, production-grade architecture, subsystem interfaces, database transaction models, and network protocols for the **independent, self-hosted Rust backend server (`gpui_telegram_server`)**.
+This specification defines the complete, production-grade architecture, subsystem interfaces, database transaction models, and network protocols for the **independent, self-hosted Rust backend server (`fabushi_server`)**.
 
 ### 1.1 Strict Compliance with Mandatory Architectural Directives
 1. **Full Inheritance of Existing Rust Crates (Mandate #1)**:
@@ -20,8 +20,8 @@ This specification defines the complete, production-grade architecture, subsyste
      * `source/host`: AI Turn-Taking ACP runner (`production_turn_agent_owner.rs`), Global Task Center daemon (`background_work.rs`), and MCP relay.
      * `source/node-agent-coordinator`: WebAuthn passkey authentication, remote computer CUA proxy, and TDRP endpoints.
    - Zero duplicate mock or facade code: The server orchestrates and exposes these battle-tested crates over Axum HTTP/REST, WebSockets, and WebRTC.
-2. **Telegram 1:1 Parity & Independent Deployment**:
-   - Operates completely independently on user-owned hardware without relying on external Telegram MTProto servers.
+2. **Fabushi 1:1 Parity & Independent Deployment**:
+   - Operates completely independently on user-owned hardware without relying on external Fabushi MTProto servers.
    - Provides 100% equivalent behavior for authentication, PTS sequence synchronization, real-time message fanout, chunked media streaming, and voice/video call signaling.
 3. **Source-File Ledger Governance (Mandates #2 & #4)**:
    - All server capabilities and wire protocols correspond 1:1 with upstream `tdesktop/` C++ endpoints, OpenClaw gateway contracts, and inherited Rust implementations as mapped in the Source-File Parity Ledger.
@@ -38,7 +38,7 @@ This specification defines the complete, production-grade architecture, subsyste
                WebRTC (VoIP, Video, VNC Screen)   |
                                      v
 +---------------------------------------------------------------------------------------+
-|                         gpui_telegram_server (Axum + Tokio)                           |
+|                         fabushi_server (Axum + Tokio)                           |
 |                                                                                       |
 |  +----------------------------------+     +----------------------------------------+  |
 |  | Presentation & Gateway Tier      |     | Sequence Sync Engine (PTS Model)       |  |
@@ -76,15 +76,15 @@ This specification defines the complete, production-grade architecture, subsyste
 
 ## 3. Spec 03 Source-File Equivalence Ledger (服务端源码文件对等账本)
 
-| 服务端子系统 | 上游 Telegram Desktop 源码锚点 (`tdesktop/`) | 上游 OpenClaw 源码锚点 (`openclaw/`) | 已继承的成熟 Rust 模块路径 (`fabushi-unified-design-20261105`) | 目标 GPUI 服务端实现路径 (`crates/gpui_telegram_server/`) | 核心结构体 / 契约接口 |
+| 服务端子系统 | 上游 Fabushi Desktop 源码锚点 (`tdesktop/`) | 上游 OpenClaw 源码锚点 (`openclaw/`) | 已继承的成熟 Rust 模块路径 (`fabushi-unified-design-20261105`) | 目标 GPUI 服务端实现路径 (`crates/fabushi_server/`) | 核心结构体 / 契约接口 |
 |---|---|---|---|---|---|
-| **1. Auth & Sessions (认证与会话)** | `Telegram/SourceFiles/api/api_authorizations.cpp`<br>`Telegram/SourceFiles/core/two_factor_auth.cpp`<br>`Telegram/SourceFiles/webauthn/webauthn_box.cpp`<br>`Telegram/SourceFiles/data/data_session.cpp` | `src/secrets/`<br>`src/pairing/`<br>`extensions/device-pair/` | `source/node-agent-coordinator/src/webauthn.rs`<br>`source/node-agent-coordinator/src/tdrp/settings_cloud_passkeys.rs`<br>`source/host/src/device_pairing_tokens.rs`<br>`source/host/src/device_pairing_storage.rs`<br>`native/mahayana-messaging/src/access.rs`<br>`native/mahayana-messaging/src/device.rs` | `crates/gpui_telegram_core/src/auth.rs`<br>`crates/gpui_telegram_server/src/auth/session_manager.rs`<br>`crates/gpui_telegram_server/src/auth/passkey_verifier.rs` | `SessionTokenPayload`<br>`DeviceSessionRecord`<br>`WebAuthnCredentialStore`<br>`accountScopeGeneration` |
-| **2. Sequence Sync Engine (PTS 同步引擎)** | `Telegram/SourceFiles/api/api_updates.cpp`<br>`Telegram/SourceFiles/api/api_updates.h`<br>`Telegram/SourceFiles/storage/storage_account.cpp` | `packages/gateway-protocol/`<br>`crates/openclaw-gateway-client/` | `native/mahayana-messaging/src/service_tdrp_sync.rs`<br>`native/mahayana-messaging/src/engine.rs`<br>`native/mahayana-messaging/src/service_tdrp_queries.rs` | `crates/gpui_telegram_proto/src/sync.rs`<br>`crates/gpui_telegram_server/src/sync/pts_engine.rs`<br>`crates/gpui_telegram_client/src/sync/coordinator.rs` | `SyncGetDifferenceRequest`<br>`SyncGetDifferenceResponse`<br>`UpdateEvent`<br>`PtsSequenceCounter` |
-| **3. Messaging Pipeline (消息管线与去重)** | `Telegram/SourceFiles/api/api_sending.cpp`<br>`Telegram/SourceFiles/history/history_item.cpp`<br>`Telegram/SourceFiles/data/data_forum_topic.cpp` | `src/chat/`<br>`src/auto-reply/`<br>`packages/normalization-core/` | `native/mahayana-messaging/src/message.rs`<br>`native/mahayana-messaging/src/conversation.rs`<br>`native/mahayana-messaging/src/engine_tdrp_dialogs.rs`<br>`native/mahayana-messaging/src/engine_tdrp_topics_channels.rs`<br>`source/node-agent-coordinator/src/tdrp/forum_topics.rs` | `crates/gpui_telegram_proto/src/message.rs`<br>`crates/gpui_telegram_server/src/messaging/pipeline.rs`<br>`crates/gpui_telegram_server/src/messaging/dedup.rs` | `MessageItem`<br>`MessageContent`<br>`client_nonce`<br>`TopicDescriptor`<br>`TombstoneRecord` |
-| **4. Tantivy Search Engine (全文本搜索)** | `Telegram/SourceFiles/storage/storage_databases.cpp`<br>`Telegram/SourceFiles/dialogs/dialogs_key.cpp` | `packages/memory-host-sdk/`<br>`src/memory/` | `native/mahayana-messaging/src/search.rs`<br>`source/host/src/storage/store_db.rs` | `crates/gpui_telegram_server/src/search/tantivy_indexer.rs`<br>`crates/gpui_telegram_server/src/search/query_service.rs` | `TantivySearchSchema`<br>`IndexCommand`<br>`SearchSnippetHighlight`<br>`FacetedMediaQuery` |
-| **5. Chunked Media & Streaming (分块存储与串流)** | `Telegram/SourceFiles/storage/file_upload.cpp`<br>`Telegram/SourceFiles/storage/file_download.cpp`<br>`Telegram/SourceFiles/data/data_streaming.cpp` | `packages/media-core/`<br>`src/media/` | `native/mahayana-messaging/src/blob_store.rs`<br>`native/mahayana-messaging/src/media.rs`<br>`native/mahayana-messaging/src/media_cache.rs`<br>`source/host/src/attachment_paths.rs`<br>`source/host/src/media_mime.rs` | `crates/gpui_telegram_media/src/chunked_upload.rs`<br>`crates/gpui_telegram_server/src/media/storage_service.rs`<br>`crates/gpui_telegram_server/src/media/range_stream.rs` | `ChunkUploadInit`<br>`ChunkUploadAppend`<br>`CasBlobStorage`<br>`Http206RangeResponder` |
-| **6. WebSocket Realtime Hub (实时网关与心跳)** | `Telegram/SourceFiles/mtproto/connection.cpp`<br>`Telegram/SourceFiles/mtproto/session.cpp` (替代为 Axum WS) | `src/gateway/`<br>`packages/gateway-protocol/` | `source/host/src/gateway_server.rs`<br>`source/host/src/gateway_protocol.rs`<br>`native/mahayana-messaging/src/gateway.rs` | `crates/gpui_telegram_proto/src/ws.rs`<br>`crates/gpui_telegram_server/src/ws/gateway_hub.rs`<br>`crates/gpui_telegram_server/src/ws/heartbeat.rs` | `WsClientFrame`<br>`WsServerFrame`<br>`HeartbeatPingPong`<br>`ClientSocketRegistry` |
-| **7. WebRTC Signaling & SFU (通话信令与媒体网关)** | `Telegram/SourceFiles/calls/calls_call.cpp`<br>`Telegram/SourceFiles/calls/calls_instance.cpp`<br>`Telegram/SourceFiles/calls/calls_group_call.cpp`<br>`Telegram/SourceFiles/calls/calls_controller_webrtc.cpp` | `src/talk/talk-session-controller.ts`<br>`src/meeting-bot/` | `native/mahayana-messaging/src/realtime.rs`<br>`native/mahayana-messaging/src/signaling.rs`<br>`native/mahayana-messaging/src/signaling_server.rs`<br>`source/node-agent-coordinator/src/tdrp/calls_group_calls.rs` | `crates/gpui_telegram_webrtc/src/signaling.rs`<br>`crates/gpui_telegram_server/src/webrtc/signaling_hub.rs`<br>`crates/gpui_telegram_server/src/webrtc/sfu_bridge.rs` | `CallSignalFrame`<br>`SdpNegotiation`<br>`IceCandidateTrickle`<br>`SfuGroupBridge` |
+| **1. Auth & Sessions (认证与会话)** | `Fabushi/SourceFiles/api/api_authorizations.cpp`<br>`Fabushi/SourceFiles/core/two_factor_auth.cpp`<br>`Fabushi/SourceFiles/webauthn/webauthn_box.cpp`<br>`Fabushi/SourceFiles/data/data_session.cpp` | `src/secrets/`<br>`src/pairing/`<br>`extensions/device-pair/` | `source/node-agent-coordinator/src/webauthn.rs`<br>`source/node-agent-coordinator/src/tdrp/settings_cloud_passkeys.rs`<br>`source/host/src/device_pairing_tokens.rs`<br>`source/host/src/device_pairing_storage.rs`<br>`native/mahayana-messaging/src/access.rs`<br>`native/mahayana-messaging/src/device.rs` | `crates/fabushi_core/src/auth.rs`<br>`crates/fabushi_server/src/auth/session_manager.rs`<br>`crates/fabushi_server/src/auth/passkey_verifier.rs` | `SessionTokenPayload`<br>`DeviceSessionRecord`<br>`WebAuthnCredentialStore`<br>`accountScopeGeneration` |
+| **2. Sequence Sync Engine (PTS 同步引擎)** | `Fabushi/SourceFiles/api/api_updates.cpp`<br>`Fabushi/SourceFiles/api/api_updates.h`<br>`Fabushi/SourceFiles/storage/storage_account.cpp` | `packages/gateway-protocol/`<br>`crates/openclaw-gateway-client/` | `native/mahayana-messaging/src/service_tdrp_sync.rs`<br>`native/mahayana-messaging/src/engine.rs`<br>`native/mahayana-messaging/src/service_tdrp_queries.rs` | `crates/fabushi_proto/src/sync.rs`<br>`crates/fabushi_server/src/sync/pts_engine.rs`<br>`crates/fabushi_client/src/sync/coordinator.rs` | `SyncGetDifferenceRequest`<br>`SyncGetDifferenceResponse`<br>`UpdateEvent`<br>`PtsSequenceCounter` |
+| **3. Messaging Pipeline (消息管线与去重)** | `Fabushi/SourceFiles/api/api_sending.cpp`<br>`Fabushi/SourceFiles/history/history_item.cpp`<br>`Fabushi/SourceFiles/data/data_forum_topic.cpp` | `src/chat/`<br>`src/auto-reply/`<br>`packages/normalization-core/` | `native/mahayana-messaging/src/message.rs`<br>`native/mahayana-messaging/src/conversation.rs`<br>`native/mahayana-messaging/src/engine_tdrp_dialogs.rs`<br>`native/mahayana-messaging/src/engine_tdrp_topics_channels.rs`<br>`source/node-agent-coordinator/src/tdrp/forum_topics.rs` | `crates/fabushi_proto/src/message.rs`<br>`crates/fabushi_server/src/messaging/pipeline.rs`<br>`crates/fabushi_server/src/messaging/dedup.rs` | `MessageItem`<br>`MessageContent`<br>`client_nonce`<br>`TopicDescriptor`<br>`TombstoneRecord` |
+| **4. Tantivy Search Engine (全文本搜索)** | `Fabushi/SourceFiles/storage/storage_databases.cpp`<br>`Fabushi/SourceFiles/dialogs/dialogs_key.cpp` | `packages/memory-host-sdk/`<br>`src/memory/` | `native/mahayana-messaging/src/search.rs`<br>`source/host/src/storage/store_db.rs` | `crates/fabushi_server/src/search/tantivy_indexer.rs`<br>`crates/fabushi_server/src/search/query_service.rs` | `TantivySearchSchema`<br>`IndexCommand`<br>`SearchSnippetHighlight`<br>`FacetedMediaQuery` |
+| **5. Chunked Media & Streaming (分块存储与串流)** | `Fabushi/SourceFiles/storage/file_upload.cpp`<br>`Fabushi/SourceFiles/storage/file_download.cpp`<br>`Fabushi/SourceFiles/data/data_streaming.cpp` | `packages/media-core/`<br>`src/media/` | `native/mahayana-messaging/src/blob_store.rs`<br>`native/mahayana-messaging/src/media.rs`<br>`native/mahayana-messaging/src/media_cache.rs`<br>`source/host/src/attachment_paths.rs`<br>`source/host/src/media_mime.rs` | `crates/fabushi_media/src/chunked_upload.rs`<br>`crates/fabushi_server/src/media/storage_service.rs`<br>`crates/fabushi_server/src/media/range_stream.rs` | `ChunkUploadInit`<br>`ChunkUploadAppend`<br>`CasBlobStorage`<br>`Http206RangeResponder` |
+| **6. WebSocket Realtime Hub (实时网关与心跳)** | `Fabushi/SourceFiles/mtproto/connection.cpp`<br>`Fabushi/SourceFiles/mtproto/session.cpp` (替代为 Axum WS) | `src/gateway/`<br>`packages/gateway-protocol/` | `source/host/src/gateway_server.rs`<br>`source/host/src/gateway_protocol.rs`<br>`native/mahayana-messaging/src/gateway.rs` | `crates/fabushi_proto/src/ws.rs`<br>`crates/fabushi_server/src/ws/gateway_hub.rs`<br>`crates/fabushi_server/src/ws/heartbeat.rs` | `WsClientFrame`<br>`WsServerFrame`<br>`HeartbeatPingPong`<br>`ClientSocketRegistry` |
+| **7. WebRTC Signaling & SFU (通话信令与媒体网关)** | `Fabushi/SourceFiles/calls/calls_call.cpp`<br>`Fabushi/SourceFiles/calls/calls_instance.cpp`<br>`Fabushi/SourceFiles/calls/calls_group_call.cpp`<br>`Fabushi/SourceFiles/calls/calls_controller_webrtc.cpp` | `src/talk/talk-session-controller.ts`<br>`src/meeting-bot/` | `native/mahayana-messaging/src/realtime.rs`<br>`native/mahayana-messaging/src/signaling.rs`<br>`native/mahayana-messaging/src/signaling_server.rs`<br>`source/node-agent-coordinator/src/tdrp/calls_group_calls.rs` | `crates/fabushi_webrtc/src/signaling.rs`<br>`crates/fabushi_server/src/webrtc/signaling_hub.rs`<br>`crates/fabushi_server/src/webrtc/sfu_bridge.rs` | `CallSignalFrame`<br>`SdpNegotiation`<br>`IceCandidateTrickle`<br>`SfuGroupBridge` |
 
 ---
 
@@ -111,7 +111,7 @@ This specification defines the complete, production-grade architecture, subsyste
   When an account logs out or switches, `account_scope_generation` is bumped on server and client. All active background tasks, media streams, and WebSockets tied to older generations are rejected immediately.
 
 ### 4.2 Subsystem 2: Atomic PTS Sequence Sync Engine
-The **Presentation Sequence (PTS)** model is the cornerstone of Telegram's guaranteed delivery without data loss.
+The **Presentation Sequence (PTS)** model is the cornerstone of Fabushi's guaranteed delivery without data loss.
 
 ```sql
 BEGIN IMMEDIATE;

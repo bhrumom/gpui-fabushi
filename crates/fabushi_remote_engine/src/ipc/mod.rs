@@ -1,5 +1,5 @@
 use crate::error::{EngineResult, RemoteEngineError};
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     LocalIpcEnvelope, LocalIpcRequest, LocalIpcResponse,
 };
 use std::future::Future;

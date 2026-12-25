@@ -1,4 +1,4 @@
-//! Telegram / TDRP Forum Topics, Groups, and Channels.
+//! Fabushi / TDRP Forum Topics, Groups, and Channels.
 
 use super::*;
 

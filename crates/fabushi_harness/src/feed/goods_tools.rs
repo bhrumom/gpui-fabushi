@@ -55,7 +55,7 @@ pub fn is_goods_tool(name: &str) -> bool {
 }
 
 /// Canonical schema & progressive tier descriptor shared between `FabushiToolCatalog`
-/// and Layer 2 (`gpui_telegram_agent`).
+/// and Layer 2 (`fabushi_agent`).
 #[derive(Debug, Clone)]
 pub struct GoodsToolSpec {
     pub name: &'static str,

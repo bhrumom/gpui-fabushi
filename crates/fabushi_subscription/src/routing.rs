@@ -8,7 +8,7 @@ use std::str::FromStr;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gpui_telegram_proto::HostedModelDescriptor;
+use fabushi_proto::HostedModelDescriptor;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{

@@ -241,8 +241,8 @@ class TestMultimediaUIComparison(unittest.TestCase):
 
     def test_06_view1_navigation_layout_and_governance(self):
         """Assert layout parameters for View 1: 52px NavRail, 288px ChatSidebar, 320px Inspector, 0 fake badges."""
-        shell_rs = os.path.join(REPO_ROOT, "crates", "gpui_telegram_desktop", "src", "views", "shell.rs")
-        nav_rail_rs = os.path.join(REPO_ROOT, "crates", "gpui_telegram_desktop", "src", "views", "nav_rail.rs")
+        shell_rs = os.path.join(REPO_ROOT, "crates", "fabushi_desktop", "src", "views", "shell.rs")
+        nav_rail_rs = os.path.join(REPO_ROOT, "crates", "fabushi_desktop", "src", "views", "nav_rail.rs")
 
         if os.path.isfile(shell_rs):
             with open(shell_rs, "r", encoding="utf-8") as f:
@@ -259,7 +259,7 @@ class TestMultimediaUIComparison(unittest.TestCase):
 
     def test_07_view2_call_overlay_clean_state(self):
         """Assert CallOverlay contains zero fake mock transcripts and zero fake latency."""
-        call_overlay_rs = os.path.join(REPO_ROOT, "crates", "gpui_telegram_desktop", "src", "views", "call_overlay.rs")
+        call_overlay_rs = os.path.join(REPO_ROOT, "crates", "fabushi_desktop", "src", "views", "call_overlay.rs")
         if os.path.isfile(call_overlay_rs):
             with open(call_overlay_rs, "r", encoding="utf-8") as f:
                 call_code = f.read()
@@ -269,14 +269,14 @@ class TestMultimediaUIComparison(unittest.TestCase):
 
     def test_08_view3_settings_router_and_toggles(self):
         """Assert SettingsRouter materializes 22 sub-views and provides breadcrumb pop/push navigation."""
-        settings_sections_dir = os.path.join(REPO_ROOT, "crates", "gpui_telegram_desktop", "src", "views", "settings", "sections")
+        settings_sections_dir = os.path.join(REPO_ROOT, "crates", "fabushi_desktop", "src", "views", "settings", "sections")
         if os.path.isdir(settings_sections_dir):
             sections = [f for f in os.listdir(settings_sections_dir) if f.endswith(".rs") and f != "mod.rs"]
             self.assertGreaterEqual(len(sections), 18, f"Expected at least 18 settings section modules, found {len(sections)}")
 
     def test_09_view4_auth_wizard_multitab(self):
         """Assert AuthWizard supports 3 tabs: PasswordLogin, AlipayQr, EmailRegister with cooldown."""
-        shell_rs = os.path.join(REPO_ROOT, "crates", "gpui_telegram_desktop", "src", "views", "shell.rs")
+        shell_rs = os.path.join(REPO_ROOT, "crates", "fabushi_desktop", "src", "views", "shell.rs")
         if os.path.isfile(shell_rs):
             with open(shell_rs, "r", encoding="utf-8") as f:
                 code = f.read()

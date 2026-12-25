@@ -1,6 +1,6 @@
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::is_headless_test_env;
-use gpui_telegram_proto::remote_control_contracts::DisplayInfoDto;
+use fabushi_proto::remote_control_contracts::DisplayInfoDto;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 

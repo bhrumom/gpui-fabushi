@@ -1,6 +1,6 @@
 # Self-Hosted Production Deployment Guide
 
-This guide covers deploying the complete self-hosted **`gpui_telegram_server`** stack on your own Linux server or cloud VM using Docker Compose or native `systemd`, with automatic HTTPS/WSS termination via **Caddy**, self-hosted WebRTC media relay via **coturn**, optional **Fabushi MiniApp** hosting, Prometheus monitoring, and WAL-safe online SQLite backups.
+This guide covers deploying the complete self-hosted **`fabushi_server`** stack on your own Linux server or cloud VM using Docker Compose or native `systemd`, with automatic HTTPS/WSS termination via **Caddy**, self-hosted WebRTC media relay via **coturn**, optional **Fabushi MiniApp** hosting, Prometheus monitoring, and WAL-safe online SQLite backups.
 
 Every service—human IM, Bot API, WebSocket real-time delivery, SHA-256 content-addressed media, Tantivy full-text search, WebRTC STUN/TURN, and MiniApps—runs strictly on your own infrastructure with zero external third-party messaging dependencies.
 
@@ -10,7 +10,7 @@ Every service—human IM, Bot API, WebSocket real-time delivery, SHA-256 content
 
 | Component | Artifact | Role |
 |---|---|---|
-| Core IM & Bot Server | `Dockerfile` (`gpui_telegram_server`) | Human auth (Password, Split-Key V2, OTP, 2FA, Passkey, QR), chats/forums/topics, E2EE, Bot API (`/bot/*`, `/api/v1/bots/ws`), WebRTC signaling, SQLite WAL + Tantivy search |
+| Core IM & Bot Server | `Dockerfile` (`fabushi_server`) | Human auth (Password, Split-Key V2, OTP, 2FA, Passkey, QR), chats/forums/topics, E2EE, Bot API (`/bot/*`, `/api/v1/bots/ws`), WebRTC signaling, SQLite WAL + Tantivy search |
 | MiniApp Server *(optional)* | `Dockerfile` (`fabushi_miniapp_server`) | Sandboxed MiniApp web runtime (`--profile miniapp`) |
 | Reverse Proxy & TLS | `deploy/Caddyfile` (`caddy:2-alpine`) | Automatic ACME HTTPS, HTTP/3, WebSocket upgrades (`flush_interval -1`), HSTS/CSP headers, private `/metrics` guard |
 | WebRTC STUN/TURN | `deploy/turnserver.conf` (`coturn/coturn:4.6-alpine`) | RFC 5389 / TURN REST HMAC-SHA1 short-lived credentials + SSRF `denied-peer-ip` filtering |
@@ -27,7 +27,7 @@ Every service—human IM, Bot API, WebSocket real-time delivery, SHA-256 content
 | `5349/tcp` | coturn | TURNS (TLS-encrypted TURN) |
 | `49152-49252/udp` | coturn | WebRTC TURN media relay port range |
 
-Keep `gpui_telegram_server` (`8080/tcp`) bound to `127.0.0.1` (`BIND_HOST=127.0.0.1`) so public traffic always terminates TLS through Caddy or your edge gateway.
+Keep `fabushi_server` (`8080/tcp`) bound to `127.0.0.1` (`BIND_HOST=127.0.0.1`) so public traffic always terminates TLS through Caddy or your edge gateway.
 
 ---
 
@@ -95,7 +95,7 @@ When fronting `gpui-telegram-server` behind Cloudflare (`infra/cloudflare-connec
 
 ## 4. WebRTC STUN/TURN (`coturn`) Hardening
 
-`gpui_telegram_server` mints time-limited RFC 5389 / TURN REST API credentials on `GET /api/v1/webrtc/turn_credentials`:
+`fabushi_server` mints time-limited RFC 5389 / TURN REST API credentials on `GET /api/v1/webrtc/turn_credentials`:
 - `username`: `<unix_expiry_seconds>:<user_id>` (12-hour TTL)
 - `credential`: `base64(HMAC-SHA1(TURN_SECRET, username))` (20-byte MAC)
 
@@ -125,7 +125,7 @@ Bots are first-class citizens alongside human users on the same self-hosted orig
 |---|---|---|
 | `GET /health` | None (rate-limit exempt) | `200 OK`, body `OK` (process liveness) |
 | `GET /ready` | None | `200 OK` JSON `{"status":"ready","checks":{"sqlite_rw":"ok","tantivy":"ok"}}` (`503` if SQLite or Tantivy search is unhealthy) |
-| `GET /metrics` | Private network via Caddy | `200 OK` Prometheus text exposition (`gpui_telegram_http_requests_total`, `gpui_telegram_ws_active_connections`, `gpui_telegram_uptime_seconds`, `gpui_telegram_db_healthy`, `gpui_telegram_rate_limited_total`) |
+| `GET /metrics` | Private network via Caddy | `200 OK` Prometheus text exposition (`fabushi_http_requests_total`, `fabushi_ws_active_connections`, `fabushi_uptime_seconds`, `fabushi_db_healthy`, `fabushi_rate_limited_total`) |
 | `GET /api/v1/status` | None | `200 OK` JSON reporting `version`, `public_base_url`, `bot_api_base`, `turn_enabled`, `auth_methods`, `max_upload_bytes`, and `capabilities` |
 
 Set `LOG_FORMAT=json` and `RUST_LOG=info` for structured JSON log ingestion (Loki, Cloud Logging, Vector, journald).
@@ -134,7 +134,7 @@ Set `LOG_FORMAT=json` and `RUST_LOG=info` for structured JSON log ingestion (Lok
 
 ## 7. WAL-Safe Online SQLite Backup & Restore
 
-`scripts/backup_sqlite.sh` performs zero-downtime backups using SQLite's online `.backup` API while `gpui_telegram_server` continues serving WAL transactions, verifies `PRAGMA integrity_check == ok`, compresses with `gzip`, records a `.sha256` manifest, backs up present sibling DBs (`fabushi_miniapp.db`, `bluesky/*.sqlite`), and prunes expired archives.
+`scripts/backup_sqlite.sh` performs zero-downtime backups using SQLite's online `.backup` API while `fabushi_server` continues serving WAL transactions, verifies `PRAGMA integrity_check == ok`, compresses with `gzip`, records a `.sha256` manifest, backs up present sibling DBs (`fabushi_miniapp.db`, `bluesky/*.sqlite`), and prunes expired archives.
 
 ### Run an Online Backup
 ```bash
@@ -147,19 +147,19 @@ docker compose exec gpui-telegram-server /usr/local/bin/backup_sqlite.sh /data/g
 
 ### Verify an Existing Backup
 ```bash
-./scripts/backup_sqlite.sh --verify /opt/fabushi/backups/gpui_telegram-20261202T000000Z.db.gz
+./scripts/backup_sqlite.sh --verify /opt/fabushi/backups/fabushi-20261202T000000Z.db.gz
 ```
 
 ### Dry-Run and Live Restore
 Stop the server before performing a live restore so WAL sidecars are cleanly replaced:
 ```bash
 # Dry-run verification (does not modify destination):
-./scripts/backup_sqlite.sh --restore /opt/fabushi/backups/gpui_telegram-20261202T000000Z.db.gz \
+./scripts/backup_sqlite.sh --restore /opt/fabushi/backups/fabushi-20261202T000000Z.db.gz \
   /opt/fabushi/data/gpui_telegram.db --dry-run
 
 # Live atomic restore:
 sudo systemctl stop gpui-telegram-server
-./scripts/backup_sqlite.sh --restore /opt/fabushi/backups/gpui_telegram-20261202T000000Z.db.gz \
+./scripts/backup_sqlite.sh --restore /opt/fabushi/backups/fabushi-20261202T000000Z.db.gz \
   /opt/fabushi/data/gpui_telegram.db
 sudo systemctl start gpui-telegram-server
 ```
@@ -204,7 +204,7 @@ Schedule daily cron backups (retain 14 days by default via `BACKUP_KEEP_DAYS=14`
 
 ## 9. Fabushi Cloud Hosted AI & Multi-Rail Billing Operations
 
-`gpui_telegram_server` ships with an integrated first-party AI gateway (`/api/v1/inference/*`) and multi-rail billing engine (`/api/v1/billing/*`):
+`fabushi_server` ships with an integrated first-party AI gateway (`/api/v1/inference/*`) and multi-rail billing engine (`/api/v1/billing/*`):
 
 1. **Hosted Upstream AI Pool**:
    - Configure `FABUSHI_HOSTED_UPSTREAMS_JSON` or any combination of direct vendor keys (`OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DASHSCOPE_API_KEY`, etc.).
@@ -235,6 +235,6 @@ curl -fsS "${BASE_URL}/health"
 curl -fsS "${BASE_URL}/ready" | jq -e '.status == "ready" and .checks.sqlite_rw == "ok" and .checks.tantivy == "ok"'
 curl -fsS "${BASE_URL}/api/v1/status" | jq '{server, status, version, public_base_url, turn_enabled}'
 curl -fsS "${BASE_URL}/api/v1/billing/plans" | jq '{plans: (.plans | length), models: (.models | length)}'
-curl -fsS http://127.0.0.1:8080/metrics | grep -E 'gpui_telegram_(db_healthy|uptime_seconds|http_requests_total)'
+curl -fsS http://127.0.0.1:8080/metrics | grep -E 'fabushi_(db_healthy|uptime_seconds|http_requests_total)'
 ```
 

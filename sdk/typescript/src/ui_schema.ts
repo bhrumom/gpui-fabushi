@@ -1,7 +1,7 @@
 /**
  * Fabushi L1 Declarative UI (`MiniAppUiSchema` v2) Builder & Validator
  *
- * Wire-compatible 1:1 with `gpui_telegram_proto::miniapp_contracts::MiniAppUiSchema`
+ * Wire-compatible 1:1 with `fabushi_proto::miniapp_contracts::MiniAppUiSchema`
  * for native rendering across GPUI Desktop, SwiftUI iOS, Jetpack Compose Android,
  * and Chrome Extension Message Cards / Context Inspector panels.
  */

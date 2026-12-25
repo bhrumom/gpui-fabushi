@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
-use gpui_telegram_core::action_bus::*;
-use gpui_telegram_test_harness::tier4_e2e::E2eSystemDriver;
+use fabushi_core::action_bus::*;
+use fabushi_test_harness::tier4_e2e::E2eSystemDriver;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -58,7 +58,7 @@ impl MockMcpClient {
                     "tools": { "listChanged": true }
                 },
                 "serverInfo": {
-                    "name": "GPUI Telegram Platform Action Bus MCP Server",
+                    "name": "Fabushi Platform Action Bus MCP Server",
                     "version": "1.2.0"
                 },
                 "client": client_name

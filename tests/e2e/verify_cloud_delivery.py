@@ -494,7 +494,7 @@ class E2EVerificationRunner:
         binary_path = os.path.abspath(self.desktop_binary)
         if not os.path.isfile(binary_path):
             for cand in [
-                os.path.join(self.repo_root, "dist", "GPUI Telegram.app", "Contents", "MacOS", "gpui_telegram_desktop"),
+                os.path.join(self.repo_root, "dist", "Fabushi.app", "Contents", "MacOS", "gpui_telegram_desktop"),
                 os.path.join(self.repo_root, "dist", "bin", "gpui_telegram_desktop"),
             ]:
                 if os.path.isfile(cand):
@@ -506,7 +506,7 @@ class E2EVerificationRunner:
                 "BIN-01",
                 f"Release binary exists at {binary_path}",
                 False,
-                "Binary not found. Ensure `cargo build --release -p gpui_telegram_desktop` has been run.",
+                "Binary not found. Ensure `cargo build --release -p fabushi_desktop` has been run.",
             )
             return
 

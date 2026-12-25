@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui_telegram_proto::miniapp_package_contracts::{
+use fabushi_proto::miniapp_package_contracts::{
     AppDistributionKind, HostedWebOwnershipMode, InteractiveAssetKind,
 };
 use tempfile::tempdir;

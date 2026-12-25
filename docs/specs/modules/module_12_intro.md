@@ -8,7 +8,7 @@ Total Target Files: 23 Targets Materialized with 0 Boilerplate Patterns.
 ---
 
 ## Executive Summary
-This design document establishes the authoritative C++ to Rust/GPUI architectural mapping for **Module 12 (`intro`)**, encompassing all 38 upstream Telegram Desktop source and style files. The subsystem covers:
+This design document establishes the authoritative C++ to Rust/GPUI architectural mapping for **Module 12 (`intro`)**, encompassing all 38 upstream Fabushi Desktop source and style files. The subsystem covers:
 - Country detection, ISO2 lookup, emoji flag conversion, and international phone number formatting (`CountriesInstance`, `CountriesManager`).
 - Intro wizard coordinator, step navigation, slide/crossfade animations, and cloud language pack switching (`IntroWidget`, `IntroStep`, `IntroStart`).
 - Authentication gateways: Animated QR code login polling (`IntroQr`), phone number validation (`IntroPhone`), and segmented multi-digit verification code input with countdown timer (`IntroCode`, `IntroCodeInput`).
@@ -22,44 +22,44 @@ This design document establishes the authoritative C++ to Rust/GPUI architectura
 
 | Source Path | Line Range | Core Types & Symbols Extracted | Constants & Formulas | Target Rust / GPUI Path | Target Symbol |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `Telegram/SourceFiles/countries/countries_instance.cpp` | L1-L536 | `CountriesInstance`, `FormatResult`, `FormatArgs`, `ExtractPhoneCode`, `flagEmojiByISO2` | `regional_indicator: 0x1F1E6 + (c - 'A')`, `"FT"` -> pirate flag `\u{1F3F4}\u{200D}\u{2620}\u{FE0F}` | `crates/gpui_telegram_desktop/src/views/auth/countries_instance.rs` | `CountriesInstance` |
-| `Telegram/SourceFiles/countries/countries_instance.h` | L1-L83 | `CallingCodeInfo`, `Info`, `Naming`, `FormatResult`, `FormatArgs`, `CountriesInstance` | Calling code map, ISO2 reverse lookup, pattern matching | `crates/gpui_telegram_desktop/src/views/auth/countries_instance.rs` | `CountriesInstance` |
-| `Telegram/SourceFiles/countries/countries_manager.cpp` | L1-L258 | `Manager`, `FileData`, `SerializeCodeInfo`, `DeserializeCodeInfo`, `SerializeInfo` | `kVersion = 2`, `ProcessAlternativeName` ("USA" -> "United States of America") | `crates/gpui_telegram_desktop/src/views/auth/countries_manager.rs` | `CountriesManager` |
-| `Telegram/SourceFiles/countries/countries_manager.h` | L1-L38 | `Manager`, `Domain` | Asynchronous cloud country list loader and disk cache | `crates/gpui_telegram_desktop/src/views/auth/countries_manager.rs` | `CountriesManager` |
-| `Telegram/SourceFiles/intro/intro.style` | L1-L194 | `introCoverHeight`, `introNextButton`, `introCountry`, `introPhone`, `introQrMaxSize` | `introCoverHeight: 208px`, `introStepWidth: 380px`, `introNextButton: 300x42px`, `introQrMaxSize: 180px` | `crates/gpui_telegram_desktop/src/theme/intro/intro_style.rs` | `IntroStyleSheet` |
-| `Telegram/SourceFiles/intro/intro_code.cpp` | L1-L490 | `CodeWidget`, `sendCall`, `checkRequest`, `codeSubmitDone`, `noTelegramCode` | `_checkRequestTimer.callEach(1000)`, `_callTimeout` countdown, SMS fallback | `crates/gpui_telegram_desktop/src/views/auth/intro_code.rs` | `IntroCode` |
-| `Telegram/SourceFiles/intro/intro_code.h` | L1-L98 | `CodeWidget`, `CallStatus` | Code verification step handling SMS, App, Call, Email, and Fragment | `crates/gpui_telegram_desktop/src/views/auth/intro_code.rs` | `IntroCode` |
-| `Telegram/SourceFiles/intro/intro_code_input.cpp` | L1-L382 | `CodeInput`, `CodeDigit`, `setDigitsCount`, `slideAnimation` | `kDigitNone = -1`, `kMaxDigitsCount = 32`, `kSlideDistanceRatio = 0.2`, `kWidthRatio = 0.8` | `crates/gpui_telegram_desktop/src/views/auth/intro_code_input.rs` | `IntroCodeInput` |
-| `Telegram/SourceFiles/intro/intro_code_input.h` | L1-L64 | `CodeInput`, `CodeDigit` | Segmented PIN code input widget with auto-advance and backspace jump | `crates/gpui_telegram_desktop/src/views/auth/intro_code_input.rs` | `IntroCodeInput` |
-| `Telegram/SourceFiles/intro/intro_email.cpp` | L1-L178 | `EmailWidget`, `_inner`, `lng_intro_email_setup_title` | Email setup layout, Lottie icon `cloud_password/email`, skip margins | `crates/gpui_telegram_desktop/src/views/auth/intro_email.rs` | `IntroEmail` |
-| `Telegram/SourceFiles/intro/intro_email.h` | L1-L50 | `EmailWidget` | Email setup step for login recovery and 2FA registration | `crates/gpui_telegram_desktop/src/views/auth/intro_email.rs` | `IntroEmail` |
-| `Telegram/SourceFiles/intro/intro_password_check.cpp` | L1-L418 | `PasswordCheckWidget`, `handleSrpIdInvalid`, `checkPasswordHash`, `toRecover` | SRP-6a verification, recovery email prompt, forgot password reset | `crates/gpui_telegram_desktop/src/views/auth/intro_password_check.rs` | `IntroPasswordCheck` |
-| `Telegram/SourceFiles/intro/intro_password_check.h` | L1-L85 | `PasswordCheckWidget` | 2FA cloud password entry and account recovery step | `crates/gpui_telegram_desktop/src/views/auth/intro_password_check.rs` | `IntroPasswordCheck` |
-| `Telegram/SourceFiles/intro/intro_phone.cpp` | L1-L320 | `PhoneWidget`, `setupQrLogin`, `countryChanged`, `phoneChanged`, `submit` | `auth.sendCode`, country ISO auto-select, QR login link | `crates/gpui_telegram_desktop/src/views/auth/intro_phone.rs` | `IntroPhone` |
-| `Telegram/SourceFiles/intro/intro_phone.h` | L1-L77 | `PhoneWidget` | Phone number input and country code selector step | `crates/gpui_telegram_desktop/src/views/auth/intro_phone.rs` | `IntroPhone` |
-| `Telegram/SourceFiles/intro/intro_qr.cpp` | L1-L584 | `QrWidget`, `TelegramQr`, `PrepareQrWidget`, `auth.exportLoginToken` | `introQrMaxSize = 180px`, `introQrBackgroundSkip = 12px`, quartile redundancy | `crates/gpui_telegram_desktop/src/views/auth/intro_qr.rs` | `IntroQr` |
-| `Telegram/SourceFiles/intro/intro_qr.h` | L1-L74 | `QrWidget` | Animated QR code onboarding screen with token refresh loop | `crates/gpui_telegram_desktop/src/views/auth/intro_qr.rs` | `IntroQr` |
-| `Telegram/SourceFiles/intro/intro_signup.cpp` | L1-L217 | `SignupWidget`, `_first`, `_last`, `_photo`, `_invertOrder` | `langFirstNameGoesSecond()`, avatar cropping, `auth.signUp` | `crates/gpui_telegram_desktop/src/views/auth/intro_signup.rs` | `IntroSignup` |
-| `Telegram/SourceFiles/intro/intro_signup.h` | L1-L58 | `SignupWidget` | New user profile completion step (name, avatar, terms) | `crates/gpui_telegram_desktop/src/views/auth/intro_signup.rs` | `IntroSignup` |
-| `Telegram/SourceFiles/intro/intro_start.cpp` | L1-L55 | `StartWidget`, `submit`, `nextButtonText`, `setInnerFocus` | `destroyStaleAuthorizationKeys`, `goNext<QrWidget>`, `lng_start_msgs` | `crates/gpui_telegram_desktop/src/views/auth/intro_start.rs` | `IntroStart` |
-| `Telegram/SourceFiles/intro/intro_start.h` | L1-L40 | `StartWidget` | Splash introduction step with paper plane cover graphic | `crates/gpui_telegram_desktop/src/views/auth/intro_start.rs` | `IntroStart` |
-| `Telegram/SourceFiles/intro/intro_step.cpp` | L1-L663 | `Step`, `fillSentCodeData`, `setTitleText`, `setDescriptionText` | Sent code types (`App`, `Sms`, `FragmentSms`, `Call`, `EmailCode`), slide animations | `crates/gpui_telegram_desktop/src/views/auth/intro_step.rs` | `IntroStep` |
-| `Telegram/SourceFiles/intro/intro_step.h` | L1-L237 | `Step`, `Data`, `StackAction`, `Animate` | Abstract base wizard step widget with navigation callbacks | `crates/gpui_telegram_desktop/src/views/auth/intro_step.rs` | `IntroStep` |
-| `Telegram/SourceFiles/intro/intro_widget.cpp` | L1-L918 | `Widget`, `ComputeNewAccountCountry`, `showAnimated`, `stepBack` | Wizard host container, header back button, language selector, settings button | `crates/gpui_telegram_desktop/src/views/auth/intro_widget.rs` | `IntroWidget` |
-| `Telegram/SourceFiles/intro/intro_widget.h` | L1-L225 | `Widget`, `Data`, `EnterPoint`, `CallStatus`, `EmailStatus` | Top-level intro coordinator and persistent wizard session data | `crates/gpui_telegram_desktop/src/views/auth/intro_widget.rs` | `IntroWidget` |
-| `Telegram/SourceFiles/webauthn/cable.h` | L1-L62 | `Outcome`, `RegisterRequest`, `RegisterResult`, `LoginRequest`, `LoginResult` | `timeoutMs = 90000`, `Register`, `Login` FIDO2 caBLE bindings | `crates/gpui_telegram_desktop/src/views/auth/cable.rs` | `Cable` |
-| `Telegram/SourceFiles/webauthn/cable_box.cpp` | L1-L329 | `ShowCableBox`, `ShowCableToast`, `QrCenterImage`, `ActiveShow` | Passkey QR dialog with center icon, status sheets (`Qr`, `Connecting`, `Continue`, `Error`) | `crates/gpui_telegram_desktop/src/views/auth/cable_box.rs` | `CableBox` |
-| `Telegram/SourceFiles/webauthn/cable_box.h` | L1-L44 | `Sheet`, `BoxState`, `BoxContent` | Modal dialog definitions for caBLE authentication sheet | `crates/gpui_telegram_desktop/src/views/auth/cable_box.rs` | `CableBox` |
-| `Telegram/SourceFiles/webauthn/cable_ceremony.cpp` | L1-L474 | `Ceremony`, `SetSheet`, `kCeremonyTimeoutMs`, `kTunnelPort` | `kCeremonyTimeoutMs = 180000`, `kTunnelPort = 443`, WebSocket tunnel management | `crates/gpui_telegram_desktop/src/views/auth/cable_ceremony.rs` | `CableCeremony` |
-| `Telegram/SourceFiles/webauthn/cable_core.cpp` | L1-L1044 | `NoiseHandshake`, `CborValue`, `GenerateEid`, `DerivePsk` | Noise_KN / Noise_NK handshake, HKDF-SHA256, AES-256-GCM | `crates/gpui_telegram_desktop/src/views/auth/cable_core.rs` | `CableCore` |
-| `Telegram/SourceFiles/webauthn/cable_core.h` | L1-L314 | `MessageType`, `kP256X962Length`, `kCompressedPublicKeySize`, `kAdvertSize` | `kP256X962Length = 65`, `kCompressedPublicKeySize = 33`, `kQRSecretSize = 16`, `kAdvertSize = 20` | `crates/gpui_telegram_desktop/src/views/auth/cable_core.rs` | `CableCore` |
-| `Telegram/SourceFiles/webauthn/cable_scanner.h` | L1-L30 | `BleScanner`, `MakeBleScanner` | Cross-platform BLE advertisement scanner interface | `crates/gpui_telegram_desktop/src/views/auth/cable_scanner.rs` | `CableScanner` |
-| `Telegram/SourceFiles/webauthn/cable_scanner_linux.cpp` | L1-L249 | `BleScannerLinux`, `kGoogleCableUuid`, `kFidoCableUuid`, `kBluezService` | `kGoogleCableUuid = 0000fde2-...`, `kFidoCableUuid = 0000fff9-...`, BlueZ D-Bus discovery | `crates/gpui_telegram_desktop/src/views/auth/cable_scanner_linux.rs` | `CableScannerLinux` |
-| `Telegram/SourceFiles/webauthn/cable_scanner_mac.mm` | L1-L181 | `BleScannerMac`, `CBCentralManager`, `CBAdvertisementDataServiceDataKey` | CoreBluetooth scanner matching CBUUIDs `FDE2` and `FFF9`, 20-byte advert validation | `crates/gpui_telegram_desktop/src/views/auth/cable_scanner_mac.rs` | `CableScannerMac` |
-| `Telegram/SourceFiles/webauthn/cable_scanner_win.cpp` | L1-L199 | `BleScannerWin`, `BluetoothLEAdvertisementWatcher`, `kServiceDataAdType` | `kServiceDataAdType = 0x16`, WinRT BLE advertisement watcher for 0xFDE2 and 0xFFF9 | `crates/gpui_telegram_desktop/src/views/auth/cable_scanner_win.rs` | `CableScannerWin` |
-| `Telegram/SourceFiles/webauthn/org.bluez.xml` | L1-L20 | `org.bluez.Adapter1`, `org.bluez.Device1` | D-Bus introspection XML for BlueZ BLE discovery and ServiceData | `crates/gpui_telegram_desktop/assets/dbus/org.bluez.xml` | `OrgBluezXmlAsset` |
-| `Telegram/SourceFiles/webauthn/webauthn_common.cpp` | L1-L736 | `RegisterViaCable`, `LoginViaCable`, `RegisterViaSecurityKey`, `LoginViaSecurityKey` | `kDefaultTimeout = 60000`, Libfido2 & Windows `webauthn.dll` hardware key dispatch | `crates/gpui_telegram_desktop/src/views/auth/webauthn_common.rs` | `WebauthnCommon` |
-| `Telegram/SourceFiles/webauthn/webauthn_common.h` | L1-L42 | `RegisterViaCable`, `LoginViaCable`, `Libfido2DevicePresent`, `SecurityKeyPresent` | Platform WebAuthn dispatch interfaces for passkeys and hardware keys | `crates/gpui_telegram_desktop/src/views/auth/webauthn_common.rs` | `WebauthnCommon` |
+| `Fabushi/SourceFiles/countries/countries_instance.cpp` | L1-L536 | `CountriesInstance`, `FormatResult`, `FormatArgs`, `ExtractPhoneCode`, `flagEmojiByISO2` | `regional_indicator: 0x1F1E6 + (c - 'A')`, `"FT"` -> pirate flag `\u{1F3F4}\u{200D}\u{2620}\u{FE0F}` | `crates/fabushi_desktop/src/views/auth/countries_instance.rs` | `CountriesInstance` |
+| `Fabushi/SourceFiles/countries/countries_instance.h` | L1-L83 | `CallingCodeInfo`, `Info`, `Naming`, `FormatResult`, `FormatArgs`, `CountriesInstance` | Calling code map, ISO2 reverse lookup, pattern matching | `crates/fabushi_desktop/src/views/auth/countries_instance.rs` | `CountriesInstance` |
+| `Fabushi/SourceFiles/countries/countries_manager.cpp` | L1-L258 | `Manager`, `FileData`, `SerializeCodeInfo`, `DeserializeCodeInfo`, `SerializeInfo` | `kVersion = 2`, `ProcessAlternativeName` ("USA" -> "United States of America") | `crates/fabushi_desktop/src/views/auth/countries_manager.rs` | `CountriesManager` |
+| `Fabushi/SourceFiles/countries/countries_manager.h` | L1-L38 | `Manager`, `Domain` | Asynchronous cloud country list loader and disk cache | `crates/fabushi_desktop/src/views/auth/countries_manager.rs` | `CountriesManager` |
+| `Fabushi/SourceFiles/intro/intro.style` | L1-L194 | `introCoverHeight`, `introNextButton`, `introCountry`, `introPhone`, `introQrMaxSize` | `introCoverHeight: 208px`, `introStepWidth: 380px`, `introNextButton: 300x42px`, `introQrMaxSize: 180px` | `crates/fabushi_desktop/src/theme/intro/intro_style.rs` | `IntroStyleSheet` |
+| `Fabushi/SourceFiles/intro/intro_code.cpp` | L1-L490 | `CodeWidget`, `sendCall`, `checkRequest`, `codeSubmitDone`, `noFabushiCode` | `_checkRequestTimer.callEach(1000)`, `_callTimeout` countdown, SMS fallback | `crates/fabushi_desktop/src/views/auth/intro_code.rs` | `IntroCode` |
+| `Fabushi/SourceFiles/intro/intro_code.h` | L1-L98 | `CodeWidget`, `CallStatus` | Code verification step handling SMS, App, Call, Email, and Fragment | `crates/fabushi_desktop/src/views/auth/intro_code.rs` | `IntroCode` |
+| `Fabushi/SourceFiles/intro/intro_code_input.cpp` | L1-L382 | `CodeInput`, `CodeDigit`, `setDigitsCount`, `slideAnimation` | `kDigitNone = -1`, `kMaxDigitsCount = 32`, `kSlideDistanceRatio = 0.2`, `kWidthRatio = 0.8` | `crates/fabushi_desktop/src/views/auth/intro_code_input.rs` | `IntroCodeInput` |
+| `Fabushi/SourceFiles/intro/intro_code_input.h` | L1-L64 | `CodeInput`, `CodeDigit` | Segmented PIN code input widget with auto-advance and backspace jump | `crates/fabushi_desktop/src/views/auth/intro_code_input.rs` | `IntroCodeInput` |
+| `Fabushi/SourceFiles/intro/intro_email.cpp` | L1-L178 | `EmailWidget`, `_inner`, `lng_intro_email_setup_title` | Email setup layout, Lottie icon `cloud_password/email`, skip margins | `crates/fabushi_desktop/src/views/auth/intro_email.rs` | `IntroEmail` |
+| `Fabushi/SourceFiles/intro/intro_email.h` | L1-L50 | `EmailWidget` | Email setup step for login recovery and 2FA registration | `crates/fabushi_desktop/src/views/auth/intro_email.rs` | `IntroEmail` |
+| `Fabushi/SourceFiles/intro/intro_password_check.cpp` | L1-L418 | `PasswordCheckWidget`, `handleSrpIdInvalid`, `checkPasswordHash`, `toRecover` | SRP-6a verification, recovery email prompt, forgot password reset | `crates/fabushi_desktop/src/views/auth/intro_password_check.rs` | `IntroPasswordCheck` |
+| `Fabushi/SourceFiles/intro/intro_password_check.h` | L1-L85 | `PasswordCheckWidget` | 2FA cloud password entry and account recovery step | `crates/fabushi_desktop/src/views/auth/intro_password_check.rs` | `IntroPasswordCheck` |
+| `Fabushi/SourceFiles/intro/intro_phone.cpp` | L1-L320 | `PhoneWidget`, `setupQrLogin`, `countryChanged`, `phoneChanged`, `submit` | `auth.sendCode`, country ISO auto-select, QR login link | `crates/fabushi_desktop/src/views/auth/intro_phone.rs` | `IntroPhone` |
+| `Fabushi/SourceFiles/intro/intro_phone.h` | L1-L77 | `PhoneWidget` | Phone number input and country code selector step | `crates/fabushi_desktop/src/views/auth/intro_phone.rs` | `IntroPhone` |
+| `Fabushi/SourceFiles/intro/intro_qr.cpp` | L1-L584 | `QrWidget`, `FabushiQr`, `PrepareQrWidget`, `auth.exportLoginToken` | `introQrMaxSize = 180px`, `introQrBackgroundSkip = 12px`, quartile redundancy | `crates/fabushi_desktop/src/views/auth/intro_qr.rs` | `IntroQr` |
+| `Fabushi/SourceFiles/intro/intro_qr.h` | L1-L74 | `QrWidget` | Animated QR code onboarding screen with token refresh loop | `crates/fabushi_desktop/src/views/auth/intro_qr.rs` | `IntroQr` |
+| `Fabushi/SourceFiles/intro/intro_signup.cpp` | L1-L217 | `SignupWidget`, `_first`, `_last`, `_photo`, `_invertOrder` | `langFirstNameGoesSecond()`, avatar cropping, `auth.signUp` | `crates/fabushi_desktop/src/views/auth/intro_signup.rs` | `IntroSignup` |
+| `Fabushi/SourceFiles/intro/intro_signup.h` | L1-L58 | `SignupWidget` | New user profile completion step (name, avatar, terms) | `crates/fabushi_desktop/src/views/auth/intro_signup.rs` | `IntroSignup` |
+| `Fabushi/SourceFiles/intro/intro_start.cpp` | L1-L55 | `StartWidget`, `submit`, `nextButtonText`, `setInnerFocus` | `destroyStaleAuthorizationKeys`, `goNext<QrWidget>`, `lng_start_msgs` | `crates/fabushi_desktop/src/views/auth/intro_start.rs` | `IntroStart` |
+| `Fabushi/SourceFiles/intro/intro_start.h` | L1-L40 | `StartWidget` | Splash introduction step with paper plane cover graphic | `crates/fabushi_desktop/src/views/auth/intro_start.rs` | `IntroStart` |
+| `Fabushi/SourceFiles/intro/intro_step.cpp` | L1-L663 | `Step`, `fillSentCodeData`, `setTitleText`, `setDescriptionText` | Sent code types (`App`, `Sms`, `FragmentSms`, `Call`, `EmailCode`), slide animations | `crates/fabushi_desktop/src/views/auth/intro_step.rs` | `IntroStep` |
+| `Fabushi/SourceFiles/intro/intro_step.h` | L1-L237 | `Step`, `Data`, `StackAction`, `Animate` | Abstract base wizard step widget with navigation callbacks | `crates/fabushi_desktop/src/views/auth/intro_step.rs` | `IntroStep` |
+| `Fabushi/SourceFiles/intro/intro_widget.cpp` | L1-L918 | `Widget`, `ComputeNewAccountCountry`, `showAnimated`, `stepBack` | Wizard host container, header back button, language selector, settings button | `crates/fabushi_desktop/src/views/auth/intro_widget.rs` | `IntroWidget` |
+| `Fabushi/SourceFiles/intro/intro_widget.h` | L1-L225 | `Widget`, `Data`, `EnterPoint`, `CallStatus`, `EmailStatus` | Top-level intro coordinator and persistent wizard session data | `crates/fabushi_desktop/src/views/auth/intro_widget.rs` | `IntroWidget` |
+| `Fabushi/SourceFiles/webauthn/cable.h` | L1-L62 | `Outcome`, `RegisterRequest`, `RegisterResult`, `LoginRequest`, `LoginResult` | `timeoutMs = 90000`, `Register`, `Login` FIDO2 caBLE bindings | `crates/fabushi_desktop/src/views/auth/cable.rs` | `Cable` |
+| `Fabushi/SourceFiles/webauthn/cable_box.cpp` | L1-L329 | `ShowCableBox`, `ShowCableToast`, `QrCenterImage`, `ActiveShow` | Passkey QR dialog with center icon, status sheets (`Qr`, `Connecting`, `Continue`, `Error`) | `crates/fabushi_desktop/src/views/auth/cable_box.rs` | `CableBox` |
+| `Fabushi/SourceFiles/webauthn/cable_box.h` | L1-L44 | `Sheet`, `BoxState`, `BoxContent` | Modal dialog definitions for caBLE authentication sheet | `crates/fabushi_desktop/src/views/auth/cable_box.rs` | `CableBox` |
+| `Fabushi/SourceFiles/webauthn/cable_ceremony.cpp` | L1-L474 | `Ceremony`, `SetSheet`, `kCeremonyTimeoutMs`, `kTunnelPort` | `kCeremonyTimeoutMs = 180000`, `kTunnelPort = 443`, WebSocket tunnel management | `crates/fabushi_desktop/src/views/auth/cable_ceremony.rs` | `CableCeremony` |
+| `Fabushi/SourceFiles/webauthn/cable_core.cpp` | L1-L1044 | `NoiseHandshake`, `CborValue`, `GenerateEid`, `DerivePsk` | Noise_KN / Noise_NK handshake, HKDF-SHA256, AES-256-GCM | `crates/fabushi_desktop/src/views/auth/cable_core.rs` | `CableCore` |
+| `Fabushi/SourceFiles/webauthn/cable_core.h` | L1-L314 | `MessageType`, `kP256X962Length`, `kCompressedPublicKeySize`, `kAdvertSize` | `kP256X962Length = 65`, `kCompressedPublicKeySize = 33`, `kQRSecretSize = 16`, `kAdvertSize = 20` | `crates/fabushi_desktop/src/views/auth/cable_core.rs` | `CableCore` |
+| `Fabushi/SourceFiles/webauthn/cable_scanner.h` | L1-L30 | `BleScanner`, `MakeBleScanner` | Cross-platform BLE advertisement scanner interface | `crates/fabushi_desktop/src/views/auth/cable_scanner.rs` | `CableScanner` |
+| `Fabushi/SourceFiles/webauthn/cable_scanner_linux.cpp` | L1-L249 | `BleScannerLinux`, `kGoogleCableUuid`, `kFidoCableUuid`, `kBluezService` | `kGoogleCableUuid = 0000fde2-...`, `kFidoCableUuid = 0000fff9-...`, BlueZ D-Bus discovery | `crates/fabushi_desktop/src/views/auth/cable_scanner_linux.rs` | `CableScannerLinux` |
+| `Fabushi/SourceFiles/webauthn/cable_scanner_mac.mm` | L1-L181 | `BleScannerMac`, `CBCentralManager`, `CBAdvertisementDataServiceDataKey` | CoreBluetooth scanner matching CBUUIDs `FDE2` and `FFF9`, 20-byte advert validation | `crates/fabushi_desktop/src/views/auth/cable_scanner_mac.rs` | `CableScannerMac` |
+| `Fabushi/SourceFiles/webauthn/cable_scanner_win.cpp` | L1-L199 | `BleScannerWin`, `BluetoothLEAdvertisementWatcher`, `kServiceDataAdType` | `kServiceDataAdType = 0x16`, WinRT BLE advertisement watcher for 0xFDE2 and 0xFFF9 | `crates/fabushi_desktop/src/views/auth/cable_scanner_win.rs` | `CableScannerWin` |
+| `Fabushi/SourceFiles/webauthn/org.bluez.xml` | L1-L20 | `org.bluez.Adapter1`, `org.bluez.Device1` | D-Bus introspection XML for BlueZ BLE discovery and ServiceData | `crates/fabushi_desktop/assets/dbus/org.bluez.xml` | `OrgBluezXmlAsset` |
+| `Fabushi/SourceFiles/webauthn/webauthn_common.cpp` | L1-L736 | `RegisterViaCable`, `LoginViaCable`, `RegisterViaSecurityKey`, `LoginViaSecurityKey` | `kDefaultTimeout = 60000`, Libfido2 & Windows `webauthn.dll` hardware key dispatch | `crates/fabushi_desktop/src/views/auth/webauthn_common.rs` | `WebauthnCommon` |
+| `Fabushi/SourceFiles/webauthn/webauthn_common.h` | L1-L42 | `RegisterViaCable`, `LoginViaCable`, `Libfido2DevicePresent`, `SecurityKeyPresent` | Platform WebAuthn dispatch interfaces for passkeys and hardware keys | `crates/fabushi_desktop/src/views/auth/webauthn_common.rs` | `WebauthnCommon` |
 
 ---
 
@@ -91,7 +91,7 @@ The top-level container `Intro::Widget` (`intro_widget.h:L102-L225`, `intro_widg
    - `StackAction::Back`: Pops history stack, slides previous step in from left.
    - `StackAction::Replace`: Swaps current step without growing history (e.g. Qr <-> Phone toggle).
 3. **Session Data Context** (`intro_widget.h:L51-L79`):
-   - Encapsulates mutable auth credentials across steps: `country`, `phone`, `phoneHash`, `codeLength`, `codeByTelegram`, `codeByFragmentUrl`, `callStatus`, `callTimeout`, `pwdState`, and `termsLock`.
+   - Encapsulates mutable auth credentials across steps: `country`, `phone`, `phoneHash`, `codeLength`, `codeByFabushi`, `codeByFragmentUrl`, `callStatus`, `callTimeout`, `pwdState`, and `termsLock`.
 ### Cluster 3: Authentication Gateways: QR Login & Phone SMS Verification
 1. **QR Code Scanning** (`intro_qr.h:L22-L74`, `intro_qr.cpp:L40-L584`):
    - Initiates login token export via `auth.exportLoginToken(api_id, api_hash)`.
@@ -106,7 +106,7 @@ The top-level container `Intro::Widget` (`intro_widget.h:L102-L225`, `intro_widg
    - Discrete segmented boxes (`CodeInput`, `introCodeDigitHeight: 50px`, `introCodeDigitSkip: 10px`, `introCodeDigitBorderWidth: 4px`).
    - Supports 5 to 6 digits, auto-advances on typing, jumps back on backspace, and supports whole-string paste.
    - Resend countdown timer (`_callTimeout`) ticking at 1-second intervals via `_checkRequestTimer.callEach(1000)`.
-   - Dynamic switch: Telegram in-app code -> SMS fallback (`noTelegramCode`) -> phone call / flash call.
+   - Dynamic switch: Fabushi in-app code -> SMS fallback (`noFabushiCode`) -> phone call / flash call.
 
 ### Cluster 4: Signup, 2FA Cloud Password Verification & Email Flow
 1. **User Profile Completion** (`intro_signup.h:L21-L58`, `intro_signup.cpp:L25-L217`):
@@ -116,7 +116,7 @@ The top-level container `Intro::Widget` (`intro_widget.h:L102-L225`, `intro_widg
    - Dispatches `auth.signUp` to complete account registration.
 2. **Two-Factor Cloud Password Verification** (`intro_password_check.h:L25-L85`, `intro_password_check.cpp:L29-L418`):
    - Secure password input (`introPassword`, top: 74px) with hint label (`introPasswordHint`, top: 151px).
-   - Cryptographic SRP-6a client computation (`ComputeCheck`) matching Telegram cloud 2FA specs.
+   - Cryptographic SRP-6a client computation (`ComputeCheck`) matching Fabushi cloud 2FA specs.
    - Fallback options: "Forgot password?" recovery email code verification, and account reset initiation with safety grace period.
 3. **Email Flow** (`intro_email.h:L23-L50`, `intro_email.cpp:L30-L178`):
    - Layout with Lottie animation (`cloud_password/email`).
@@ -148,7 +148,7 @@ The top-level container `Intro::Widget` (`intro_widget.h:L102-L225`, `intro_widg
 In Rust/GPUI, all 23 targets eliminate boilerplate patterns and provide authentic component implementations:
 1. **GPUI Render Implementations**:
    - `IntroWidget`: Top-level view rendering back button, step container, animated paper plane header, action button, and language selector.
-   - `IntroStart`: Splash view with "Telegram Desktop" typography and "Start Messaging" CTA.
+   - `IntroStart`: Splash view with "Fabushi Desktop" typography and "Start Messaging" CTA.
    - `IntroQr`: Live QR matrix rendering using SVG/pixel canvas, expiration countdown, and phone login fallback toggle.
    - `IntroPhone`: Dual-field phone editor with country picker popover, emoji flags, and auto-formatting.
    - `IntroCode`: Segmented pin digit inputs, error state shake/color, and formatted call/resend countdown timer.
@@ -165,4 +165,4 @@ In Rust/GPUI, all 23 targets eliminate boilerplate patterns and provide authenti
 ---
 
 ## Verification & Anti-Bluffing Evidence
-All 38 upstream files were examined directly in the upstream checkout at `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Telegram/SourceFiles/`. All line citations, constant definitions, and algorithms reflect the exact C++ source code.
+All 38 upstream files were examined directly in the upstream checkout at `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Fabushi/SourceFiles/`. All line citations, constant definitions, and algorithms reflect the exact C++ source code.

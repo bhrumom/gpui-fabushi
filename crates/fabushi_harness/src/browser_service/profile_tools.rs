@@ -62,7 +62,7 @@ pub const BROWSER_PROFILE_BM25_TAGS: &[&str] = &[
     "自检",
 ];
 
-/// Canonical schema descriptor shared between `FabushiToolCatalog` and `gpui_telegram_agent`.
+/// Canonical schema descriptor shared between `FabushiToolCatalog` and `fabushi_agent`.
 #[derive(Debug, Clone)]
 pub struct BrowserProfileToolSpec {
     pub name: &'static str,

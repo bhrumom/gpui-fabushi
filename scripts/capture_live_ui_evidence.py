@@ -2,7 +2,7 @@
 """Capture live macOS GPUI window screenshots against the Cloud server.
 
 Seeds real Alice & Bob accounts, contacts, group/topic, poll, call, and ACP task
-on `http://34.46.77.133:8080`, drives the real packaged `GPUI Telegram.app`
+on `http://34.46.77.133:8080`, drives the real packaged `Fabushi.app`
 binary (`1280x820`) via macOS `CGEvent` shortcuts/clicks/keystrokes, captures
 all 17 window PNGs using `/usr/sbin/screencapture -x -o -l <wid>`, validates PNG
 headers and byte sizes (> 10 KB), verifies live composer roundtrip persistence
@@ -26,7 +26,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_APP_BIN = (
-    REPO_ROOT / "dist" / "GPUI Telegram.app" / "Contents" / "MacOS" / "gpui_telegram_desktop"
+    REPO_ROOT / "dist" / "Fabushi.app" / "Contents" / "MacOS" / "gpui_telegram_desktop"
 )
 DEFAULT_OUT_DIR = REPO_ROOT / "docs" / "verification" / "fusion-20261108" / "ui-evidence"
 DEFAULT_SERVER_URL = "http://34.46.77.133:8080"
@@ -500,7 +500,7 @@ def seed_live_cloud_world(api: CloudApi) -> dict[str, Any]:
     st, grp = api.request(
         "POST",
         "/api/v1/chats",
-        {"title": "GPUI Telegram Engineering", "chat_type": "group", "is_forum": True},
+        {"title": "Fabushi Engineering", "chat_type": "group", "is_forum": True},
         token=alice["token"],
     )
     if st not in (200, 201) or not grp.get("chat_id"):
@@ -532,7 +532,7 @@ def seed_live_cloud_world(api: CloudApi) -> dict[str, Any]:
         api.request(
             "POST",
             f"/api/v1/chats/{int(chan['chat_id'])}/messages",
-            {"text": "GPUI Telegram Desktop v1.0.0 live Cloud release verified."},
+            {"text": "Fabushi Desktop v1.0.0 live Cloud release verified."},
             token=alice["token"],
         )
         api.request(
@@ -925,7 +925,7 @@ def run_capture(app_bin: Path, server_url: str, out_dir: Path) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Capture 17 live GPUI Telegram Desktop UI screenshots")
+    parser = argparse.ArgumentParser(description="Capture 17 live Fabushi Desktop UI screenshots")
     parser.add_argument("--server-url", default=DEFAULT_SERVER_URL)
     parser.add_argument("--app-bin", type=Path, default=DEFAULT_APP_BIN)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)

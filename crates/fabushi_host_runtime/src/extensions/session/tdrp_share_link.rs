@@ -1,4 +1,4 @@
-//! Telegram / TDRP Share Comments, Deep Link Sharing, and Destination Messaging.
+//! Fabushi / TDRP Share Comments, Deep Link Sharing, and Destination Messaging.
 
 use super::*;
 

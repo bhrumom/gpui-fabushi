@@ -23,7 +23,7 @@
   #define OutBaseFilename "Fabushi-" + AppVersion + "-windows-x86_64-setup"
 #endif
 #ifndef IconPath
-  #define IconPath "..\..\crates\gpui_telegram_desktop\assets\AppIcon.ico"
+  #define IconPath "..\..\crates\fabushi_desktop\assets\AppIcon.ico"
 #endif
 
 [Setup]
@@ -32,9 +32,9 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher=Fabushi Contributors
-AppPublisherURL=https://github.com/bhrumom/gpui-telegram
-AppSupportURL=https://github.com/bhrumom/gpui-telegram/releases
-AppUpdatesURL=https://github.com/bhrumom/gpui-telegram/releases
+AppPublisherURL=https://github.com/bhrumom/gpui-fabushi
+AppSupportURL=https://github.com/bhrumom/gpui-fabushi/releases
+AppUpdatesURL=https://github.com/bhrumom/gpui-fabushi/releases
 DefaultDirName={autopf}\{#InstallDirName}
 DefaultGroupName={#AppName}
 AllowNoIcons=yes

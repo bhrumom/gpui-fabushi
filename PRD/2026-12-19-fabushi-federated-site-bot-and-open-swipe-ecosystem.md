@@ -1,7 +1,7 @@
 # PRD：Fabushi 去中心化开放生态与 Site-as-a-Bot「刷一刷」协议（`fabushi.site/v1`）
 
 - **文档日期**：2026-12-19
-- **涵盖层级**：Layer 0（`browser-policy`）、Layer 1（`crates/fabushi_harness/src/federation/*` + `server_ops`）、Layer 3（`crates/gpui_telegram_server`、`crates/gpui_telegram_cli`、`crates/gpui_telegram_desktop`）
+- **涵盖层级**：Layer 0（`browser-policy`）、Layer 1（`crates/fabushi_harness/src/federation/*` + `server_ops`）、Layer 3（`crates/fabushi_server`、`crates/fabushi_cli`、`crates/fabushi_desktop`）
 - **治理依据**：严格遵守根目录 [`AGENTS.md`](../AGENTS.md) 四层单一内核铁律、统一品牌 `Fabushi`、单文件 `<= 800` 行棘轮（H1）、零告警压制与零生产测试开关（H2/R1）、零假 Stub（H4）、CLI 零反向依赖 Desktop（H5）与 6 条工程保护红线。
 
 ---
@@ -117,11 +117,11 @@
    - `discovery.rs`：基于 [`SafeHttpClient`](../crates/fabushi_harness/src/security/http_client.rs) 的 SSRF 加固自动发现与实时同步器（单响应硬上限 `2 MiB`、禁私网/环回/云元数据、重定向复检）；
    - `store.rs`：`FabushiFederationService` 持久化于 `FabushiStateDb` 的 `kv_state` 命名空间（`fed:site:*` / `fed:items:*`，零破坏现有 `CURRENT_SCHEMA_VERSION = 12` 迁移约束），联动 `FabushiBotsOps` 创建/更新 Site-as-a-Bot `BotRecord`，通过 `scan_skill_content` 拦截高危 Skill 注入，支持同源受控 `invoke_site_skill` 与基于 `reco_embed` 128 维向量的多源去重个性化重排；
    - 每个文件严格控制在 `<= 650` 行（远低于 H1 `800` 行上限）。
-2. **Layer 3 Server（`crates/gpui_telegram_server/src/routes/fabushi_federation.rs`）**：
+2. **Layer 3 Server（`crates/fabushi_server/src/routes/fabushi_federation.rs`）**：
    - 挂载在规范前缀 `/api/v1/fabushi/federation/*`（`discover`、`sites`、`sites/{domain}`、`sites/{domain}/sync`、`sites/{domain}/skills/{slug}/invoke`、`feed`、`apps`），严格按 `AuthBearer` 用户租户隔离。
-3. **Layer 3 CLI（`crates/gpui_telegram_cli`）**：
-   - 新增 `fabushi federation <discover|connect|list|sync|feed|apps|invoke|remove>`，纯走规范 HTTP API，严格维持 H5（零依赖 `gpui_telegram_desktop`）。
-4. **Layer 3 Desktop（`crates/gpui_telegram_desktop/src/views/scenes/` + `app_shell/`）**：
+3. **Layer 3 CLI（`crates/fabushi_cli`）**：
+   - 新增 `fabushi federation <discover|connect|list|sync|feed|apps|invoke|remove>`，纯走规范 HTTP API，严格维持 H5（零依赖 `fabushi_desktop`）。
+4. **Layer 3 Desktop（`crates/fabushi_desktop/src/views/scenes/` + `app_shell/`）**：
    - `FabushiLocalHarness` 挂载本地 per-account `FabushiFederationService`（离线本地优先，不强依赖中心服务器登录）；
    - 「刷一刷」`+ 发布 / 接入` 弹窗新增 **`外部网站接入`** 模式（含 `sarvakosa.com` 一键快捷填充 + 已接入站点 Bot 列表、Skills 数与同步/移除操作）；
    - 已接入站点的应用（小程序/小游戏）与内容流自动转换为带站点 Bot 身份（`is_bot: true`, `@domain`）的 `HostedUrl` 交互卡片，直接汇入 120Hz 4-Slot 实时滑屏舞台。

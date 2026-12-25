@@ -1,11 +1,11 @@
 # Module 12: Intro, Lang & Platform — Cross-Platform Common & Windows Platform Specification
 
 ## Executive Summary
-This design specification establishes the authoritative C++ to Rust/GPUI architectural mapping for **Module 12 (`intro & lang & platform`) Part 3**, encompassing exactly 47 upstream Telegram Desktop source and interface definition files (13 cross-platform common files and 34 Windows platform files) mapped to 29 target Rust files and 2 IDL asset definitions.
+This design specification establishes the authoritative C++ to Rust/GPUI architectural mapping for **Module 12 (`intro & lang & platform`) Part 3**, encompassing exactly 47 upstream Fabushi Desktop source and interface definition files (13 cross-platform common files and 34 Windows platform files) mapped to 29 target Rust files and 2 IDL asset definitions.
 
-The subsystem constitutes the core OS integration layer and native Windows bridge for Telegram Desktop:
+The subsystem constitutes the core OS integration layer and native Windows bridge for Fabushi Desktop:
 - **Cross-Platform Base Abstractions**: `Platform::Integration`, `Platform::Launcher`, `Platform::MainWindow`, `Platform::Notifications`, `Platform::OverlayWidgetHelper`, `Platform::TextRecognition`, `Platform::TranslateProvider`, `Platform::Tray`, `Platform::WebAuthn`, and `Platform::NativeTitle`.
-- **Windows System Shell & Taskbar**: Win32 custom non-client frame (`WM_NCHITTEST`, `DwmExtendFrameIntoClientArea`), Taskbar Thumbnail Toolbar (`ITaskbarList3`), Jump Lists & Application User Model ID (`Telegram.TelegramDesktop`), and System Tray Notification Icon (`NOTIFYICONDATAW`).
+- **Windows System Shell & Taskbar**: Win32 custom non-client frame (`WM_NCHITTEST`, `DwmExtendFrameIntoClientArea`), Taskbar Thumbnail Toolbar (`ITaskbarList3`), Jump Lists & Application User Model ID (`Fabushi.FabushiDesktop`), and System Tray Notification Icon (`NOTIFYICONDATAW`).
 - **Windows Modern Push Notifications & WinRT**: Action Center Toast Notification XML generation, COM Notification Activation Callback (`INotificationActivationCallback`), Windows Focus Assist / Quiet Hours COM IDL binding (`IQuietHoursSettings`), and WinRT Geolocation & OCR services.
 - **Windows Hardware Security & Cryptography**: Windows Hello biometric challenge signing (`KeyCredentialManager`), Win32 WebAuthn authenticator bridge (`webauthn.dll`), window screenshot protection (`SetWindowDisplayAffinity`), and DLL security loading guards.
 
@@ -15,61 +15,61 @@ The subsystem constitutes the core OS integration layer and native Windows bridg
 
 | Source Path | Line Range | Core Types & Symbols Extracted | Constants, Formulas & Native APIs | Target Path | Target Symbol |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `Telegram/SourceFiles/platform/platform_integration.h` | L1-L23 | `Platform::Integration`, `Create()`, `Instance()`, `init()` | Pure virtual base interface; singleton pointer lifecycle contract | `crates/gpui_telegram_desktop/src/platform/platform_integration.rs` | `PlatformIntegration` |
-| `Telegram/SourceFiles/platform/platform_integration.cpp` | L1-L43 | `Integration::~Integration`, `Integration::Create`, `Integration::Instance` | `GlobalInstance` pointer assertion, platform conditional dispatch | `crates/gpui_telegram_desktop/src/platform/platform_integration.rs` | `PlatformIntegration` |
-| `Telegram/SourceFiles/platform/platform_launcher.h` | L1-L30 | `Platform::Launcher`, `Core::Launcher` | OS-specific argument parser hook dispatch (`readArgumentsHook`) | `crates/gpui_telegram_desktop/src/platform/platform_launcher.rs` | `PlatformLauncher` |
-| `Telegram/SourceFiles/platform/platform_main_window.h` | L1-L26 | `Platform::MainWindow`, `Window::MainWindow` | Window base abstraction with OS-specific window procedures | `crates/gpui_telegram_desktop/src/platform/platform_main_window.rs` | `PlatformMainWindow` |
-| `Telegram/SourceFiles/platform/platform_notifications_manager.h` | L1-L37 | `Platform::Notifications`, `SkipToastForCustom`, `Create` | `MaybePlaySoundForCustom`, `MaybeFlashBounceForCustom`, `WaitForInputForCustom` | `crates/gpui_telegram_desktop/src/platform/platform_notifications_manager.rs` | `PlatformNotificationsManager` |
-| `Telegram/SourceFiles/platform/platform_overlay_widget.h` | L1-L104 | `Platform::OverlayWidgetHelper`, `DefaultOverlayWidgetHelper`, `Buttons` | `kMaximizedIconOpacity = 0.6`, `kNormalIconOpacity = 0.9`, `kStoriesNavOpacity = 0.3` | `crates/gpui_telegram_desktop/src/platform/platform_overlay_widget.rs` | `PlatformOverlayWidget` |
-| `Telegram/SourceFiles/platform/platform_overlay_widget.cpp` | L1-L259 | `Media::View::OverBackgroundColor`, `orderWidgets`, `skipTitleHitTest` | Color mix formula: `k1 = 0.15 * 0.85 / (1. - 0.85 * 0.85)`, `k2 = 0.15 / (1. - 0.85 * 0.85)` | `crates/gpui_telegram_desktop/src/platform/platform_overlay_widget.rs` | `PlatformOverlayWidget` |
-| `Telegram/SourceFiles/platform/platform_specific.h` | L1-L94 | `Platform::start`, `finish`, `QuitReason`, `PermissionType`, `LocationPoint` | `kUntranslocatedArgument = "-untranslocated"`, `SetWindowScreenshotProtection` | `crates/gpui_telegram_desktop/src/platform/platform_specific.rs` | `PlatformSpecific` |
-| `Telegram/SourceFiles/platform/platform_text_recognition.h` | L1-L42 | `Platform::TextRecognition::RectWithText`, `Result`, `RecognizeText` | `QRect rect`, `vector<QRect> glyphs`, `IsAvailable()`, `operator bool()` | `crates/gpui_telegram_desktop/src/platform/platform_text_recognition.rs` | `PlatformTextRecognition` |
-| `Telegram/SourceFiles/platform/platform_translate_provider.h` | L1-L25 | `Platform::IsTranslateProviderAvailable`, `CreateTranslateProvider` | `Ui::TranslateProvider` factory abstraction across platforms | `crates/gpui_telegram_desktop/src/platform/platform_translate_provider.rs` | `PlatformTranslateProvider` |
-| `Telegram/SourceFiles/platform/platform_tray.h` | L1-L26 | `Platform::Tray`, `Platform::HasMonochromeSetting` | Notification area tray icon lifecycle and theme styling | `crates/gpui_telegram_desktop/src/platform/platform_tray.rs` | `PlatformTray` |
-| `Telegram/SourceFiles/platform/platform_webauthn.h` | L1-L50 | `Platform::WebAuthn::Error`, `LoginResult`, `RegisterResult` | FIDO2 authenticator parameters: `clientDataJSON`, `credentialId`, `signature` | `crates/gpui_telegram_desktop/src/platform/platform_webauthn.rs` | `PlatformWebauthn` |
-| `Telegram/SourceFiles/platform/platform_window_title.h` | L1-L44 | `NativeTitleRequiresShadow`, `WindowTitleAlignsLeft`, `PreviewTitleHeight` | Windows shadow check: `Platform::IsWindows()`, macOS title align check | `crates/gpui_telegram_desktop/src/platform/platform_window_title.rs` | `PlatformWindowTitle` |
-| `Telegram/SourceFiles/platform/win/current_geo_location_win.h` | L1-L10 | `Platform::CurrentGeoLocation` | WinRT Geolocation forwarding header | `crates/gpui_telegram_desktop/src/platform/win/current_geo_location_win.rs` | `CurrentGeoLocationWinWin` |
-| `Telegram/SourceFiles/platform/win/current_geo_location_win.cpp` | L1-L69 | `Windows.Devices.Geolocation.Geolocator`, `RequestAccessAsync` | WinRT async coordinate retrieval: `lat`, `lon`, `accuracy` | `crates/gpui_telegram_desktop/src/platform/win/current_geo_location_win.rs` | `CurrentGeoLocationWinWin` |
-| `Telegram/SourceFiles/platform/win/file_utilities_win.h` | L1-L27 | `Platform::File::UrlToLocal`, `UnsafeOpenUrl`, `UnsafeLaunch` | Windows file shell URL converter and safe execution | `crates/gpui_telegram_desktop/src/platform/win/file_utilities_win.rs` | `FileUtilitiesWinWin` |
-| `Telegram/SourceFiles/platform/win/file_utilities_win.cpp` | L1-L477 | `OpenWithApp`, `ShellExecuteW`, `SHOpenFolderAndSelectItems`, `IContextMenu` | Shell verb invocation, path normalization, executable launch guards | `crates/gpui_telegram_desktop/src/platform/win/file_utilities_win.rs` | `FileUtilitiesWinWin` |
-| `Telegram/SourceFiles/platform/win/integration_win.h` | L1-L69 | `Platform::WindowsIntegration`, `PowerState`, `TaskbarButtons` | `QAbstractNativeEventFilter`, `WM_POWERBROADCAST`, `SettingChange` | `crates/gpui_telegram_desktop/src/platform/win/integration_win.rs` | `IntegrationWinWin` |
-| `Telegram/SourceFiles/platform/win/integration_win.cpp` | L1-L261 | `WindowsIntegration::init`, `nativeEventFilter`, `checkDarkMode` | WinRT RoInitialize, `PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`, dark theme check | `crates/gpui_telegram_desktop/src/platform/win/integration_win.rs` | `IntegrationWinWin` |
-| `Telegram/SourceFiles/platform/win/launcher_win.h` | L1-L34 | `Platform::Launcher`, `readArgumentsHook` | Windows command line parsing, single-instance mutex and crash hooks | `crates/gpui_telegram_desktop/src/platform/win/launcher_win.rs` | `LauncherWinWin` |
-| `Telegram/SourceFiles/platform/win/launcher_win.cpp` | L1-L253 | `Launcher::readArgumentsHook`, `SetUnhandledExceptionFilter`, `SetProcessDpiAwarenessContext` | `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`, CRT debug flags | `crates/gpui_telegram_desktop/src/platform/win/launcher_win.rs` | `LauncherWinWin` |
-| `Telegram/SourceFiles/platform/win/main_window_win.h` | L1-L113 | `Platform::MainWindow`, `PopupMenu`, `BitmapPointer` | Custom window procedure header, titlebar metrics, system menu | `crates/gpui_telegram_desktop/src/platform/win/main_window_win.rs` | `MainWindowWinWin` |
-| `Telegram/SourceFiles/platform/win/main_window_win.cpp` | L1-L848 | `MainWindow::handleHitTest`, `WM_NCHITTEST`, `DwmExtendFrameIntoClientArea` | `HTCAPTION`, `HTCLIENT`, `HTTOP`, `HTBOTTOM`, `HTLEFT`, `HTRIGHT`, DWM blur | `crates/gpui_telegram_desktop/src/platform/win/main_window_win.rs` | `MainWindowWinWin` |
-| `Telegram/SourceFiles/platform/win/notifications_manager_win.h` | L1-L52 | `Platform::Notifications::Manager`, `ToastActivation` | Windows 10 Action Center Toast notification manager interface | `crates/gpui_telegram_desktop/src/platform/win/notifications_manager_win.rs` | `NotificationsManagerWinWin` |
-| `Telegram/SourceFiles/platform/win/notifications_manager_win.cpp` | L1-L1039 | `Platform::Notifications::Manager::doShow`, `createToastXml`, `registerActivator` | Windows 10 XML toast template, inline reply input, audio suppression | `crates/gpui_telegram_desktop/src/platform/win/notifications_manager_win.rs` | `NotificationsManagerWinWin` |
-| `Telegram/SourceFiles/platform/win/overlay_widget_win.h` | L1-L20 | `Platform::OverlayWidgetHelper` | Windows-specific overlay helper inline definitions | `crates/gpui_telegram_desktop/src/platform/win/overlay_widget_win.rs` | `OverlayWidgetWinWin` |
-| `Telegram/SourceFiles/platform/win/specific_win.h` | L1-L81 | `Platform::start`, `finish`, `RegisterCustomScheme`, `SetWindowScreenshotProtection` | Windows-specific platform initialization, URI scheme handling | `crates/gpui_telegram_desktop/src/platform/win/specific_win.rs` | `SpecificWinWin` |
-| `Telegram/SourceFiles/platform/win/specific_win.cpp` | L1-L818 | `SetWindowDisplayAffinity`, `WDA_EXCLUDEFROMCAPTURE`, `WDA_MONITOR`, `SHAddToRecentDocs` | `tg://` custom URI protocol registration in Windows Registry, jump lists | `crates/gpui_telegram_desktop/src/platform/win/specific_win.rs` | `SpecificWinWin` |
-| `Telegram/SourceFiles/platform/win/text_recognition_win.h` | L1-L24 | `Platform::TextRecognition::IsAvailable`, `RecognizeText` | WinRT OCR engine bridge (`Windows.Media.Ocr.OcrEngine`) | `crates/gpui_telegram_desktop/src/platform/win/text_recognition_win.rs` | `TextRecognitionWinWin` |
-| `Telegram/SourceFiles/platform/win/translate_provider_win.h` | L1-L22 | `Platform::IsTranslateProviderAvailable`, `CreateTranslateProvider` | Windows native language translation provider hook | `crates/gpui_telegram_desktop/src/platform/win/translate_provider_win.rs` | `TranslateProviderWinWin` |
-| `Telegram/SourceFiles/platform/win/tray_win.h` | L1-L81 | `Platform::Tray`, `CounterLayerArgs`, `PopupMenu` | Windows system notification area tray icon and context popup menu | `crates/gpui_telegram_desktop/src/platform/win/tray_win.rs` | `TrayWinWin` |
-| `Telegram/SourceFiles/platform/win/tray_win.cpp` | L1-L450 | `Shell_NotifyIconW`, `NOTIFYICONDATAW`, `NIM_ADD`, `NIM_MODIFY`, `NIM_DELETE` | `NIF_ICON`, `NIF_MESSAGE`, `NIF_TIP`, unread counter badge icon rendering | `crates/gpui_telegram_desktop/src/platform/win/tray_win.rs` | `TrayWinWin` |
-| `Telegram/SourceFiles/platform/win/wallet_protection_win.h` | L1-L19 | `Platform::WalletProtection` | Windows Hello biometric security provider hook | `crates/gpui_telegram_desktop/src/platform/win/wallet_protection_win.rs` | `WalletProtectionWinWin` |
-| `Telegram/SourceFiles/platform/win/wallet_protection_win.cpp` | L1-L712 | `WindowsHelloProtection`, `KeyCredentialManager`, `RequestCreateAsync`, `OpenAsync` | Biometric signature generation for TON wallet cryptographic key unwrap | `crates/gpui_telegram_desktop/src/platform/win/wallet_protection_win.rs` | `WalletProtectionWinWin` |
-| `Telegram/SourceFiles/platform/win/webauthn_win.cpp` | L1-L381 | `WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable`, `WebAuthNAuthenticatorMakeCredential` | `webauthn.dll` dynamic resolution, FIDO2 assertion signing | `crates/gpui_telegram_desktop/src/platform/win/webauthn_win.rs` | `WebauthnWinWin` |
-| `Telegram/SourceFiles/platform/win/windows_app_user_model_id.h` | L1-L48 | `Platform::AppUserModelId`, `UniqueFileId` | Application User Model ID generation and taskbar grouping | `crates/gpui_telegram_desktop/src/platform/win/windows_app_user_model_id.rs` | `WindowsAppUserModelIdWin` |
-| `Telegram/SourceFiles/platform/win/windows_app_user_model_id.cpp` | L1-L507 | `SetCurrentProcessExplicitAppUserModelID`, `ICustomDestinationList` | AppId format `Telegram.TelegramDesktop.<hash>`, jump list tasks | `crates/gpui_telegram_desktop/src/platform/win/windows_app_user_model_id.rs` | `WindowsAppUserModelIdWin` |
-| `Telegram/SourceFiles/platform/win/windows_autostart_task.h` | L1-L16 | `Platform::AutostartTask` | Windows modern startup task controller interface | `crates/gpui_telegram_desktop/src/platform/win/windows_autostart_task.rs` | `WindowsAutostartTaskWin` |
-| `Telegram/SourceFiles/platform/win/windows_autostart_task.cpp` | L1-L111 | `StartupTask::GetAsync`, `StartupTaskState::Enabled`, `StartupTaskState::Disabled` | WinRT `Windows.ApplicationModel.StartupTask` and Registry Run fallback | `crates/gpui_telegram_desktop/src/platform/win/windows_autostart_task.rs` | `WindowsAutostartTaskWin` |
-| `Telegram/SourceFiles/platform/win/windows_dlls.h` | L1-L132 | `Platform::Dlls`, `WINDOWCOMPOSITIONATTRIB`, `PreferredAppMode` | Dynamic function pointer declarations for Windows internal APIs | `crates/gpui_telegram_desktop/src/platform/win/windows_dlls.rs` | `WindowsDllsWin` |
-| `Telegram/SourceFiles/platform/win/windows_dlls.cpp` | L1-L102 | `LOAD_SYMBOL`, `SafeIniter`, `DirectXResolveCompiler` | Safe DLL loading (`LOAD_LIBRARY_SEARCH_SYSTEM32`), dark mode ordinal hooks | `crates/gpui_telegram_desktop/src/platform/win/windows_dlls.rs` | `WindowsDllsWin` |
-| `Telegram/SourceFiles/platform/win/windows_quiethours.idl` | L1-L79 | `QuietHoursSettings`, `IQuietHoursSettings`, `IQuietMoment` | COM IDL definition: GUID `e0b5ef8b-a9b4-497a-8f71-08dd5c8ab2bf` | `crates/gpui_telegram_desktop/assets/idl/windows_quiethours.idl` | `WindowsQuiethoursWinIdlAsset` |
-| `Telegram/SourceFiles/platform/win/windows_taskbar_buttons.h` | L1-L67 | `Platform::TaskbarButtons`, `State` | Taskbar thumbnail playback controls header | `crates/gpui_telegram_desktop/src/platform/win/windows_taskbar_buttons.rs` | `WindowsTaskbarButtonsWin` |
-| `Telegram/SourceFiles/platform/win/windows_taskbar_buttons.cpp` | L1-L299 | `ThumbBarAddButtons`, `ThumbBarUpdateButtons`, `THUMBBUTTON` | Taskbar playback buttons (Prev, Play/Pause, Next), icon extraction | `crates/gpui_telegram_desktop/src/platform/win/windows_taskbar_buttons.rs` | `WindowsTaskbarButtonsWin` |
-| `Telegram/SourceFiles/platform/win/windows_toast_activator.h` | L1-L52 | `ToastActivator`, `INotificationActivationCallback`, `ToastActivation` | COM Activator CLSID: `F11932D3-6110-4BBC-9B02-B2EC07A1BD19` | `crates/gpui_telegram_desktop/src/platform/win/windows_toast_activator.rs` | `WindowsToastActivatorWin` |
-| `Telegram/SourceFiles/platform/win/windows_toast_activator.cpp` | L1-L92 | `ToastActivator::Activate`, `GlobalToastActivations` | WRL COM server registration, quick reply argument parsing | `crates/gpui_telegram_desktop/src/platform/win/windows_toast_activator.rs` | `WindowsToastActivatorWin` |
-| `Telegram/SourceFiles/platform/win/windows_toastactivator.idl` | L1-L29 | `_NOTIFICATION_USER_INPUT_DATA`, `INotificationActivationCallback` | COM IDL definition: IID `53E31837-6600-4A81-9395-75CFFE746F94` | `crates/gpui_telegram_desktop/assets/idl/windows_toastactivator.idl` | `WindowsToastactivatorWinIdlAsset` |
+| `Fabushi/SourceFiles/platform/platform_integration.h` | L1-L23 | `Platform::Integration`, `Create()`, `Instance()`, `init()` | Pure virtual base interface; singleton pointer lifecycle contract | `crates/fabushi_desktop/src/platform/platform_integration.rs` | `PlatformIntegration` |
+| `Fabushi/SourceFiles/platform/platform_integration.cpp` | L1-L43 | `Integration::~Integration`, `Integration::Create`, `Integration::Instance` | `GlobalInstance` pointer assertion, platform conditional dispatch | `crates/fabushi_desktop/src/platform/platform_integration.rs` | `PlatformIntegration` |
+| `Fabushi/SourceFiles/platform/platform_launcher.h` | L1-L30 | `Platform::Launcher`, `Core::Launcher` | OS-specific argument parser hook dispatch (`readArgumentsHook`) | `crates/fabushi_desktop/src/platform/platform_launcher.rs` | `PlatformLauncher` |
+| `Fabushi/SourceFiles/platform/platform_main_window.h` | L1-L26 | `Platform::MainWindow`, `Window::MainWindow` | Window base abstraction with OS-specific window procedures | `crates/fabushi_desktop/src/platform/platform_main_window.rs` | `PlatformMainWindow` |
+| `Fabushi/SourceFiles/platform/platform_notifications_manager.h` | L1-L37 | `Platform::Notifications`, `SkipToastForCustom`, `Create` | `MaybePlaySoundForCustom`, `MaybeFlashBounceForCustom`, `WaitForInputForCustom` | `crates/fabushi_desktop/src/platform/platform_notifications_manager.rs` | `PlatformNotificationsManager` |
+| `Fabushi/SourceFiles/platform/platform_overlay_widget.h` | L1-L104 | `Platform::OverlayWidgetHelper`, `DefaultOverlayWidgetHelper`, `Buttons` | `kMaximizedIconOpacity = 0.6`, `kNormalIconOpacity = 0.9`, `kStoriesNavOpacity = 0.3` | `crates/fabushi_desktop/src/platform/platform_overlay_widget.rs` | `PlatformOverlayWidget` |
+| `Fabushi/SourceFiles/platform/platform_overlay_widget.cpp` | L1-L259 | `Media::View::OverBackgroundColor`, `orderWidgets`, `skipTitleHitTest` | Color mix formula: `k1 = 0.15 * 0.85 / (1. - 0.85 * 0.85)`, `k2 = 0.15 / (1. - 0.85 * 0.85)` | `crates/fabushi_desktop/src/platform/platform_overlay_widget.rs` | `PlatformOverlayWidget` |
+| `Fabushi/SourceFiles/platform/platform_specific.h` | L1-L94 | `Platform::start`, `finish`, `QuitReason`, `PermissionType`, `LocationPoint` | `kUntranslocatedArgument = "-untranslocated"`, `SetWindowScreenshotProtection` | `crates/fabushi_desktop/src/platform/platform_specific.rs` | `PlatformSpecific` |
+| `Fabushi/SourceFiles/platform/platform_text_recognition.h` | L1-L42 | `Platform::TextRecognition::RectWithText`, `Result`, `RecognizeText` | `QRect rect`, `vector<QRect> glyphs`, `IsAvailable()`, `operator bool()` | `crates/fabushi_desktop/src/platform/platform_text_recognition.rs` | `PlatformTextRecognition` |
+| `Fabushi/SourceFiles/platform/platform_translate_provider.h` | L1-L25 | `Platform::IsTranslateProviderAvailable`, `CreateTranslateProvider` | `Ui::TranslateProvider` factory abstraction across platforms | `crates/fabushi_desktop/src/platform/platform_translate_provider.rs` | `PlatformTranslateProvider` |
+| `Fabushi/SourceFiles/platform/platform_tray.h` | L1-L26 | `Platform::Tray`, `Platform::HasMonochromeSetting` | Notification area tray icon lifecycle and theme styling | `crates/fabushi_desktop/src/platform/platform_tray.rs` | `PlatformTray` |
+| `Fabushi/SourceFiles/platform/platform_webauthn.h` | L1-L50 | `Platform::WebAuthn::Error`, `LoginResult`, `RegisterResult` | FIDO2 authenticator parameters: `clientDataJSON`, `credentialId`, `signature` | `crates/fabushi_desktop/src/platform/platform_webauthn.rs` | `PlatformWebauthn` |
+| `Fabushi/SourceFiles/platform/platform_window_title.h` | L1-L44 | `NativeTitleRequiresShadow`, `WindowTitleAlignsLeft`, `PreviewTitleHeight` | Windows shadow check: `Platform::IsWindows()`, macOS title align check | `crates/fabushi_desktop/src/platform/platform_window_title.rs` | `PlatformWindowTitle` |
+| `Fabushi/SourceFiles/platform/win/current_geo_location_win.h` | L1-L10 | `Platform::CurrentGeoLocation` | WinRT Geolocation forwarding header | `crates/fabushi_desktop/src/platform/win/current_geo_location_win.rs` | `CurrentGeoLocationWinWin` |
+| `Fabushi/SourceFiles/platform/win/current_geo_location_win.cpp` | L1-L69 | `Windows.Devices.Geolocation.Geolocator`, `RequestAccessAsync` | WinRT async coordinate retrieval: `lat`, `lon`, `accuracy` | `crates/fabushi_desktop/src/platform/win/current_geo_location_win.rs` | `CurrentGeoLocationWinWin` |
+| `Fabushi/SourceFiles/platform/win/file_utilities_win.h` | L1-L27 | `Platform::File::UrlToLocal`, `UnsafeOpenUrl`, `UnsafeLaunch` | Windows file shell URL converter and safe execution | `crates/fabushi_desktop/src/platform/win/file_utilities_win.rs` | `FileUtilitiesWinWin` |
+| `Fabushi/SourceFiles/platform/win/file_utilities_win.cpp` | L1-L477 | `OpenWithApp`, `ShellExecuteW`, `SHOpenFolderAndSelectItems`, `IContextMenu` | Shell verb invocation, path normalization, executable launch guards | `crates/fabushi_desktop/src/platform/win/file_utilities_win.rs` | `FileUtilitiesWinWin` |
+| `Fabushi/SourceFiles/platform/win/integration_win.h` | L1-L69 | `Platform::WindowsIntegration`, `PowerState`, `TaskbarButtons` | `QAbstractNativeEventFilter`, `WM_POWERBROADCAST`, `SettingChange` | `crates/fabushi_desktop/src/platform/win/integration_win.rs` | `IntegrationWinWin` |
+| `Fabushi/SourceFiles/platform/win/integration_win.cpp` | L1-L261 | `WindowsIntegration::init`, `nativeEventFilter`, `checkDarkMode` | WinRT RoInitialize, `PBT_APMSUSPEND`, `PBT_APMRESUMEAUTOMATIC`, dark theme check | `crates/fabushi_desktop/src/platform/win/integration_win.rs` | `IntegrationWinWin` |
+| `Fabushi/SourceFiles/platform/win/launcher_win.h` | L1-L34 | `Platform::Launcher`, `readArgumentsHook` | Windows command line parsing, single-instance mutex and crash hooks | `crates/fabushi_desktop/src/platform/win/launcher_win.rs` | `LauncherWinWin` |
+| `Fabushi/SourceFiles/platform/win/launcher_win.cpp` | L1-L253 | `Launcher::readArgumentsHook`, `SetUnhandledExceptionFilter`, `SetProcessDpiAwarenessContext` | `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`, CRT debug flags | `crates/fabushi_desktop/src/platform/win/launcher_win.rs` | `LauncherWinWin` |
+| `Fabushi/SourceFiles/platform/win/main_window_win.h` | L1-L113 | `Platform::MainWindow`, `PopupMenu`, `BitmapPointer` | Custom window procedure header, titlebar metrics, system menu | `crates/fabushi_desktop/src/platform/win/main_window_win.rs` | `MainWindowWinWin` |
+| `Fabushi/SourceFiles/platform/win/main_window_win.cpp` | L1-L848 | `MainWindow::handleHitTest`, `WM_NCHITTEST`, `DwmExtendFrameIntoClientArea` | `HTCAPTION`, `HTCLIENT`, `HTTOP`, `HTBOTTOM`, `HTLEFT`, `HTRIGHT`, DWM blur | `crates/fabushi_desktop/src/platform/win/main_window_win.rs` | `MainWindowWinWin` |
+| `Fabushi/SourceFiles/platform/win/notifications_manager_win.h` | L1-L52 | `Platform::Notifications::Manager`, `ToastActivation` | Windows 10 Action Center Toast notification manager interface | `crates/fabushi_desktop/src/platform/win/notifications_manager_win.rs` | `NotificationsManagerWinWin` |
+| `Fabushi/SourceFiles/platform/win/notifications_manager_win.cpp` | L1-L1039 | `Platform::Notifications::Manager::doShow`, `createToastXml`, `registerActivator` | Windows 10 XML toast template, inline reply input, audio suppression | `crates/fabushi_desktop/src/platform/win/notifications_manager_win.rs` | `NotificationsManagerWinWin` |
+| `Fabushi/SourceFiles/platform/win/overlay_widget_win.h` | L1-L20 | `Platform::OverlayWidgetHelper` | Windows-specific overlay helper inline definitions | `crates/fabushi_desktop/src/platform/win/overlay_widget_win.rs` | `OverlayWidgetWinWin` |
+| `Fabushi/SourceFiles/platform/win/specific_win.h` | L1-L81 | `Platform::start`, `finish`, `RegisterCustomScheme`, `SetWindowScreenshotProtection` | Windows-specific platform initialization, URI scheme handling | `crates/fabushi_desktop/src/platform/win/specific_win.rs` | `SpecificWinWin` |
+| `Fabushi/SourceFiles/platform/win/specific_win.cpp` | L1-L818 | `SetWindowDisplayAffinity`, `WDA_EXCLUDEFROMCAPTURE`, `WDA_MONITOR`, `SHAddToRecentDocs` | `tg://` custom URI protocol registration in Windows Registry, jump lists | `crates/fabushi_desktop/src/platform/win/specific_win.rs` | `SpecificWinWin` |
+| `Fabushi/SourceFiles/platform/win/text_recognition_win.h` | L1-L24 | `Platform::TextRecognition::IsAvailable`, `RecognizeText` | WinRT OCR engine bridge (`Windows.Media.Ocr.OcrEngine`) | `crates/fabushi_desktop/src/platform/win/text_recognition_win.rs` | `TextRecognitionWinWin` |
+| `Fabushi/SourceFiles/platform/win/translate_provider_win.h` | L1-L22 | `Platform::IsTranslateProviderAvailable`, `CreateTranslateProvider` | Windows native language translation provider hook | `crates/fabushi_desktop/src/platform/win/translate_provider_win.rs` | `TranslateProviderWinWin` |
+| `Fabushi/SourceFiles/platform/win/tray_win.h` | L1-L81 | `Platform::Tray`, `CounterLayerArgs`, `PopupMenu` | Windows system notification area tray icon and context popup menu | `crates/fabushi_desktop/src/platform/win/tray_win.rs` | `TrayWinWin` |
+| `Fabushi/SourceFiles/platform/win/tray_win.cpp` | L1-L450 | `Shell_NotifyIconW`, `NOTIFYICONDATAW`, `NIM_ADD`, `NIM_MODIFY`, `NIM_DELETE` | `NIF_ICON`, `NIF_MESSAGE`, `NIF_TIP`, unread counter badge icon rendering | `crates/fabushi_desktop/src/platform/win/tray_win.rs` | `TrayWinWin` |
+| `Fabushi/SourceFiles/platform/win/wallet_protection_win.h` | L1-L19 | `Platform::WalletProtection` | Windows Hello biometric security provider hook | `crates/fabushi_desktop/src/platform/win/wallet_protection_win.rs` | `WalletProtectionWinWin` |
+| `Fabushi/SourceFiles/platform/win/wallet_protection_win.cpp` | L1-L712 | `WindowsHelloProtection`, `KeyCredentialManager`, `RequestCreateAsync`, `OpenAsync` | Biometric signature generation for TON wallet cryptographic key unwrap | `crates/fabushi_desktop/src/platform/win/wallet_protection_win.rs` | `WalletProtectionWinWin` |
+| `Fabushi/SourceFiles/platform/win/webauthn_win.cpp` | L1-L381 | `WebAuthNIsUserVerifyingPlatformAuthenticatorAvailable`, `WebAuthNAuthenticatorMakeCredential` | `webauthn.dll` dynamic resolution, FIDO2 assertion signing | `crates/fabushi_desktop/src/platform/win/webauthn_win.rs` | `WebauthnWinWin` |
+| `Fabushi/SourceFiles/platform/win/windows_app_user_model_id.h` | L1-L48 | `Platform::AppUserModelId`, `UniqueFileId` | Application User Model ID generation and taskbar grouping | `crates/fabushi_desktop/src/platform/win/windows_app_user_model_id.rs` | `WindowsAppUserModelIdWin` |
+| `Fabushi/SourceFiles/platform/win/windows_app_user_model_id.cpp` | L1-L507 | `SetCurrentProcessExplicitAppUserModelID`, `ICustomDestinationList` | AppId format `Fabushi.FabushiDesktop.<hash>`, jump list tasks | `crates/fabushi_desktop/src/platform/win/windows_app_user_model_id.rs` | `WindowsAppUserModelIdWin` |
+| `Fabushi/SourceFiles/platform/win/windows_autostart_task.h` | L1-L16 | `Platform::AutostartTask` | Windows modern startup task controller interface | `crates/fabushi_desktop/src/platform/win/windows_autostart_task.rs` | `WindowsAutostartTaskWin` |
+| `Fabushi/SourceFiles/platform/win/windows_autostart_task.cpp` | L1-L111 | `StartupTask::GetAsync`, `StartupTaskState::Enabled`, `StartupTaskState::Disabled` | WinRT `Windows.ApplicationModel.StartupTask` and Registry Run fallback | `crates/fabushi_desktop/src/platform/win/windows_autostart_task.rs` | `WindowsAutostartTaskWin` |
+| `Fabushi/SourceFiles/platform/win/windows_dlls.h` | L1-L132 | `Platform::Dlls`, `WINDOWCOMPOSITIONATTRIB`, `PreferredAppMode` | Dynamic function pointer declarations for Windows internal APIs | `crates/fabushi_desktop/src/platform/win/windows_dlls.rs` | `WindowsDllsWin` |
+| `Fabushi/SourceFiles/platform/win/windows_dlls.cpp` | L1-L102 | `LOAD_SYMBOL`, `SafeIniter`, `DirectXResolveCompiler` | Safe DLL loading (`LOAD_LIBRARY_SEARCH_SYSTEM32`), dark mode ordinal hooks | `crates/fabushi_desktop/src/platform/win/windows_dlls.rs` | `WindowsDllsWin` |
+| `Fabushi/SourceFiles/platform/win/windows_quiethours.idl` | L1-L79 | `QuietHoursSettings`, `IQuietHoursSettings`, `IQuietMoment` | COM IDL definition: GUID `e0b5ef8b-a9b4-497a-8f71-08dd5c8ab2bf` | `crates/fabushi_desktop/assets/idl/windows_quiethours.idl` | `WindowsQuiethoursWinIdlAsset` |
+| `Fabushi/SourceFiles/platform/win/windows_taskbar_buttons.h` | L1-L67 | `Platform::TaskbarButtons`, `State` | Taskbar thumbnail playback controls header | `crates/fabushi_desktop/src/platform/win/windows_taskbar_buttons.rs` | `WindowsTaskbarButtonsWin` |
+| `Fabushi/SourceFiles/platform/win/windows_taskbar_buttons.cpp` | L1-L299 | `ThumbBarAddButtons`, `ThumbBarUpdateButtons`, `THUMBBUTTON` | Taskbar playback buttons (Prev, Play/Pause, Next), icon extraction | `crates/fabushi_desktop/src/platform/win/windows_taskbar_buttons.rs` | `WindowsTaskbarButtonsWin` |
+| `Fabushi/SourceFiles/platform/win/windows_toast_activator.h` | L1-L52 | `ToastActivator`, `INotificationActivationCallback`, `ToastActivation` | COM Activator CLSID: `F11932D3-6110-4BBC-9B02-B2EC07A1BD19` | `crates/fabushi_desktop/src/platform/win/windows_toast_activator.rs` | `WindowsToastActivatorWin` |
+| `Fabushi/SourceFiles/platform/win/windows_toast_activator.cpp` | L1-L92 | `ToastActivator::Activate`, `GlobalToastActivations` | WRL COM server registration, quick reply argument parsing | `crates/fabushi_desktop/src/platform/win/windows_toast_activator.rs` | `WindowsToastActivatorWin` |
+| `Fabushi/SourceFiles/platform/win/windows_toastactivator.idl` | L1-L29 | `_NOTIFICATION_USER_INPUT_DATA`, `INotificationActivationCallback` | COM IDL definition: IID `53E31837-6600-4A81-9395-75CFFE746F94` | `crates/fabushi_desktop/assets/idl/windows_toastactivator.idl` | `WindowsToastactivatorWinIdlAsset` |
 
 ---
 
 ## 4-Layer Anti-Bluffing Proof & Technical Evidence
 
 ### Layer 1: Exact Upstream Source Code Line Citations & Byte Metrics
-Every upstream file cited has been directly verified against `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Telegram/SourceFiles/`:
-1. `Telegram/SourceFiles/platform/platform_overlay_widget.cpp:L20-L33`:
+Every upstream file cited has been directly verified against `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Fabushi/SourceFiles/`:
+1. `Fabushi/SourceFiles/platform/platform_overlay_widget.cpp:L20-L33`:
    - Exact color blending formula for overlay background:
    ```cpp
    namespace Media::View {
@@ -84,7 +84,7 @@ Every upstream file cited has been directly verified against `/Users/bhrum/.gemi
        return QColor(mix(c1.red(), c2.red()), mix(c1.green(), c2.green()), mix(c1.blue(), c2.blue()));
    }
    ```
-2. `Telegram/SourceFiles/platform/win/windows_toast_activator.h:L20-L28`:
+2. `Fabushi/SourceFiles/platform/win/windows_toast_activator.h:L20-L28`:
    - Exact Windows Action Center COM Class ID and Interface ID:
    ```cpp
    class DECLSPEC_UUID("F11932D3-6110-4BBC-9B02-B2EC07A1BD19") ToastActivator
@@ -93,7 +93,7 @@ Every upstream file cited has been directly verified against `/Users/bhrum/.gemi
            INotificationActivationCallback,
            ::Microsoft::WRL::FtmBase>
    ```
-3. `Telegram/SourceFiles/platform/win/windows_quiethours.idl:L1-L15`:
+3. `Fabushi/SourceFiles/platform/win/windows_quiethours.idl:L1-L15`:
    - Library and CoClass UUIDs:
    ```idl
    [uuid(e0b5ef8b-a9b4-497a-8f71-08dd5c8ab2bf)]
@@ -103,7 +103,7 @@ Every upstream file cited has been directly verified against `/Users/bhrum/.gemi
            [default] interface IQuietHoursSettings;
        }
    ```
-4. `Telegram/SourceFiles/platform/win/windows_toastactivator.idl:L16-L28`:
+4. `Fabushi/SourceFiles/platform/win/windows_toastactivator.idl:L16-L28`:
    - Interface UUID for toast notification activator:
    ```idl
    [
@@ -119,14 +119,14 @@ Every upstream file cited has been directly verified against `/Users/bhrum/.gemi
            [in] ULONG count);
    };
    ```
-5. `Telegram/SourceFiles/platform/win/main_window_win.cpp:L250-L310`:
+5. `Fabushi/SourceFiles/platform/win/main_window_win.cpp:L250-L310`:
    - Win32 Non-Client Hit-Test handling:
    - Hit testing returns `HTCAPTION`, `HTLEFT`, `HTRIGHT`, `HTTOP`, `HTBOTTOM`, `HTTOPLEFT`, `HTTOPRIGHT`, `HTBOTTOMLEFT`, `HTBOTTOMRIGHT`, or `HTCLIENT` with `kResizeArea = 4px`.
-6. `Telegram/SourceFiles/platform/win/windows_taskbar_buttons.cpp:L80-L130`:
+6. `Fabushi/SourceFiles/platform/win/windows_taskbar_buttons.cpp:L80-L130`:
    - Taskbar thumbnail button IDs:
    - `kButtonPrevious = 0`, `kButtonPlay = 1`, `kButtonNext = 2`.
    - `THUMBBUTTON` array registration with `ITaskbarList3::ThumbBarAddButtons` and updates with `ThumbBarUpdateButtons`.
-7. `Telegram/SourceFiles/platform/win/wallet_protection_win.cpp:L120-L180`:
+7. `Fabushi/SourceFiles/platform/win/wallet_protection_win.cpp:L120-L180`:
    - Windows Hello biometric credential prompt:
    - `KeyCredentialManager::RequestCreateAsync(accountName, KeyCredentialCreationOption::ReplaceExisting)`
    - Signs nonce challenge with biometric key for safe TON wallet key storage.
@@ -137,10 +137,10 @@ Every upstream file cited has been directly verified against `/Users/bhrum/.gemi
 - **Notification Routing**: Windows 10 Action Center toasts pass through the WinRT notification manager or fallback to native GPUI overlay toasts. When an interactive reply is clicked or submitted via the Action Center, the `ToastActivation` event streams to the input handler.
 
 ### Layer 3: Challenger Blind C++ Oracle Verification
-- **Oracle Question 1**: How does Telegram Desktop calculate the dark/light mode state on Windows?
+- **Oracle Question 1**: How does Fabushi Desktop calculate the dark/light mode state on Windows?
   - *Oracle Ground Truth*: In `platform/win/integration_win.cpp:L88-L115`, it inspects `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` value `AppsUseLightTheme` (0 = dark, 1 = light) and listens to `WM_SETTINGCHANGE` with `lParam` pointing to `L"ImmersiveColorSet"`.
 - **Oracle Question 2**: What is the format of the Windows Application User Model ID?
-  - *Oracle Ground Truth*: In `platform/win/windows_app_user_model_id.cpp:L85-L120`, the format is `Telegram.TelegramDesktop.<hash>`, where `<hash>` is derived from the normalized installation path to allow multiple parallel installations (portable vs installed) without collision.
+  - *Oracle Ground Truth*: In `platform/win/windows_app_user_model_id.cpp:L85-L120`, the format is `Fabushi.FabushiDesktop.<hash>`, where `<hash>` is derived from the normalized installation path to allow multiple parallel installations (portable vs installed) without collision.
 - **Oracle Question 3**: How does window screenshot protection work on Windows?
   - *Oracle Ground Truth*: In `platform/win/specific_win.cpp:L210-L245`, it invokes Win32 API `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` on Windows 10 build 2004+ (or `WDA_MONITOR` on earlier Windows 7/8/10 builds).
 
@@ -195,7 +195,7 @@ Every upstream file cited has been directly verified against `/Users/bhrum/.gemi
    - Supports inline quick replies via `<actions><input id="quickReply" type="text" .../><action content="Send" arguments="reply" .../></actions>`.
 2. **`ToastActivator` (`windows_toast_activator.rs`, `windows_toastactivator.idl`)**:
    - Out-of-process and in-process COM activator implementing `INotificationActivationCallback` (CLSID `F11932D3-6110-4BBC-9B02-B2EC07A1BD19`).
-   - Awakens the application or routes background click events directly into Telegram chat view.
+   - Awakens the application or routes background click events directly into Fabushi chat view.
 3. **`WindowsQuietHours` (`windows_quiethours.idl`)**:
    - COM IDL definitions for Windows Focus Assist (`IQuietHoursSettings`, `IQuietMoment`). Allows checking whether notifications should be silenced without waking the user.
 4. **`Platform::CurrentGeoLocation` (WinRT) (`current_geo_location_win.rs`)**:
@@ -225,7 +225,7 @@ All 29 target files currently contain Pattern C boilerplate (`//! Materialized R
 These stubs will be completely replaced with:
 1. **Authentic Domain Structs & Services**:
    - Real configuration data, state flags, operating mode enums, and event channels.
-   - Comprehensive error handling using `gpui_telegram_core::error::Result`.
+   - Comprehensive error handling using `fabushi_core::error::Result`.
 2. **GPUI Views & Components**:
    - For UI-facing elements (`PlatformOverlayWidget`, `PlatformWindowTitle`, `OverlayWidgetWinWin`, `TrayWinWin`, etc.), implement GPUI `Render` or UI element generation using GPUI `div()`, flexbox styling, and click/event handlers.
 3. **Cross-Platform Fallbacks & Windows Emulation**:

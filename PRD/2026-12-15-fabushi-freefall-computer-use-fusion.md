@@ -43,7 +43,7 @@
 | **8** | **Native OS Hardening [macOS / Linux / Windows]（三端原生 OS 加固）** | macOS `SLEventPostToPid` + SCK + AX + Vision OCR；Windows UIA COM 8 模式 + `PostMessageW` + WGC/PrintWindow；Linux `zbus` AT-SPI2 + `x11rb` + Wayland 检测。 | **macOS**：`CGEventField(91/92)` 精准路由 `postToPid`、`TIS` `UCKeyTranslate` 动态键盘布局 + ASCII 兜底 + ≤20 UTF-16 分片、Electron `axType` 200ms 轮询防重打、`IsSecureEventInputEnabled()`、隐私安全遮挡错误（对 LLM 隐藏遮挡应用名）；**Linux**：X11 Composite+Damage `PaintTracker` 防 foreign 窗口残影、AT-SPI 数字角色 `40` + `PRESS_ACTIONS` 白名单、`/proc/<pid>/stat` 末 `)` 解析、Wayland Private 模式拒选 Monitor；**Windows**：`WaitForSingleObject(0)` 防僵尸进程、`ApplicationFrameHost.exe` 实名核验后才归因 UWP `CoreWindow`、`CachedIsPassword().unwrap_or(true)` Fail-Closed、UIA 动作阶梯、`GetMessageW == -1` 触发 `HooksLost` 停机、`SendInput` 半发抬键恢复。 | 全部纯决策逻辑沉淀至 `fabushi_remote_engine/src/platform_guards.rs`（可在 Linux/macOS/Windows CI 全量单测），平台原生层分别落盘至 `macos_screen_capture.m`、`input/{mod,macos_bg,linux_bg,windows_bg}.rs`、`ax_platform/{macos,linux,windows}.rs` 与 `capture/{macos,linux,windows}_window.rs`。 |
 | **9** | **Six-Clock Latency Waterfall & Diagnostics（六时钟延迟瀑布流与诊断）** | `ComputerStreamEventBus` + `TrajectoryStore` + `ffmpeg` 回放拼接；离线零鉴权 `fabushi computer doctor\|status\|permissions` CLI 诊断。 | **Six Clocks**：`observation_ms`（基于 `verified_t`）、`transport_ms`、`inference_ms`、`line_ms`、`dispatch_ms`、`app_response_ms`、`feedback_ms`（+ `confirm_wait_ms`、`total_ms`）；换行即派发的 `StreamingLineParser`（保留模型原生 `source_line`）；`doctor` 提供直白中文/英文 System Settings 修复路径与仅列环境变量名的密钥体检。 | `telemetry_clocks.rs` 提供 `CuaSixClocks`、`CuaClockTracker`、`CuaClockHistory` 与 `StreamingLineParser`；升级 `fabushi computer doctor\|status\|permissions`（JSON + Text 双输出），覆盖三端权限、四模式、捕获作用域、指针容差、`Esc×2`、键盘布局/安全输入、多屏 DPI 缩放、本地 `fabushi-remote-daemon`、沙盒运行时与零密钥泄露 Provider 探针。 |
 | **10** | **Sandboxes, Teleport, Batching & Workflows（沙盒/传送/批处理/工作流）** | **Fabushi 核心护城河**：`LocalSandboxManager`（`lume`/`docker`/`podman` + gVisor `runsc`）、`fabushi-guestd`（256-bit `Zeroizing` 令牌 + Loopback WS）、3 阶段 `TeleportCoordinator`（`default_selected=false` + 常量时间 SHA-256 + 一次性审批）、64 步 `computer_run_steps`（1x 过期 token 唯一自愈 + 中途弹窗/切焦中止 + `BatchNudgeTracker`）、`CuaScriptFlowRunner`、零 Token `ComputerScriptApp`、3 维 `CuaTrajectoryBudgetGuard`、Kleene 三值 `VerifyStateEngine`、可选 MIT `cua-driver` Sidecar。 | Freefall 无内置 VM/容器沙盒、无会话传送、无 64 步批处理自愈、无三值状态断言引擎，亦无持久化零 Token 工作流引擎（仅单步 `instant` 与本地 SQLite Taskbook）。 | **100% 完整保留 Fabushi 护城河**，并将新引入的 `FrameGate`、`CompactElementTable`、`SafetyFloor` 与 `CuaSixClocks` 无缝注入批处理、沙盒路由与遥测管线，形成「本地直控极速丝滑 + 沙盒隔离企业级可控」的真正水桶型能力。 |
-| **11** | **Brand & Security Guardrails（品牌与工程治理护栏）** | `AGENTS.md` 六大红线；`check_opencode_guardrails.py`（R1–R6）；`check_fabushi_harness_guardrails.py`（H1–H7，含 `fabushi_harness` 单文件 ≤800 行、CLI 零依赖 Desktop）；`verify_ledger_closure.py`（Gates 1–6.7，`cua_executor.rs` 与 `routes/acp.rs` 禁裸 `pub use`）；唯一 `Fabushi` 品牌。 | `CWD_CONFIG_UNTRUSTED` 防仓库配置劫持；`redact.py` 自动清洗错误与日志中的密钥；`origin` 来源标记防模型自污染记忆；CLI `doctor` 严禁打印任何密钥值。 | 全新增代码严格通过三大门禁：零 `#![allow(dead_code|unused)]`、零 `simulate_*` 生产开关、`fabushi_harness` 全文件 ≤750 行（安全低于 800 上限）、CLI 严格零 `gpui_telegram_desktop` 依赖、对外 100% `Fabushi` 品牌与零密钥泄露单测强制锁死。 |
+| **11** | **Brand & Security Guardrails（品牌与工程治理护栏）** | `AGENTS.md` 六大红线；`check_opencode_guardrails.py`（R1–R6）；`check_fabushi_harness_guardrails.py`（H1–H7，含 `fabushi_harness` 单文件 ≤800 行、CLI 零依赖 Desktop）；`verify_ledger_closure.py`（Gates 1–6.7，`cua_executor.rs` 与 `routes/acp.rs` 禁裸 `pub use`）；唯一 `Fabushi` 品牌。 | `CWD_CONFIG_UNTRUSTED` 防仓库配置劫持；`redact.py` 自动清洗错误与日志中的密钥；`origin` 来源标记防模型自污染记忆；CLI `doctor` 严禁打印任何密钥值。 | 全新增代码严格通过三大门禁：零 `#![allow(dead_code|unused)]`、零 `simulate_*` 生产开关、`fabushi_harness` 全文件 ≤750 行（安全低于 800 上限）、CLI 严格零 `fabushi_desktop` 依赖、对外 100% `Fabushi` 品牌与零密钥泄露单测强制锁死。 |
 
 ---
 
@@ -54,20 +54,20 @@
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │ Layer 3 — 统一三端接入面（单一品牌 Fabushi，零 Freefall 对外露出）                 │
-│  • Desktop (`gpui_telegram_desktop`):                                            │
+│  • Desktop (`fabushi_desktop`):                                            │
 │      - `fabushi_local_harness.rs` / `desktop_computer_provider.rs`               │
 │      - `shell_floating_cua*.rs` / `cua_pip_window.rs` / `bot_computer_inspector` │
 │      - 模式切换器 (DryRun/Background/Drive/Guide) + 6-Clock 瀑布流 + ConfirmPill  │
-│  • Server (`gpui_telegram_server`):                                              │
+│  • Server (`fabushi_server`):                                              │
 │      - `routes/computers.rs` & `routes/acp.rs` [Gate 6.7 保护]                   │
-│  • CLI (`gpui_telegram_cli`, 严格 H5 隔离 — 零依赖 gpui_telegram_desktop):       │
+│  • CLI (`fabushi_cli`, 严格 H5 隔离 — 零依赖 fabushi_desktop):       │
 │      - `src/computer_cmd.rs` (`fabushi computer doctor | status | permissions`)  │
-│  • Proto/Client (`gpui_telegram_proto`, `gpui_telegram_client`):                 │
+│  • Proto/Client (`fabushi_proto`, `fabushi_client`):                 │
 │      - `computer_contracts.rs`, `api_computers.rs`                               │
 └────────────────────────────────────────┬─────────────────────────────────────────┘
                                          │
 ┌────────────────────────────────────────▼─────────────────────────────────────────┐
-│ Layer 2 — 薄适配层与 Agent 工具面 (`crates/gpui_telegram_agent`)                  │
+│ Layer 2 — 薄适配层与 Agent 工具面 (`crates/fabushi_agent`)                  │
 │  • `src/computer/cua_executor.rs` [Gate 6.7 CAP-04 真实 struct/fn，禁裸 pub use]  │
 │  • `src/computer/lease.rs` + `src/computer/cloud_bridge.rs`                      │
 │  • `src/hermes/{toolsets.rs, tools_agentic.rs, approval_gate.rs, context.rs}`    │
@@ -128,10 +128,10 @@
 | **Layer 1B** | `crates/fabushi_remote_engine/src/platform_guards.rs` | `CompositePaintTracker`, `is_atspi_password_role`, `is_whitelisted_press_action`, `WaylandPrivateSourceCheck`, `resolve_uwp_window_owner`, `uia_is_password_fail_closed`, `UiaActionPatternLadder`, `WinHookPumpStatus`, `OcclusionResult` | 纯决策逻辑全平台可单测 |
 | **Layer 1B** | `crates/fabushi_remote_engine/src/draw_overlay_bridge.rs` | `NativeDrawPrimitive`, `NativeDrawOverlayState`, `NativeDrawOverlayManager` | 选择性穿透区域同步 |
 | **Layer 1B** | `crates/fabushi_remote_engine/native/macos_screen_capture.m` + `src/{input,ax_platform,capture,control_lease,cua_runtime}.rs` | SCK 自窗排除、`IsSecureEventInputEnabled()`、黑底双遮罩、Listen-Only `CGEventTap`、`CGEventField(91/92)`、TIS 键盘布局、Electron 200ms 稳定输入、`FabushiDrawOverlayController` | ObjC ARC 命名安全（禁错误 `copy*`/`new*`）；仅 `target_os="macos"` 编译 `.m` |
-| **Layer 2** | `crates/gpui_telegram_agent/src/computer/cua_executor.rs` + `src/hermes/*` | 将新内核模式、安全底线、瞬时指令与标注工具透传至 Agent 工具链 | **Gate 6.7 CAP-04**：保留真实 `pub struct CuaExecutor` 与 `pub fn`，禁裸 `pub use` |
-| **Layer 3** | `crates/gpui_telegram_desktop/src/views/{app_shell/desktop_computer_provider.rs, app_shell/shell_floating_cua*.rs, cua_pip_window.rs, drawer/bot_computer_inspector.rs}` | 四模式切换、供应商披露提示、6-Clock 瀑布流面板、悬停暂停倒计时 ConfirmPill、Guide 标注联动 | 守住 R3 (`shell_observers.rs`/`shell_orca.rs`) 与 R5 全部 9 个 `pub const` |
-| **Layer 3** | `crates/gpui_telegram_server/src/routes/{computers.rs, acp.rs}` | 模式/能力透传与紧急接管联动 | **Gate 6.7**：保留 `computer_lease_acquire` 等真实 handler |
-| **Layer 3** | `crates/gpui_telegram_cli/src/computer_cmd.rs` | 升级 `fabushi computer doctor \| status \| permissions`（三端权限与精确修复步骤、四模式矩阵、捕获作用域、指针容差、`Esc×2`、键盘布局/安全输入、DPI 缩放、守护进程、沙盒、零密钥泄露 Provider 检测） | **H5 严格隔离**：`gpui_telegram_cli/Cargo.toml` 严禁依赖 `gpui_telegram_desktop` |
+| **Layer 2** | `crates/fabushi_agent/src/computer/cua_executor.rs` + `src/hermes/*` | 将新内核模式、安全底线、瞬时指令与标注工具透传至 Agent 工具链 | **Gate 6.7 CAP-04**：保留真实 `pub struct CuaExecutor` 与 `pub fn`，禁裸 `pub use` |
+| **Layer 3** | `crates/fabushi_desktop/src/views/{app_shell/desktop_computer_provider.rs, app_shell/shell_floating_cua*.rs, cua_pip_window.rs, drawer/bot_computer_inspector.rs}` | 四模式切换、供应商披露提示、6-Clock 瀑布流面板、悬停暂停倒计时 ConfirmPill、Guide 标注联动 | 守住 R3 (`shell_observers.rs`/`shell_orca.rs`) 与 R5 全部 9 个 `pub const` |
+| **Layer 3** | `crates/fabushi_server/src/routes/{computers.rs, acp.rs}` | 模式/能力透传与紧急接管联动 | **Gate 6.7**：保留 `computer_lease_acquire` 等真实 handler |
+| **Layer 3** | `crates/fabushi_cli/src/computer_cmd.rs` | 升级 `fabushi computer doctor \| status \| permissions`（三端权限与精确修复步骤、四模式矩阵、捕获作用域、指针容差、`Esc×2`、键盘布局/安全输入、DPI 缩放、守护进程、沙盒、零密钥泄露 Provider 检测） | **H5 严格隔离**：`fabushi_cli/Cargo.toml` 严禁依赖 `fabushi_desktop` |
 
 ---
 
@@ -178,11 +178,11 @@
    - Slice 1 (`freefall-brain`)：`fabushi_harness/src/computer_use/{interaction_mode, instant_commands, safety_floor, telemetry_clocks, tests_freefall_core}.rs`。
    - Slice 2 (`freefall-clients`)：`fabushi_harness/src/computer_use/{frame_gate, element_table, draw_overlay, draw_geometry, tests_freefall_perception_draw}.rs`。
    - Slice 3 (`fabushi-audit`)：`fabushi_remote_engine` 新增 `input_arbiter.rs`、`platform_guards.rs`、`draw_overlay_bridge.rs` + macOS/Linux/Windows 原生加固与 `cua_runtime`/`control_lease` 集成。
-   - Slice 4 (`fusion-doc-cli`)：本 PRD (`PRD/2026-12-15-fabushi-freefall-computer-use-fusion.md`) + `crates/gpui_telegram_cli/src/computer_cmd.rs` 全面升级与单测。
+   - Slice 4 (`fusion-doc-cli`)：本 PRD (`PRD/2026-12-15-fabushi-freefall-computer-use-fusion.md`) + `crates/fabushi_cli/src/computer_cmd.rs` 全面升级与单测。
 2. **Wave 2 — 内核模块导出、Agent / Desktop / Server 接线**：
    - 将 Wave 1 8 个新子模块挂接至 `crates/fabushi_harness/src/computer_use/mod.rs`（维持 `mod.rs` ≤ 800L）并与 `LiveComputerUseCoordinator`、`ComputerUsePolicyGate`、`cua_executor.rs`（遵守 Gate 6.7）、Desktop Floating CUA / Notch Pill / Inspector 打通。
 3. **Wave 3 — 串行编译、全量回归、三大门禁与发布交付**：
-   - 严格单令牌串行执行 `CARGO_BUILD_JOBS=4 cargo test --offline`（覆盖 `fabushi_harness`、`fabushi_remote_engine`、`gpui_telegram_cli`、`gpui_telegram_agent`、`gpui_telegram_server`、`gpui_telegram_desktop`），每次编译/测试后强制运行 `python3 scripts/clean_build_garbage.py`。
+   - 严格单令牌串行执行 `CARGO_BUILD_JOBS=4 cargo test --offline`（覆盖 `fabushi_harness`、`fabushi_remote_engine`、`fabushi_cli`、`fabushi_agent`、`fabushi_server`、`fabushi_desktop`），每次编译/测试后强制运行 `python3 scripts/clean_build_garbage.py`。
    - 全绿通过三大门禁脚本；若执行版本发布，原子同步 6 处版本锚点并仅在末尾追加 `TEST_INFRA.md` 与 `TEST_READY.md`。
 
 ---
@@ -210,10 +210,10 @@
 - [ ] **AC-14（单一浏览器栈保护）**：`BlockedBrowserShadow` 在全部模式（含 `Unrestricted`）无条件拦截 `browser_*`/`cdp_*` 工具，`crates/bot-browser` 维持唯一浏览器引擎。
 
 ### 7.3 工程治理、安全与发布门禁验收
-- [ ] **AC-15（Harness 护栏 H1–H7）**：`python3 scripts/check_fabushi_harness_guardrails.py` 7/7 PASS（含 `crates/fabushi_harness/src/**/*.rs` 全部 ≤ 800 行、零 `#![allow(dead_code|unused)]`、零 `simulate_*` 生产开关、CLI 零依赖 `gpui_telegram_desktop`）。
-- [ ] **AC-16（OpenCode 护栏 R1–R6）**：`python3 scripts/check_opencode_guardrails.py` 6/6 PASS（全仓零 `#![allow(dead_code|unused)]`、零 Telegram 运行时域名、R3 与 R5 9 个桌面布局常量完好）。
+- [ ] **AC-15（Harness 护栏 H1–H7）**：`python3 scripts/check_fabushi_harness_guardrails.py` 7/7 PASS（含 `crates/fabushi_harness/src/**/*.rs` 全部 ≤ 800 行、零 `#![allow(dead_code|unused)]`、零 `simulate_*` 生产开关、CLI 零依赖 `fabushi_desktop`）。
+- [ ] **AC-16（OpenCode 护栏 R1–R6）**：`python3 scripts/check_opencode_guardrails.py` 6/6 PASS（全仓零 `#![allow(dead_code|unused)]`、零 Fabushi 运行时域名、R3 与 R5 9 个桌面布局常量完好）。
 - [ ] **AC-17（Ledger 闭环 Gates 1–6.7）**：`python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo` 全部代码级门禁 PASS（`inherited/` 194 路径零改动、3,441 ledger 零破坏、`cua_executor.rs` 与 `routes/acp.rs` 非裸 `pub use`）。
-- [ ] **AC-18（CLI 依赖树隔离）**：`cargo tree -p gpui_telegram_cli --offline -e normal` 对 `gpui_telegram_desktop` 与 `gpui` 命中数为 **0**。
+- [ ] **AC-18（CLI 依赖树隔离）**：`cargo tree -p fabushi_cli --offline -e normal` 对 `fabushi_desktop` 与 `gpui` 命中数为 **0**。
 - [ ] **AC-19（品牌纯净度）**：新增对外 UI/CLI/提示词/Overlay 文本 0 处露出 `Freefall`、`Hermes`、`OpenBot`、`Orca`、`Magpie`，统一使用 **`Fabushi`** / `fabushi` / `FABUSHI_*`。
 - [ ] **AC-20（`browser-policy` 独立构建红线 #6）**：`crates/browser-policy/Cargo.toml` 严禁引入 `{ workspace = true }`，`apps/browser-engine` 独立元数据校验 PASS。
 - [ ] **AC-21（构建卫生与文档只增不删）**：每次 `cargo` 后已执行 `python3 scripts/clean_build_garbage.py`；`TEST_INFRA.md` 与 `TEST_READY.md` 严格 append-only 零删改历史记录。

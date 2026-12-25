@@ -1,10 +1,10 @@
-# GPUI Telegram System Topology & Monorepo Architecture Specification
+# Fabushi System Topology & Monorepo Architecture Specification
 
 **Document ID**: `DOC-ARCHITECTURE-SYSTEM-TOPOLOGY`  
 **Revision**: `3.0.0` (Milestone 1, Explorer Gen 3)  
 **Date**: `2026-11-06`  
 **Status**: Authoritative Monorepo Architecture Baseline  
-**Target Repository**: `/Users/bhrum/teamwork_projects/gpui_telegram`  
+**Target Repository**: `/Users/bhrum/teamwork_projects/fabushi`  
 **Target Path**: `docs/architecture.md`  
 
 ---
@@ -34,7 +34,7 @@
                    HTTP/REST (Chunked / Ranges)   | WebSocket (RPC & PTS Sync)   | WebRTC (VoIP)
                                                   v                               |
 +---------------------------------------------------------------------------------+-----------------+
-|                               gpui_telegram_server (Axum + Tokio)                                 |
+|                               fabushi_server (Axum + Tokio)                                 |
 |                                                                                                   |
 |  +-----------------------------+  +-----------------------------+  +---------------------------+  |
 |  | Auth & Session Management   |  | Sequence Sync Engine (PTS)  |  | Gateway & WebSocket Hub   |  |
@@ -68,39 +68,39 @@
 ### 2.1 Dependency Directed Acyclic Graph (DAG)
 
 ```
-                       gpui_telegram_core
+                       fabushi_core
                          /             \
                         v               v
-              gpui_telegram_proto   gpui_telegram_media
+              fabushi_proto   fabushi_media
                   /     |      \          |
                  v      |       v         v
-         gpui_telegram_webrtc  gpui_telegram_agent <---+ [inherited crates]
+         fabushi_webrtc  fabushi_agent <---+ [inherited crates]
                  |      |       |         |
                  +------+-------+---------+
                         |
                +--------+--------+
                |                 |
                v                 v
-     gpui_telegram_server  gpui_telegram_client <-----+ [inherited crates]
+     fabushi_server  fabushi_client <-----+ [inherited crates]
                                  |
                                  v
-                       gpui_telegram_desktop (GPUI 0.2.2)
+                       fabushi_desktop (GPUI 0.2.2)
                                  |
                                  v
-                       gpui_telegram_test_harness
+                       fabushi_test_harness
 ```
 
 ### 2.2 Fine-Grained Directory Layout (Enforcing Mandate #5 Anti-Monolith Architecture)
 
-To eliminate any risk of cramming modules into monolithic files, each crate strictly adopts fine-grained directory decomposition mirroring upstream `tdesktop/Telegram/SourceFiles/`:
+To eliminate any risk of cramming modules into monolithic files, each crate strictly adopts fine-grained directory decomposition mirroring upstream `tdesktop/Fabushi/SourceFiles/`:
 
 ```
 crates/
-├── gpui_telegram_core/                  # Pure Domain Types & Invariants
+├── fabushi_core/                  # Pure Domain Types & Invariants
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs
-│       ├── error.rs                     # TelegramError hierarchy
+│       ├── error.rs                     # FabushiError hierarchy
 │       ├── types/                       # Primitive domain models
 │       │   ├── mod.rs
 │       │   ├── ids.rs                   # UserId, ChatId, MessageId, TopicId
@@ -111,7 +111,7 @@ crates/
 │           ├── session_token.rs
 │           └── generation_fence.rs
 │
-├── gpui_telegram_proto/                 # Wire Formats & Sync Contracts
+├── fabushi_proto/                 # Wire Formats & Sync Contracts
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs
@@ -133,13 +133,13 @@ crates/
 │           ├── todo.rs
 │           └── invoice.rs
 │
-├── gpui_telegram_media/                 # Audio, Video & Waveform Processing
+├── fabushi_media/                 # Audio, Video & Waveform Processing
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs
 │       ├── chunked_upload.rs            # Chunk verification, staging
 │       ├── range_stream.rs              # HTTP 206 partial response adapter
-│       ├── waveform/                    # Telegram 5-bit waveform codec
+│       ├── waveform/                    # Fabushi 5-bit waveform codec
 │       │   ├── mod.rs
 │       │   ├── encoder.rs               # 100-sample 5-bit compressor
 │       │   └── decoder.rs               # Floating-point bar unpacker
@@ -147,7 +147,7 @@ crates/
 │           ├── mod.rs
 │           └── generator.rs
 │
-├── gpui_telegram_webrtc/                # VoIP, Video & Screen Signaler
+├── fabushi_webrtc/                # VoIP, Video & Screen Signaler
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs
@@ -162,7 +162,7 @@ crates/
 │           ├── mod.rs
 │           └── bridge.rs
 │
-├── gpui_telegram_agent/                 # ACP, Tasks, MCP & Talk Integration
+├── fabushi_agent/                 # ACP, Tasks, MCP & Talk Integration
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs
@@ -188,7 +188,7 @@ crates/
 │           ├── coordinator.rs
 │           └── vad_bargein.rs           # 60ms barge-in detector
 │
-├── gpui_telegram_server/                # Axum + Tokio Independent Server
+├── fabushi_server/                # Axum + Tokio Independent Server
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs
@@ -219,7 +219,7 @@ crates/
 │           ├── mod.rs
 │           └── signaling_hub.rs
 │
-├── gpui_telegram_client/                # Client Networking & Local Cache
+├── fabushi_client/                # Client Networking & Local Cache
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs
@@ -235,12 +235,12 @@ crates/
 │           ├── ws_channel.rs
 │           └── http_client.rs
 │
-├── gpui_telegram_desktop/               # 1:1 GPUI Desktop Application
+├── fabushi_desktop/               # 1:1 GPUI Desktop Application
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs                      # App initialization & Metal window
 │       ├── app.rs                       # GPUI AppContext wiring
-│       ├── theme/                       # Telegram themes (Day Blue, Night)
+│       ├── theme/                       # Fabushi themes (Day Blue, Night)
 │       │   ├── mod.rs
 │       │   └── palette.rs
 │       ├── components/                  # Fine-grained reusable widgets
@@ -285,7 +285,7 @@ crates/
 │               ├── storage_settings.rs
 │               └── network_settings.rs
 │
-└── gpui_telegram_test_harness/          # 4-Tier Automated Test Framework
+└── fabushi_test_harness/          # 4-Tier Automated Test Framework
     ├── Cargo.toml
     └── src/
         ├── lib.rs
@@ -299,7 +299,7 @@ crates/
 ## 3. Core Subsystem Deep Dives
 
 ### 3.1 Sequence Sync Engine (The PTS/QTS Model)
-Telegram's consistency model guarantees zero dropped messages through monotonic Presentation Sequences (PTS):
+Fabushi's consistency model guarantees zero dropped messages through monotonic Presentation Sequences (PTS):
 1. **Atomic Sequence Generation**:
    Every state alteration (new message, edit, deletion tombstone, reaction, pin) increments `pts` inside SQLite using an immediate transaction:
    ```sql
@@ -325,7 +325,7 @@ Telegram's consistency model guarantees zero dropped messages through monotonic 
 - **Upload Protocol**:
   Client initiates with `upload/init` (declaring total size, SHA-256, chunk size 512KB-1MB). Chunks are uploaded with sequential `chunk_index`. Upon completion, the server verifies the overall SHA-256 hash and atomically moves the staged file into a Content-Addressed Storage (CAS) path `/data/media/{hash[0..2]}/{hash}`.
 - **Waveform Synthesis**:
-  On audio completion, `gpui_telegram_media::waveform::encoder` processes the audio samples, computing 100 root-mean-square amplitude peaks, quantized to 5-bit unsigned integers ($0 \le v \le 31$), producing a compact 63-byte binary payload stored directly in the message record.
+  On audio completion, `fabushi_media::waveform::encoder` processes the audio samples, computing 100 root-mean-square amplitude peaks, quantized to 5-bit unsigned integers ($0 \le v \le 31$), producing a compact 63-byte binary payload stored directly in the message record.
 - **HTTP 206 Range Streaming**:
   The media streaming endpoint parses incoming `Range: bytes=start-end` headers and returns chunked partial streams enabling instantaneous seeking in the GPUI audio scrubber and video player.
 
@@ -339,11 +339,11 @@ Telegram's consistency model guarantees zero dropped messages through monotonic 
 
 ### 3.5 Existing Capabilities Subsystem Integration
 1. **AI Multi-Agent ACP Runner**:
-   Wrapped by `gpui_telegram_agent::acp::runner`. Spawns turns against `mahayana-host-runtime`, streaming thinking tokens to `AgentThinkingBubble` with pulse animations and intermediate tool step receipts.
+   Wrapped by `fabushi_agent::acp::runner`. Spawns turns against `mahayana-host-runtime`, streaming thinking tokens to `AgentThinkingBubble` with pulse animations and intermediate tool step receipts.
 2. **Global Task Center & 5-Field Cron Engine**:
    Orchestrates background tasks through the 7-state lifecycle FSM (`Pending` $\rightarrow$ `Running` $\rightarrow$ `WaitingAuth` / `WaitingConnection` $\rightarrow$ `Completed` / `Failed` / `Cancelled`). Cron triggers follow standard 5-field syntax with next-run previews and automatic execution receipts sent to linked conversation stages.
 3. **Remote Computer Control & CUA**:
-   `crates/gpui_telegram_agent::computer::lease` manages exclusive control leases (`ComputerControlLease`). When active, an amber warning banner appears in the conversation, the remote desktop canvas renders live frames, and pressing `Esc` triggers immediate human takeover with $<10$ms latency.
+   `crates/fabushi_agent::computer::lease` manages exclusive control leases (`ComputerControlLease`). When active, an amber warning banner appears in the conversation, the remote desktop canvas renders live frames, and pressing `Esc` triggers immediate human takeover with $<10$ms latency.
 4. **Full-Duplex Talk Mode & Barge-in**:
-   `crates/gpui_telegram_agent::talk::vad_bargein` executes voice activity detection on input PCM audio. If user speech is detected while the AI is speaking ($<60$ms threshold), an immediate `barge_in_abort` signal flushes playback buffers and truncates previous turn history to the exact millisecond.
+   `crates/fabushi_agent::talk::vad_bargein` executes voice activity detection on input PCM audio. If user speech is detected while the AI is speaking ($<60$ms threshold), an immediate `barge_in_abort` signal flushes playback buffers and truncates previous turn history to the exact millisecond.
 

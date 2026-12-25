@@ -8,7 +8,7 @@
 //! - Neutrality rules protecting innocent creators against false/malicious reports while strictly
 //!   enforcing takedown on confirmed policy violations.
 
-use gpui_telegram_proto::{MODERATION_RUBRIC_VERSION_V1, ModerationContentDomain};
+use fabushi_proto::{MODERATION_RUBRIC_VERSION_V1, ModerationContentDomain};
 
 use crate::atomic_io::truncate_utf8_bytes;
 use crate::security::policy::wrap_untrusted_data;

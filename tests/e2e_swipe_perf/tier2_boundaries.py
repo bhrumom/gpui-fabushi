@@ -244,7 +244,7 @@ def t2_f04_02_window_boundary_at_index_zero_and_last(ctx: RunContext) -> None:
 def t2_f04_03_empty_feed_sequence_safe_noop(ctx: RunContext) -> None:
     src = _harness_joined(ctx)
     check_in("pub fn set_feed_sequence", src, "T2-F04: LocalSceneRuntimeServer::set_feed_sequence must exist")
-    check_in("set_feed_sequence(", _desktop_scenes_joined(ctx) + "\n" + ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs"), "T2-F04: desktop must call set_feed_sequence")
+    check_in("set_feed_sequence(", _desktop_scenes_joined(ctx) + "\n" + ctx.read_repo_file("crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs"), "T2-F04: desktop must call set_feed_sequence")
 
 
 def t2_f04_04_wait_for_aot_idle_prevents_benchmark_races(ctx: RunContext) -> None:
@@ -311,7 +311,7 @@ def t2_f06_01_adversarial_community_slug_normalization_parity(ctx: RunContext) -
     ]
     for raw, exp in cases:
         check_eq(sanitize_scene_slug_py(raw), exp, f"T2-F06: slug normalization check for {raw!r}")
-    state_rs = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/state.rs")
+    state_rs = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/state.rs")
     body = extract_fn_body(state_rs, "stage_slug")
     check(body is not None and "sanitize_scene_slug" in body, "T2-F06: stage_slug must call sanitize_scene_slug")
 
@@ -353,7 +353,7 @@ def t2_f06_05_disk_cache_zero_fsync_read_preserved(ctx: RunContext) -> None:
 
 
 def t2_f07_01_momentum_phase_tail_zero_double_jump(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
     m = re.search(r"sel!\s*\(\s*scrollWheel:\s*\)\s*,\s*([A-Za-z0-9_]+)", wk)
     check(m is not None, "T2-F07: GPUIWKWebView scrollWheel: selector handler not registered")
     handler_body = extract_fn_body(wk, m.group(1))
@@ -366,7 +366,7 @@ def t2_f07_01_momentum_phase_tail_zero_double_jump(ctx: RunContext) -> None:
 
 
 def t2_f07_02_explore_mode_and_games_retain_native_wheel_zoom(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
     m = re.search(r"sel!\s*\(\s*scrollWheel:\s*\)\s*,\s*([A-Za-z0-9_]+)", wk)
     check(m is not None, "T2-F07: GPUIWKWebView scrollWheel: selector handler not registered")
     handler_body = extract_fn_body(wk, m.group(1))
@@ -379,13 +379,13 @@ def t2_f07_02_explore_mode_and_games_retain_native_wheel_zoom(ctx: RunContext) -
 
 
 def t2_f07_03_swipe_wheel_controller_inertia_bounds_intact(ctx: RunContext) -> None:
-    pool = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/pool.rs")
+    pool = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/pool.rs")
     check_in("SWIPE_WHEEL_THRESHOLD_PX", pool, "T2-F07: SwipeWheelController threshold preserved")
     check_in("awaiting_inertia_end", pool, "T2-F07: SwipeWheelController inertia decay filter preserved")
 
 
 def t2_f07_04_cef_explore_mode_still_sends_wheel_to_browser(ctx: RunContext) -> None:
-    surf = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
     check_in("swipe_browse_passthrough", surf, "T2-F07: CefEngineSurface swipe_browse_passthrough required")
     check_in("send_wheel", surf, "T2-F07: CefEngineSurface must still forward wheel in Explore/non-passthrough mode")
 
@@ -402,7 +402,7 @@ def t2_f07_05_js_wheel_fallback_preserves_280ms_cooldown_when_unowned(ctx: RunCo
 
 
 def t2_f08_01_deck_no_sync_redecode_same_cover_on_settle(ctx: RunContext) -> None:
-    deck_m = ctx.read_repo_file("crates/gpui_telegram_desktop/native/macos_scene_deck.m")
+    deck_m = ctx.read_repo_file("crates/fabushi_desktop/native/macos_scene_deck.m")
     check_regex(
         r"lastCoverKey|coverPosterHash|posterCache|NSCache|poster_key",
         deck_m,
@@ -411,14 +411,14 @@ def t2_f08_01_deck_no_sync_redecode_same_cover_on_settle(ctx: RunContext) -> Non
 
 
 def t2_f08_02_deck_spring_duration_not_hard_clipped_to_195ms(ctx: RunContext) -> None:
-    deck_m = ctx.read_repo_file("crates/gpui_telegram_desktop/native/macos_scene_deck.m")
+    deck_m = ctx.read_repo_file("crates/fabushi_desktop/native/macos_scene_deck.m")
     body = extract_fn_body(deck_m, "fabushi_make_swipe_spring", lang="objc")
     check(body is not None, "T2-F08: fabushi_make_swipe_spring not found in macos_scene_deck.m")
     check_in("settlingDuration", body, "T2-F08: fabushi_make_swipe_spring must use spring.settlingDuration")
 
 
 def t2_f08_03_deck_rapid_reversal_cancels_stale_outgoing_cleanly(ctx: RunContext) -> None:
-    deck_m = ctx.read_repo_file("crates/gpui_telegram_desktop/native/macos_scene_deck.m")
+    deck_m = ctx.read_repo_file("crates/fabushi_desktop/native/macos_scene_deck.m")
     check_in("finalizePendingOutgoingIfDifferentFrom", deck_m, "T2-F08: rapid reversal outgoing cleanup must remain intact")
     check_in("swipeGeneration", deck_m, "T2-F08: swipeGeneration stale-completion guard must remain intact")
 
@@ -433,7 +433,7 @@ def t2_f08_04_eager_pool_preallocation_off_swipe_path(ctx: RunContext) -> None:
 
 
 def t2_f08_05_zero_sync_webkit_mutation_in_canvas_paint(ctx: RunContext) -> None:
-    ws = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/workspace.rs")
+    ws = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/workspace.rs")
     check_in("window.defer", ws, "T2-F08: native WebView sync must stay deferred off GPUI canvas::paint()")
 
 
@@ -443,7 +443,7 @@ def t2_f08_05_zero_sync_webkit_mutation_in_canvas_paint(ctx: RunContext) -> None
 
 
 def t2_f09_01_hosted_web_third_party_isolation_preserved(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
     ws = _desktop_scenes_joined(ctx)
     check_in("pub fn hosted_web_isolated", wk, "T2-F09: hosted_web_isolated constructor must remain intact")
     check_in("hosted_web_isolated(", ws, "T2-F09: third-party HostedUrl scenes MUST keep per-app_id data store isolation")
@@ -460,8 +460,8 @@ def t2_f09_02_stalled_prewarm_never_deadlocks_next_slide(ctx: RunContext) -> Non
 
 def t2_f09_03_prewarm_strictly_bounded_to_1_deep(ctx: RunContext) -> None:
     ws = _desktop_scenes_joined(ctx)
-    pool = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/pool.rs")
-    state_rs = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/state.rs")
+    pool = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/pool.rs")
+    state_rs = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/state.rs")
     lookahead_body = extract_fn_body(state_rs, "directional_lookahead_items")
     bounded_in_state = lookahead_body is not None and "sign * 2" not in strip_rust_comments(lookahead_body)
     bounded_in_callers = bool(
@@ -478,7 +478,7 @@ def t2_f09_03_prewarm_strictly_bounded_to_1_deep(ctx: RunContext) -> None:
 
 
 def t2_f09_04_live_pool_slot_cap_never_exceeds_max_slots(ctx: RunContext) -> None:
-    pool = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/pool.rs")
+    pool = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/pool.rs")
     check_regex(r"MAX_LIVE_POOL_SLOTS\s*:\s*usize\s*=\s*[34]\b", pool, "T2-F09: MAX_LIVE_POOL_SLOTS must stay bounded (3 or 4)")
 
 
@@ -494,7 +494,7 @@ def t2_f09_05_prewarm_skipped_during_rapid_swipe_burst(ctx: RunContext) -> None:
 
 
 def t2_f10_01_cef_pool_no_close_tab_on_normal_swipe_eviction(ctx: RunContext) -> None:
-    ws = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/workspace.rs")
+    ws = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/workspace.rs")
     body = extract_fn_body(ws, "sync_cef_pool_for_active")
     check(body is not None, "T2-F10: sync_cef_pool_for_active not found")
     check_in("recycle_outside", body, "T2-F10: sync_cef_pool_for_active must recycle outside tabs instead of closing")
@@ -515,7 +515,7 @@ def t2_f10_03_cef_shutdown_still_closes_all_tabs_cleanly(ctx: RunContext) -> Non
 
 
 def t2_f10_04_cef_resize_guard_still_resizes_on_real_viewport_change(ctx: RunContext) -> None:
-    surf = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
     body = extract_fn_body(surf, "set_tab_id")
     check(body is not None, "T2-F10: set_tab_id not found")
     check_in("resize_from_ui", body, "T2-F10: set_tab_id must still send resize_from_ui when size actually differs")
@@ -533,18 +533,18 @@ def t2_f10_05_vsync_transition_clears_outgoing_snapshot_on_settle(ctx: RunContex
 
 
 def t2_f11_01_etag_304_preserves_existing_catalog_without_rebuild(ctx: RunContext) -> None:
-    ss = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs")
+    ss = ctx.read_repo_file("crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs")
     check_in("list_fapp_catalog_if_modified", ss, "T2-F11: shell_scenes must use list_fapp_catalog_if_modified")
     check_regex(r"NotModified|None\s*=>|304", ss, "T2-F11: 304 Not Modified branch must skip redundant feed rebuild")
 
 
 def t2_f11_02_server_catalog_etag_and_304_intact(ctx: RunContext) -> None:
-    srv = ctx.read_repo_file("crates/gpui_telegram_server/src/routes/fapp_apps.rs")
+    srv = ctx.read_repo_file("crates/fabushi_server/src/routes/fapp_apps.rs")
     check_in("NOT_MODIFIED", srv, "T2-F11: server fapp_apps catalog route must preserve 304 NOT_MODIFIED")
 
 
 def t2_f11_03_non_macos_still_decodes_rgba_covers(ctx: RunContext) -> None:
-    ss = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs")
+    ss = ctx.read_repo_file("crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs")
     body = extract_fn_body(ss, "fetch_plugin_cover_from_server")
     check(body is not None, "T2-F11: fetch_plugin_cover_from_server not found")
     check_in("decode_image_bytes_to_render_image", body, "T2-F11: non-macOS RGBA cover decode must remain intact")
@@ -562,7 +562,7 @@ def t2_f11_04_poster_cache_bounds_memory_and_disk(ctx: RunContext) -> None:
 
 
 def t2_f11_05_telemetry_jitter_bucket_prevents_redraw_storm(ctx: RunContext) -> None:
-    state = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/state.rs")
+    state = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/state.rs")
     check_in("displayed_fps_bucket", state, "T2-F11: 5-FPS display bucketing must remain intact")
 
 
@@ -717,9 +717,9 @@ def t2_f15_01_h1_800_line_ratchet_across_all_fabushi_harness_src(ctx: RunContext
 
 def t2_f15_02_r5_exact_layout_pub_consts_untampered(ctx: RunContext) -> None:
     checks = [
-        ("crates/gpui_telegram_desktop/src/views/apple_sidebar.rs", r"pub const OPENBOT_PAGE_RAIL_WIDTH\s*:\s*f32\s*=\s*52\.0\s*;"),
-        ("crates/gpui_telegram_desktop/src/views/nav_rail.rs", r"pub const NAV_RAIL_WIDTH\s*:\s*f32\s*=\s*52\.0\s*;"),
-        ("crates/gpui_telegram_desktop/src/views/chat_sidebar.rs", r"pub const DEFAULT_WIDTH\s*:\s*f32\s*=\s*288\.0\s*;"),
+        ("crates/fabushi_desktop/src/views/apple_sidebar.rs", r"pub const OPENBOT_PAGE_RAIL_WIDTH\s*:\s*f32\s*=\s*52\.0\s*;"),
+        ("crates/fabushi_desktop/src/views/nav_rail.rs", r"pub const NAV_RAIL_WIDTH\s*:\s*f32\s*=\s*52\.0\s*;"),
+        ("crates/fabushi_desktop/src/views/chat_sidebar.rs", r"pub const DEFAULT_WIDTH\s*:\s*f32\s*=\s*288\.0\s*;"),
     ]
     for rel, pat in checks:
         check_regex(pat, ctx.read_repo_file(rel), f"T2-F15: R5 layout contract violated in {rel}")
@@ -777,7 +777,7 @@ def t2_f16_02_browser_policy_no_workspace_inheritance(ctx: RunContext) -> None:
 
 def t2_f16_03_whats_new_valid_json_no_removed_group_type(ctx: RunContext) -> None:
     entries = json.loads(
-        ctx.read_repo_file("crates/gpui_telegram_desktop/assets/whats_new_releases.json")
+        ctx.read_repo_file("crates/fabushi_desktop/assets/whats_new_releases.json")
     )
     top = entries[0]
     for lang in ("zh", "en"):

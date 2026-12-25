@@ -9,7 +9,7 @@
 //! - [`OperatorNormalizer`] strips all forbidden host-authority trust keys before normalizing
 //!   action aliases, coordinate arrays, and `0..999` / image-space coordinates into logical space.
 
-use gpui_telegram_proto::computer_contracts::InputDeliveryMode;
+use fabushi_proto::computer_contracts::InputDeliveryMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 

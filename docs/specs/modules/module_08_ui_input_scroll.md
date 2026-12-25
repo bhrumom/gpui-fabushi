@@ -2,10 +2,10 @@
 
 ## 1. Executive Summary & Architecture Overview
 
-This specification establishes the deep C++ source parity for Slice 2 of Module 08 (`ui & boxes`) under **User Mandates #15, #18, #19, and #20**. Slice 2 encompasses all upstream Telegram Desktop text input fields, specialized formatters, single and cross-fading labels, marquee scrolling text, auto-scroll and selecting scroll controllers, multi-select bubble pickers, passcode strength indicators, vertical drum pickers, and resize dividers.
+This specification establishes the deep C++ source parity for Slice 2 of Module 08 (`ui & boxes`) under **User Mandates #15, #18, #19, and #20**. Slice 2 encompasses all upstream Fabushi Desktop text input fields, specialized formatters, single and cross-fading labels, marquee scrolling text, auto-scroll and selecting scroll controllers, multi-select bubble pickers, passcode strength indicators, vertical drum pickers, and resize dividers.
 
 ### 1.1 Architecture & Subsystem Boundaries
-In Telegram Desktop (`tdesktop`), interactive widgets extend `Ui::RpWidget` (reactive painting widget). The text inputs, scroll controllers, and label widgets manage real-time text layout, cursor animations, middle-click autoscroll velocity integration, and smooth easing transitions.
+In Fabushi Desktop (`tdesktop`), interactive widgets extend `Ui::RpWidget` (reactive painting widget). The text inputs, scroll controllers, and label widgets manage real-time text layout, cursor animations, middle-click autoscroll velocity integration, and smooth easing transitions.
 
 In our GPUI reconstruction:
 1. **Input Fields & Formatted Inputs**: Implement genuine GPUI elements with cursor blink, selection highlight, masked digit validation, and dynamic placeholder animations.
@@ -19,49 +19,49 @@ The following reading manifest documents all 43 upstream C++ and style source fi
 
 | # | Upstream Source Path | Lines | Read Range | Extracted C++ Logic & Constants | Target GPUI Component |
 |---|---|---|---|---|---|
-| 1 | `Telegram/SourceFiles/ui/widgets/cross_fade_label.h` | 45 | L1-L45 | Declares `Ui::CrossFadeLabel` extending `RpWidget`, text transition direction, `Animations::Simple` | `components/ui/widgets/cross_fade_label.rs` |
-| 2 | `Telegram/SourceFiles/ui/widgets/cross_fade_label.cpp` | 82 | L1-L82 | `kDuration = crl::time(200);`, `anim::easeOutCubic`, slide height offset, alpha cross-fade math | `components/ui/widgets/cross_fade_label.rs` |
-| 3 | `Telegram/SourceFiles/ui/widgets/marquee_label.h` | 126 | L1-L126 | Declares `Ui::MarqueeLabel`, accessibility roles, text selection hooks, edge scroll producer | `components/ui/widgets/marquee_label.rs` |
-| 4 | `Telegram/SourceFiles/ui/widgets/marquee_label.cpp` | 791 | L1-L791 | `kMarqueeDelay = 500ms;`, `kFrameDelta = 16ms;`, `kEdgeScrollSpeed = 3.0;`, slowdown & acceleration curves | `components/ui/widgets/marquee_label.rs` |
-| 5 | `Telegram/SourceFiles/ui/widgets/marquee_label.style` | 16 | L1-L16 | `marqueeLabelGap: 16px;`, `marqueeLabelFade: 6px;`, `marqueeLabelSlowdown: 100px;`, speeds 50px/30px | `theme/ui/marquee_label_style.rs` |
-| 6 | `Telegram/SourceFiles/ui/widgets/middle_click_autoscroll.h` | 57 | L1-L57 | `MiddleClickAutoscroll` state machine, `toggleOrBeginHold`, cursor modes (`Neutral`, `Up`, `Down`) | `components/ui/widgets/middle_click_autoscroll.rs` |
-| 7 | `Telegram/SourceFiles/ui/widgets/middle_click_autoscroll.cpp` | 244 | L1-L244 | `kDelay = 15;`, `kHoldToToggleThreshold = 220ms;`, `Deadzone() = 6px;`, quadratic speed scale | `components/ui/widgets/middle_click_autoscroll.rs` |
-| 8 | `Telegram/SourceFiles/ui/widgets/selecting_scroll.h` | 18 | L1-L18 | `SetupSelectingScroll(widget, scrollBy)` functional interface | `components/ui/widgets/selecting_scroll.rs` |
-| 9 | `Telegram/SourceFiles/ui/widgets/selecting_scroll.cpp` | 109 | L1-L109 | `kSpeedInterval = 15ms;`, `kMaxSpeed = 37;`, `kMaxFrameInterval = 64ms;`, `delta * 3 / 20 + 1` formula | `components/ui/widgets/selecting_scroll.rs` |
-| 10 | `Telegram/SourceFiles/ui/widgets/multi_select.h` | 77 | L1-L77 | `MultiSelect` recipient bubble picker interface, query changes, tag deletion callbacks | `components/ui/widgets/multi_select.rs` |
-| 11 | `Telegram/SourceFiles/ui/widgets/multi_select.cpp` | 1147 | L1-L1147 | `kWideScale = 3;`, `Item` pill geometry, `radius = height / 2;`, `SlideAnimation` between rows | `components/ui/widgets/multi_select.rs` |
-| 12 | `Telegram/SourceFiles/ui/widgets/sent_code_field.h` | 74 | L1-L74 | `SentCodeField` auto-submit length, `SentCodeCall` countdown state (`Waiting`, `Calling`, `Called`) | `components/ui/widgets/sent_code_field.rs` |
-| 13 | `Telegram/SourceFiles/ui/widgets/sent_code_field.cpp` | 164 | L1-L164 | Digit filtering, hyphen preserve, countdown mm:ss formatting (`timeout / 60`, `timeout % 60`) | `components/ui/widgets/sent_code_field.rs` |
-| 14 | `Telegram/SourceFiles/ui/widgets/fields/special_fields.h` | 147 | L1-L147 | `CountryCodeInput`, `PhonePartInput`, `UsernameInput`, `PhoneInput` composite widget classes | `components/ui/widgets/fields/special_fields.rs` |
-| 15 | `Telegram/SourceFiles/ui/widgets/fields/special_fields.cpp` | 492 | L1-L492 | `kMaxUsernameLength = 32;`, `kMaxPhoneTailLength = 32;`, `kMaxPhoneCodeLength = 4;`, phone grouping | `components/ui/widgets/fields/special_fields.rs` |
-| 16 | `Telegram/SourceFiles/ui/widgets/fields/time_part_input_with_placeholder.h` | 40 | L1-L40 | `TimePartWithPlaceholder` zero-padding and phrase alignment interface | `components/ui/widgets/fields/time_part_input_with_placeholder.rs` |
-| 17 | `Telegram/SourceFiles/ui/widgets/fields/time_part_input_with_placeholder.cpp` | 63 | L1-L63 | `leftMargins = (width - placeholder.width)/2 + leftOffset;`, dynamic number phrase injection | `components/ui/widgets/fields/time_part_input_with_placeholder.rs` |
-| 18 | `Telegram/SourceFiles/ui/widgets/glare_tooltip.h` | 82 | L1-L82 | `GlareTooltip` floating tooltip with sweeping metallic glare highlight | `components/ui/widgets/glare_tooltip.rs` |
-| 19 | `Telegram/SourceFiles/ui/widgets/glare_tooltip.cpp` | 251 | L1-L251 | `kGlareDurationStep = 320ms;`, `kGlareTimeout = 1000ms;`, `glareSize = outer.height * 3;` | `components/ui/widgets/glare_tooltip.rs` |
-| 20 | `Telegram/SourceFiles/ui/widgets/level_meter.h` | 33 | L1-L33 | `LevelMeter` audio recording / microphone volume bar array interface | `components/ui/widgets/level_meter.rs` |
-| 21 | `Telegram/SourceFiles/ui/widgets/level_meter.cpp` | 49 | L1-L49 | `valueAtLine = (i + 1) / lineCount;`, `radius = lineWidth / 2;`, spacing & active brush transitions | `components/ui/widgets/level_meter.rs` |
-| 22 | `Telegram/SourceFiles/ui/widgets/peer_bubble.h` | 26 | L1-L26 | `CreatePeerBubble(parent, peer)` pill avatar widget constructor | `components/ui/widgets/peer_bubble.rs` |
-| 23 | `Telegram/SourceFiles/ui/widgets/peer_bubble.cpp` | 73 | L1-L73 | Combined avatar width + name width + padding, pill round rect `radius = height / 2;` | `components/ui/widgets/peer_bubble.rs` |
-| 24 | `Telegram/SourceFiles/ui/widgets/participants_check_view.h` | 64 | L1-L64 | `ExpanderCheckView` animated toggle checkbox with participant count expander | `components/ui/widgets/participants_check_view.rs` |
-| 25 | `Telegram/SourceFiles/ui/widgets/participants_check_view.cpp` | 141 | L1-L141 | `SetExpanderText`, `ComputeSize`, `ToggleUpDownArrowPath` 4-stroke animation, round-rect ripple | `components/ui/widgets/participants_check_view.rs` |
-| 26 | `Telegram/SourceFiles/ui/widgets/passcode_strength_meter.h` | 44 | L1-L44 | `PasscodeStrengthMeter` candidate evaluation and advice display | `components/ui/widgets/passcode_strength_meter.rs` |
-| 27 | `Telegram/SourceFiles/ui/widgets/passcode_strength_meter.cpp` | 126 | L1-L126 | `kSegmentCount = 4;`, `AdviceText`, 4-segment progress layout with `available * (i + 1) / 4` math | `components/ui/widgets/passcode_strength_meter.rs` |
-| 28 | `Telegram/SourceFiles/ui/widgets/passcode_strength_meter.style` | 45 | L1-L45 | `height: 4px;`, `segmentSpacing: 4px;`, `segmentRadius: 2px;`, `labelSkip: 6px;`, 4 band colors | `theme/ui/passcode_strength_meter_style.rs` |
-| 29 | `Telegram/SourceFiles/ui/widgets/vertical_drum_picker.h` | 116 | L1-L116 | `VerticalDrumPicker` 3D cylindrical drum selection wheel | `components/ui/widgets/vertical_drum_picker.rs` |
-| 30 | `Telegram/SourceFiles/ui/widgets/vertical_drum_picker.cpp` | 321 | L1-L321 | `kAlmostIndex = 0.99;`, `kMinYScale = 0.2;`, `yScale = 0.2 + 0.8 * easeOutCubic`, 3D projection | `components/ui/widgets/vertical_drum_picker.rs` |
-| 31 | `Telegram/SourceFiles/ui/widgets/horizontal_fit_container.h` | 36 | L1-L36 | `HorizontalFitContainer` dynamic proportional grid layout for buttons | `components/ui/widgets/horizontal_fit_container.rs` |
-| 32 | `Telegram/SourceFiles/ui/widgets/horizontal_fit_container.cpp` | 57 | L1-L57 | `buttonWidth = (width - totalSpacing) / count;`, horizontal geometry distribution | `components/ui/widgets/horizontal_fit_container.rs` |
-| 33 | `Telegram/SourceFiles/ui/widgets/expandable_peer_list.h` | 43 | L1-L43 | `ExpandablePeerListController` and `AddExpandablePeerList` helper | `components/ui/widgets/expandable_peer_list.rs` |
-| 34 | `Telegram/SourceFiles/ui/widgets/expandable_peer_list.cpp` | 208 | L1-L208 | `ParticipantsExpanderText`, `ExpanderButton`, `SlideWrap` fold/unfold animation | `components/ui/widgets/expandable_peer_list.rs` |
-| 35 | `Telegram/SourceFiles/ui/countryinput.h` | 67 | L1-L67 | `CountryInput` selector button with country name, phone code, and dropdown arrow | `components/ui/countryinput.rs` |
-| 36 | `Telegram/SourceFiles/ui/countryinput.cpp` | 202 | L1-L202 | Border painting, `st::introCountryIcon`, country chosen callback to `CountrySelectBox` | `components/ui/countryinput.rs` |
-| 37 | `Telegram/SourceFiles/ui/rows_scroll_cache.h` | 67 | L1-L67 | `RowsScrollCache` pixmap buffer for accelerated smooth list scrolling | `components/ui/rows_scroll_cache.rs` |
-| 38 | `Telegram/SourceFiles/ui/rows_scroll_cache.cpp` | 43 | L1-L43 | `kStopTimeout = 120ms;`, invalidate on mutation, cache clearing on scroll stop | `components/ui/rows_scroll_cache.rs` |
-| 39 | `Telegram/SourceFiles/ui/search_field_controller.h` | 57 | L1-L57 | `SearchFieldController` reactive query stream and row view builder | `components/ui/search_field_controller.rs` |
-| 40 | `Telegram/SourceFiles/ui/search_field_controller.cpp` | 118 | L1-L118 | `createRowView`, `CrossButton` cancel toggle animation, `PlainShadow` bottom divider | `components/ui/search_field_controller.rs` |
-| 41 | `Telegram/SourceFiles/ui/vertical_list.h` | 52 | L1-L52 | `AddSkip`, `AddDivider`, `AddDividerText`, `AddSubsectionTitle` list builder DSL | `components/ui/vertical_list.rs` |
-| 42 | `Telegram/SourceFiles/ui/vertical_list.cpp` | 84 | L1-L84 | `st::defaultVerticalListSkip`, `st::boxDividerHeight`, `st::defaultSubsectionTitlePadding` | `components/ui/vertical_list.rs` |
-| 43 | `Telegram/SourceFiles/ui/resize_area.h` | 79 | L1-L79 | `ResizeArea` drag splitter, `cur_sizehor`, `moveLeft` event stream, `moveFinished` callback | `components/ui/resize_area.rs` |
+| 1 | `Fabushi/SourceFiles/ui/widgets/cross_fade_label.h` | 45 | L1-L45 | Declares `Ui::CrossFadeLabel` extending `RpWidget`, text transition direction, `Animations::Simple` | `components/ui/widgets/cross_fade_label.rs` |
+| 2 | `Fabushi/SourceFiles/ui/widgets/cross_fade_label.cpp` | 82 | L1-L82 | `kDuration = crl::time(200);`, `anim::easeOutCubic`, slide height offset, alpha cross-fade math | `components/ui/widgets/cross_fade_label.rs` |
+| 3 | `Fabushi/SourceFiles/ui/widgets/marquee_label.h` | 126 | L1-L126 | Declares `Ui::MarqueeLabel`, accessibility roles, text selection hooks, edge scroll producer | `components/ui/widgets/marquee_label.rs` |
+| 4 | `Fabushi/SourceFiles/ui/widgets/marquee_label.cpp` | 791 | L1-L791 | `kMarqueeDelay = 500ms;`, `kFrameDelta = 16ms;`, `kEdgeScrollSpeed = 3.0;`, slowdown & acceleration curves | `components/ui/widgets/marquee_label.rs` |
+| 5 | `Fabushi/SourceFiles/ui/widgets/marquee_label.style` | 16 | L1-L16 | `marqueeLabelGap: 16px;`, `marqueeLabelFade: 6px;`, `marqueeLabelSlowdown: 100px;`, speeds 50px/30px | `theme/ui/marquee_label_style.rs` |
+| 6 | `Fabushi/SourceFiles/ui/widgets/middle_click_autoscroll.h` | 57 | L1-L57 | `MiddleClickAutoscroll` state machine, `toggleOrBeginHold`, cursor modes (`Neutral`, `Up`, `Down`) | `components/ui/widgets/middle_click_autoscroll.rs` |
+| 7 | `Fabushi/SourceFiles/ui/widgets/middle_click_autoscroll.cpp` | 244 | L1-L244 | `kDelay = 15;`, `kHoldToToggleThreshold = 220ms;`, `Deadzone() = 6px;`, quadratic speed scale | `components/ui/widgets/middle_click_autoscroll.rs` |
+| 8 | `Fabushi/SourceFiles/ui/widgets/selecting_scroll.h` | 18 | L1-L18 | `SetupSelectingScroll(widget, scrollBy)` functional interface | `components/ui/widgets/selecting_scroll.rs` |
+| 9 | `Fabushi/SourceFiles/ui/widgets/selecting_scroll.cpp` | 109 | L1-L109 | `kSpeedInterval = 15ms;`, `kMaxSpeed = 37;`, `kMaxFrameInterval = 64ms;`, `delta * 3 / 20 + 1` formula | `components/ui/widgets/selecting_scroll.rs` |
+| 10 | `Fabushi/SourceFiles/ui/widgets/multi_select.h` | 77 | L1-L77 | `MultiSelect` recipient bubble picker interface, query changes, tag deletion callbacks | `components/ui/widgets/multi_select.rs` |
+| 11 | `Fabushi/SourceFiles/ui/widgets/multi_select.cpp` | 1147 | L1-L1147 | `kWideScale = 3;`, `Item` pill geometry, `radius = height / 2;`, `SlideAnimation` between rows | `components/ui/widgets/multi_select.rs` |
+| 12 | `Fabushi/SourceFiles/ui/widgets/sent_code_field.h` | 74 | L1-L74 | `SentCodeField` auto-submit length, `SentCodeCall` countdown state (`Waiting`, `Calling`, `Called`) | `components/ui/widgets/sent_code_field.rs` |
+| 13 | `Fabushi/SourceFiles/ui/widgets/sent_code_field.cpp` | 164 | L1-L164 | Digit filtering, hyphen preserve, countdown mm:ss formatting (`timeout / 60`, `timeout % 60`) | `components/ui/widgets/sent_code_field.rs` |
+| 14 | `Fabushi/SourceFiles/ui/widgets/fields/special_fields.h` | 147 | L1-L147 | `CountryCodeInput`, `PhonePartInput`, `UsernameInput`, `PhoneInput` composite widget classes | `components/ui/widgets/fields/special_fields.rs` |
+| 15 | `Fabushi/SourceFiles/ui/widgets/fields/special_fields.cpp` | 492 | L1-L492 | `kMaxUsernameLength = 32;`, `kMaxPhoneTailLength = 32;`, `kMaxPhoneCodeLength = 4;`, phone grouping | `components/ui/widgets/fields/special_fields.rs` |
+| 16 | `Fabushi/SourceFiles/ui/widgets/fields/time_part_input_with_placeholder.h` | 40 | L1-L40 | `TimePartWithPlaceholder` zero-padding and phrase alignment interface | `components/ui/widgets/fields/time_part_input_with_placeholder.rs` |
+| 17 | `Fabushi/SourceFiles/ui/widgets/fields/time_part_input_with_placeholder.cpp` | 63 | L1-L63 | `leftMargins = (width - placeholder.width)/2 + leftOffset;`, dynamic number phrase injection | `components/ui/widgets/fields/time_part_input_with_placeholder.rs` |
+| 18 | `Fabushi/SourceFiles/ui/widgets/glare_tooltip.h` | 82 | L1-L82 | `GlareTooltip` floating tooltip with sweeping metallic glare highlight | `components/ui/widgets/glare_tooltip.rs` |
+| 19 | `Fabushi/SourceFiles/ui/widgets/glare_tooltip.cpp` | 251 | L1-L251 | `kGlareDurationStep = 320ms;`, `kGlareTimeout = 1000ms;`, `glareSize = outer.height * 3;` | `components/ui/widgets/glare_tooltip.rs` |
+| 20 | `Fabushi/SourceFiles/ui/widgets/level_meter.h` | 33 | L1-L33 | `LevelMeter` audio recording / microphone volume bar array interface | `components/ui/widgets/level_meter.rs` |
+| 21 | `Fabushi/SourceFiles/ui/widgets/level_meter.cpp` | 49 | L1-L49 | `valueAtLine = (i + 1) / lineCount;`, `radius = lineWidth / 2;`, spacing & active brush transitions | `components/ui/widgets/level_meter.rs` |
+| 22 | `Fabushi/SourceFiles/ui/widgets/peer_bubble.h` | 26 | L1-L26 | `CreatePeerBubble(parent, peer)` pill avatar widget constructor | `components/ui/widgets/peer_bubble.rs` |
+| 23 | `Fabushi/SourceFiles/ui/widgets/peer_bubble.cpp` | 73 | L1-L73 | Combined avatar width + name width + padding, pill round rect `radius = height / 2;` | `components/ui/widgets/peer_bubble.rs` |
+| 24 | `Fabushi/SourceFiles/ui/widgets/participants_check_view.h` | 64 | L1-L64 | `ExpanderCheckView` animated toggle checkbox with participant count expander | `components/ui/widgets/participants_check_view.rs` |
+| 25 | `Fabushi/SourceFiles/ui/widgets/participants_check_view.cpp` | 141 | L1-L141 | `SetExpanderText`, `ComputeSize`, `ToggleUpDownArrowPath` 4-stroke animation, round-rect ripple | `components/ui/widgets/participants_check_view.rs` |
+| 26 | `Fabushi/SourceFiles/ui/widgets/passcode_strength_meter.h` | 44 | L1-L44 | `PasscodeStrengthMeter` candidate evaluation and advice display | `components/ui/widgets/passcode_strength_meter.rs` |
+| 27 | `Fabushi/SourceFiles/ui/widgets/passcode_strength_meter.cpp` | 126 | L1-L126 | `kSegmentCount = 4;`, `AdviceText`, 4-segment progress layout with `available * (i + 1) / 4` math | `components/ui/widgets/passcode_strength_meter.rs` |
+| 28 | `Fabushi/SourceFiles/ui/widgets/passcode_strength_meter.style` | 45 | L1-L45 | `height: 4px;`, `segmentSpacing: 4px;`, `segmentRadius: 2px;`, `labelSkip: 6px;`, 4 band colors | `theme/ui/passcode_strength_meter_style.rs` |
+| 29 | `Fabushi/SourceFiles/ui/widgets/vertical_drum_picker.h` | 116 | L1-L116 | `VerticalDrumPicker` 3D cylindrical drum selection wheel | `components/ui/widgets/vertical_drum_picker.rs` |
+| 30 | `Fabushi/SourceFiles/ui/widgets/vertical_drum_picker.cpp` | 321 | L1-L321 | `kAlmostIndex = 0.99;`, `kMinYScale = 0.2;`, `yScale = 0.2 + 0.8 * easeOutCubic`, 3D projection | `components/ui/widgets/vertical_drum_picker.rs` |
+| 31 | `Fabushi/SourceFiles/ui/widgets/horizontal_fit_container.h` | 36 | L1-L36 | `HorizontalFitContainer` dynamic proportional grid layout for buttons | `components/ui/widgets/horizontal_fit_container.rs` |
+| 32 | `Fabushi/SourceFiles/ui/widgets/horizontal_fit_container.cpp` | 57 | L1-L57 | `buttonWidth = (width - totalSpacing) / count;`, horizontal geometry distribution | `components/ui/widgets/horizontal_fit_container.rs` |
+| 33 | `Fabushi/SourceFiles/ui/widgets/expandable_peer_list.h` | 43 | L1-L43 | `ExpandablePeerListController` and `AddExpandablePeerList` helper | `components/ui/widgets/expandable_peer_list.rs` |
+| 34 | `Fabushi/SourceFiles/ui/widgets/expandable_peer_list.cpp` | 208 | L1-L208 | `ParticipantsExpanderText`, `ExpanderButton`, `SlideWrap` fold/unfold animation | `components/ui/widgets/expandable_peer_list.rs` |
+| 35 | `Fabushi/SourceFiles/ui/countryinput.h` | 67 | L1-L67 | `CountryInput` selector button with country name, phone code, and dropdown arrow | `components/ui/countryinput.rs` |
+| 36 | `Fabushi/SourceFiles/ui/countryinput.cpp` | 202 | L1-L202 | Border painting, `st::introCountryIcon`, country chosen callback to `CountrySelectBox` | `components/ui/countryinput.rs` |
+| 37 | `Fabushi/SourceFiles/ui/rows_scroll_cache.h` | 67 | L1-L67 | `RowsScrollCache` pixmap buffer for accelerated smooth list scrolling | `components/ui/rows_scroll_cache.rs` |
+| 38 | `Fabushi/SourceFiles/ui/rows_scroll_cache.cpp` | 43 | L1-L43 | `kStopTimeout = 120ms;`, invalidate on mutation, cache clearing on scroll stop | `components/ui/rows_scroll_cache.rs` |
+| 39 | `Fabushi/SourceFiles/ui/search_field_controller.h` | 57 | L1-L57 | `SearchFieldController` reactive query stream and row view builder | `components/ui/search_field_controller.rs` |
+| 40 | `Fabushi/SourceFiles/ui/search_field_controller.cpp` | 118 | L1-L118 | `createRowView`, `CrossButton` cancel toggle animation, `PlainShadow` bottom divider | `components/ui/search_field_controller.rs` |
+| 41 | `Fabushi/SourceFiles/ui/vertical_list.h` | 52 | L1-L52 | `AddSkip`, `AddDivider`, `AddDividerText`, `AddSubsectionTitle` list builder DSL | `components/ui/vertical_list.rs` |
+| 42 | `Fabushi/SourceFiles/ui/vertical_list.cpp` | 84 | L1-L84 | `st::defaultVerticalListSkip`, `st::boxDividerHeight`, `st::defaultSubsectionTitlePadding` | `components/ui/vertical_list.rs` |
+| 43 | `Fabushi/SourceFiles/ui/resize_area.h` | 79 | L1-L79 | `ResizeArea` drag splitter, `cur_sizehor`, `moveLeft` event stream, `moveFinished` callback | `components/ui/resize_area.rs` |
 
 ## 3. Mandate #18 Anti-Bluffing C++ Algorithm Deep-Dive
 
@@ -162,7 +162,7 @@ The following reading manifest documents all 43 upstream C++ and style source fi
 
 ## 4. Subsystem Verification & Oracle Test Matrix
 
-To fulfill Mandate #18 Layer 3 (Adversarial Oracle Tests), the test suite `crates/gpui_telegram_desktop/tests/ui_input_scroll_subsystem_tests.rs` validates the exact mathematical bounds, timing constants, and state transitions extracted from the upstream `.cpp` implementations.
+To fulfill Mandate #18 Layer 3 (Adversarial Oracle Tests), the test suite `crates/fabushi_desktop/tests/ui_input_scroll_subsystem_tests.rs` validates the exact mathematical bounds, timing constants, and state transitions extracted from the upstream `.cpp` implementations.
 
 ### 4.1 Oracle Test Cases
 1. `oracle_cross_fade_label_cubic_interpolation`:

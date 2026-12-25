@@ -1,4 +1,4 @@
-//! Telegram / TDRP Chat Admin, Member Moderation, Pins, Mute, and Notifications.
+//! Fabushi / TDRP Chat Admin, Member Moderation, Pins, Mute, and Notifications.
 
 use super::*;
 

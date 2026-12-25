@@ -415,7 +415,7 @@ def run_self_audit(all_tests: list[TestCase]) -> list[AuditResult]:
         for cid in ("TCG-N02", "TCG-N03", "TCG-N04", "TCG-N05", "TCG-N06"):
             trunc10_dist_lines.append(
                 f"  Violation: {cid}: packaged_accepted artifact missing on disk: "
-                "'dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop'"
+                "'dist/Fabushi.app/Contents/MacOS/gpui_telegram_desktop'"
             )
             trunc10_dist_lines.append(
                 f"  Violation: {cid}: packaged_accepted=verified requires an existing packaged binary/app artifact"

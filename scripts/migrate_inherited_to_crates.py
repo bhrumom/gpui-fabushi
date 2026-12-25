@@ -19,7 +19,7 @@ Cloud-VM Verified Results (Rust 1.100.1):
 
 Usage:
     python3 scripts/migrate_inherited_to_crates.py --apply
-    cargo check -p mahayana-host-runtime -p gpui_telegram_agent -p gpui_telegram_server
+    cargo check -p mahayana-host-runtime -p fabushi_agent -p fabushi_server
     git add -A && git commit -m "refactor(v3.0.0-beta.1): migrate inherited/, prune host_runtime & compact JSON"
     git push origin beta/v3.0.0-beta.1
 """

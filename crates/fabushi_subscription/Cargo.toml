@@ -8,7 +8,7 @@ rust-version.workspace = true
 description = "Pure-Rust Fabushi AI subscription catalog, quota allowance math, workspace budgets, multi-rail payment cryptography, scoped API keys, actor JWTs, and CSV usage export"
 
 [dependencies]
-gpui_telegram_proto = { workspace = true }
+fabushi_proto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 ring = "0.17"

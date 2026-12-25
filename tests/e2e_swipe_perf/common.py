@@ -30,16 +30,16 @@ PLUGINS_DIR = REPO_ROOT / "assets" / "market_plugins"
 CATALOG_PATH = PLUGINS_DIR / "catalog.json"
 
 SCENES_HARNESS_DIR = REPO_ROOT / "crates" / "fabushi_harness" / "src" / "scenes"
-SCENES_DESKTOP_DIR = REPO_ROOT / "crates" / "gpui_telegram_desktop" / "src" / "views" / "scenes"
+SCENES_DESKTOP_DIR = REPO_ROOT / "crates" / "fabushi_desktop" / "src" / "views" / "scenes"
 SHELL_SCENES_RS = (
-    REPO_ROOT / "crates" / "gpui_telegram_desktop" / "src" / "views" / "app_shell" / "shell_scenes.rs"
+    REPO_ROOT / "crates" / "fabushi_desktop" / "src" / "views" / "app_shell" / "shell_scenes.rs"
 )
-MACOS_DECK_M = REPO_ROOT / "crates" / "gpui_telegram_desktop" / "native" / "macos_scene_deck.m"
+MACOS_DECK_M = REPO_ROOT / "crates" / "fabushi_desktop" / "native" / "macos_scene_deck.m"
 MACOS_WKWEBVIEW_RS = (
-    REPO_ROOT / "crates" / "gpui_telegram_desktop" / "src" / "components" / "bots" / "macos_wkwebview.rs"
+    REPO_ROOT / "crates" / "fabushi_desktop" / "src" / "components" / "bots" / "macos_wkwebview.rs"
 )
 ENGINE_SURFACE_RS = (
-    REPO_ROOT / "crates" / "gpui_telegram_desktop" / "src" / "views" / "browser" / "engine_surface.rs"
+    REPO_ROOT / "crates" / "fabushi_desktop" / "src" / "views" / "browser" / "engine_surface.rs"
 )
 
 CANONICAL_20_SLUGS: tuple[str, ...] = (
@@ -203,7 +203,7 @@ class RunContext:
     def read_scenes_desktop_tree(self) -> dict[str, str]:
         key = "tree:scenes_desktop"
         if key not in self.cache:
-            d = self.repo_root / "crates" / "gpui_telegram_desktop" / "src" / "views" / "scenes"
+            d = self.repo_root / "crates" / "fabushi_desktop" / "src" / "views" / "scenes"
             out: dict[str, str] = {}
             for p in sorted(d.rglob("*.rs")):
                 out[p.relative_to(self.repo_root).as_posix()] = p.read_text(encoding="utf-8")
@@ -1024,7 +1024,7 @@ REQUIRED_GATE6_PASS: tuple[str, ...] = (
 
 _ALLOWED_LINUX_LEDGER_VIOLATIONS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"^Violation:\s+[A-Za-z0-9_-]+:\s+packaged_accepted artifact missing on disk:\s*'dist/GPUI Telegram\.app(?:/[^']*)?'$"
+        r"^Violation:\s+[A-Za-z0-9_-]+:\s+packaged_accepted artifact missing on disk:\s*'dist/Fabushi\.app(?:/[^']*)?'$"
     ),
     re.compile(
         r"^Violation:\s+[A-Za-z0-9_-]+:\s+packaged_accepted=verified requires an existing packaged binary/app artifact$"
@@ -1038,12 +1038,12 @@ _ALLOWED_LINUX_GATE6_FAIL_PREFIXES: tuple[str, ...] = (
 
 
 def expected_linux_dist_ledger_violations(repo_root: Path = REPO_ROOT) -> int:
-    """Count exact Linux-expected `dist/GPUI Telegram.app` Gate 6.7 violations from capability-coverage.json.
+    """Count exact Linux-expected `dist/Fabushi.app` Gate 6.7 violations from capability-coverage.json.
 
     Mirrors `scripts/verify_ledger_closure.py::validate_capability_coverage()`: for each
     capability with `packaged_accepted.status == "verified"` and all prior stages verified,
-    counts each missing `dist/GPUI Telegram.app` artifact path plus 1 if no packaged binary/app
-    artifact exists on disk (96 on Linux without `dist/GPUI Telegram.app`, 0 when packaged).
+    counts each missing `dist/Fabushi.app` artifact path plus 1 if no packaged binary/app
+    artifact exists on disk (96 on Linux without `dist/Fabushi.app`, 0 when packaged).
     """
     cov_path = repo_root / "docs" / "verification" / "fusion-20261108" / "capability-coverage.json"
     if not cov_path.is_file():
@@ -1071,7 +1071,7 @@ def expected_linux_dist_ledger_violations(repo_root: Path = REPO_ROOT) -> int:
                 continue
             full_art = repo_root / art
             if not full_art.exists():
-                if art == "dist/GPUI Telegram.app" or art.startswith("dist/GPUI Telegram.app/"):
+                if art == "dist/Fabushi.app" or art.startswith("dist/Fabushi.app/"):
                     missing_dist += 1
                 continue
             if art.endswith("gpui_telegram_desktop") or art.endswith(".app") or art.startswith("dist/"):
@@ -1093,12 +1093,12 @@ def parse_ledger_closure_output(
 ) -> tuple[bool, str]:
     """Strictly parse `verify_ledger_closure.py --ci-without-upstream --skip-cargo` output.
 
-    On macOS with packaged `dist/GPUI Telegram.app`, `rc == 0` passes immediately.
+    On macOS with packaged `dist/Fabushi.app`, `rc == 0` passes immediately.
     On Linux devboxes, `rc != 0` is accepted ONLY when:
     - Zero Gate 1–5 FAIL lines and zero `VETO:` lines appear,
     - All 9 Gate 6.1–6.6 summary lines explicitly report `[PASS]`,
     - Every `FAIL [` line is exclusively the Gate 6.7 / Gate 6 wrapper,
-    - Every printed `Violation:` line matches one of the two verbatim Linux `dist/GPUI Telegram.app`
+    - Every printed `Violation:` line matches one of the two verbatim Linux `dist/Fabushi.app`
       `packaged_accepted` artifact-absence templates, AND
     - The total reported Gate 6.7 violation count matches `expected_linux_dist_violations` (or
       equals `len(violations)` when `expected_linux_dist_violations is None`), preventing any
@@ -1158,9 +1158,9 @@ def parse_ledger_closure_output(
         if ln.strip().startswith("Violation:")
     ]
     if not violations:
-        return False, "Non-zero exit without recognizable Linux dist/GPUI Telegram.app Gate 6.7 violation lines"
-    if not any("dist/GPUI Telegram.app" in v for v in violations):
-        return False, f"Non-zero exit lacks dist/GPUI Telegram.app artifact violation: {violations[:3]}"
+        return False, "Non-zero exit without recognizable Linux dist/Fabushi.app Gate 6.7 violation lines"
+    if not any("dist/Fabushi.app" in v for v in violations):
+        return False, f"Non-zero exit lacks dist/Fabushi.app artifact violation: {violations[:3]}"
 
     disallowed = [
         v for v in violations if not any(pat.match(v) for pat in _ALLOWED_LINUX_LEDGER_VIOLATIONS)
@@ -1195,7 +1195,7 @@ def parse_ledger_closure_output(
 
     return (
         True,
-        f"Gates 1-6.6 all [PASS]; {reported_count} Linux-expected dist/GPUI Telegram.app "
+        f"Gates 1-6.6 all [PASS]; {reported_count} Linux-expected dist/Fabushi.app "
         f"packaged_accepted notices only (printed {len(violations)})",
     )
 

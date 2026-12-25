@@ -2,9 +2,9 @@
 
 ## 1. Executive Summary & Architectural Objectives
 
-Module 04 (`main & window & layout` / `window & themes`) provides the foundational user interface framework, window lifecycle coordination, adaptive responsive layout engine, app shell navigation controllers, and rich theming/palette subsystem for the Telegram Desktop GPUI rewrite.
+Module 04 (`main & window & layout` / `window & themes`) provides the foundational user interface framework, window lifecycle coordination, adaptive responsive layout engine, app shell navigation controllers, and rich theming/palette subsystem for the Fabushi Desktop GPUI rewrite.
 
-In the upstream C++ implementation (`Telegram/SourceFiles/window/`, `Telegram/SourceFiles/window/themes/`, `Telegram/SourceFiles/menu/`, and `Telegram/SourceFiles/support/`), this subsystem is responsible for:
+In the upstream C++ implementation (`Fabushi/SourceFiles/window/`, `Fabushi/SourceFiles/window/themes/`, `Fabushi/SourceFiles/menu/`, and `Fabushi/SourceFiles/support/`), this subsystem is responsible for:
 1. **Window Lifecycle & Multi-Window Management**: Managing top-level OS windows, separate message/media windows (`Window::SeparateId`), window activation, minimization to tray, full-screen modes, and pass-code / terms-of-service locking (`Window::Controller`, `MainWindow`).
 2. **Session Navigation & Shell Orchestration**: Serving as the master router for user interactions within an active session (`Window::SessionController`, `Window::SessionNavigation`), driving section navigation stacks (`SectionShow`, `SectionMemento`), dialog selection, forum topic switching, search contexts, and modal layer overlays.
 3. **Adaptive Desktop Layout**: Implementing responsive column layouts dynamically transitioning between `OneColumn` (< 600px mobile/compact mode), `Normal` (600–1024px two-column mode: dialogs + chat), and `ThreeColumn` (>= 1024px three-column mode: dialogs + chat + right info/profile drawer) with `Normal` and `Wide` chat bubbles (`Window::Adaptive`).
@@ -13,13 +13,13 @@ In the upstream C++ implementation (`Telegram/SourceFiles/window/`, `Telegram/So
 6. **Desktop Notifications & Toast Overlays**: Non-intrusive desktop notification dispatching (`NotificationsManager`), multi-notification stacking, sound triggers, and in-window transient toast popups (`Ui::Toast`).
 7. **Context Menu Actions & Support Tools**: Rich popup action validators (`menu_*`) and support agent autocompletion / canned template tools (`support_*`).
 
-In this GPUI Rust implementation, all legacy Qt widgets (`QWidget`, `QEvent`, `QPainter`) are faithfully translated into GPUI element hierarchies (`gpui::IntoElement`, `gpui::Render`, `gpui::div`, `gpui::Window`, `gpui::Context`), high-performance reactive state machines, and strongly-typed data structures wired directly into the existing Rust domain layer (`fabushi-messaging-core`, `mahayana-node-agent-coordinator`, and `gpui_telegram_core`).
+In this GPUI Rust implementation, all legacy Qt widgets (`QWidget`, `QEvent`, `QPainter`) are faithfully translated into GPUI element hierarchies (`gpui::IntoElement`, `gpui::Render`, `gpui::div`, `gpui::Window`, `gpui::Context`), high-performance reactive state machines, and strongly-typed data structures wired directly into the existing Rust domain layer (`fabushi-messaging-core`, `mahayana-node-agent-coordinator`, and `fabushi_core`).
 
 ---
 
 ## 2. Upstream C++ Source to Target Rust Mapping
 
-The following ledger establishes the 1:1 bidirectional mapping across all 128 source entries in `docs/specs/ledger/shards/window.json` and their corresponding Rust targets in `gpui_telegram_desktop`:
+The following ledger establishes the 1:1 bidirectional mapping across all 128 source entries in `docs/specs/ledger/shards/window.json` and their corresponding Rust targets in `fabushi_desktop`:
 
 | Upstream C++ Source | Core C++ Classes / Symbols | Target Rust Path | Target Rust Symbol | Responsibilities |
 |---|---|---|---|---|
@@ -57,7 +57,7 @@ The following ledger establishes the 1:1 bidirectional mapping across all 128 so
 | `window/notifications_manager_default.h/.cpp` | `Notifications::Default::Manager` | `src/views/app_shell/notifications_manager_default.rs` | `NotificationsManagerDefault` | Desktop notification window manager with grouping, dismiss, and actions |
 | `window/notifications_utilities.h/.cpp` | `NotificationUtils`, `FormatBody` | `src/views/app_shell/notifications_utilities.rs` | `NotificationsUtilities` | Notification text clipping, avatar thumbnailing, and privacy redaction |
 | `window/support_autocomplete.h/.cpp` | `Support::Autocomplete` | `src/views/app_shell/support_autocomplete.rs` | `SupportAutocomplete` | Support query shortcut and macro completion engine |
-| `window/support_common.h/.cpp` | `Support::CommonData` | `src/views/app_shell/support_common.rs` | `SupportCommon` | Shared data structures for Telegram customer support workflows |
+| `window/support_common.h/.cpp` | `Support::CommonData` | `src/views/app_shell/support_common.rs` | `SupportCommon` | Shared data structures for Fabushi customer support workflows |
 | `window/support_helper.h/.cpp` | `Support::Helper` | `src/views/app_shell/support_helper.rs` | `SupportHelper` | Support ticket management and canned answer provider |
 | `window/support_preload.h/.cpp` | `Support::Preload` | `src/views/app_shell/support_preload.rs` | `SupportPreload` | Preloading support templates and user history |
 | `window/support_templates.h/.cpp` | `Support::Templates` | `src/views/app_shell/support_templates.rs` | `SupportTemplates` | Support template storage and search index |
@@ -189,7 +189,7 @@ Within an active session, navigation between chat histories, user profiles, shar
 
 ## 5. Adaptive Responsive Layout Engine (`WindowAdaptive`)
 
-Telegram Desktop adapts seamlessly between narrow compact windows and ultra-wide screens:
+Fabushi Desktop adapts seamlessly between narrow compact windows and ultra-wide screens:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -234,7 +234,7 @@ The sliding drawer (`WindowMainMenu`) is summoned via the hamburger icon in the 
    - Phone number / username subtitle.
    - Emoji status badge (`EmojiStatusPanel`).
 2. **Account Switcher Accordion**:
-   - Lists up to 4 configured Telegram accounts (`Main::Account`).
+   - Lists up to 4 configured Fabushi accounts (`Main::Account`).
    - Displays unread message badges for background accounts (`OthersUnreadState`).
    - Action button to add a new account.
 3. **Menu Item List**:
@@ -247,7 +247,7 @@ The sliding drawer (`WindowMainMenu`) is summoned via the hamburger icon in the 
    - Settings.
    - Night Mode Toggle: Custom switch with animated timer and immediate palette transition.
 4. **Footer**:
-   - Version label (e.g. `GPUI Telegram v1.0.0 (Desktop)`).
+   - Version label (e.g. `Fabushi v1.0.0 (Desktop)`).
 
 ---
 
@@ -295,7 +295,7 @@ The sliding drawer (`WindowMainMenu`) is summoned via the hamburger icon in the 
 
 ## 9. Genuine Rust Implementation Details
 
-All boilerplate stubs matching Patterns A, B, C, or D in `crates/gpui_telegram_desktop/src/views/app_shell/` and `src/theme/window/` are completely replaced with authentic domain logic:
+All boilerplate stubs matching Patterns A, B, C, or D in `crates/fabushi_desktop/src/views/app_shell/` and `src/theme/window/` are completely replaced with authentic domain logic:
 - Real field definitions holding genuine application state (no `pub label: String, pub value: i64`).
 - Real methods executing genuine state mutations, transitions, and calculations (no `self.count.saturating_add(1)`).
 - Full compatibility with the upstream C++ source signatures recorded in `docs/specs/ledger/shards/window.json`.
@@ -305,7 +305,7 @@ All boilerplate stubs matching Patterns A, B, C, or D in `crates/gpui_telegram_d
 ## 10. Verification & Test Suite
 
 The module is verified through:
-1. `cargo check -p gpui_telegram_desktop` confirming clean compilation without warnings.
+1. `cargo check -p fabushi_desktop` confirming clean compilation without warnings.
 2. `tests/window_themes_subsystem_tests.rs`: Comprehensive test suite testing:
    - WindowController layer stacking and dismissal.
    - WindowAdaptive breakpoint calculation (OneColumn, Normal, ThreeColumn).

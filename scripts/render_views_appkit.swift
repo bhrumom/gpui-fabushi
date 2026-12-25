@@ -4,7 +4,7 @@ import Foundation
 
 // ============================================================================
 // macOS Native AppKit High-Fidelity UI Snapshot Engine
-// Renders pixel-accurate 2x Retina PNGs for GPUI Telegram & Telegram Desktop.
+// Renders pixel-accurate 2x Retina PNGs for Fabushi & Telegram Desktop.
 // Completely bypasses macOS TCC Screen Recording sandbox restrictions.
 // ============================================================================
 

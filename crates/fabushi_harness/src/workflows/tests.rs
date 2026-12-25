@@ -259,7 +259,7 @@ async fn zero_token_http_dedupe_foreach_mcp_and_cross_run_deduplication() {
                     ops: vec![
                         RunOp::HttpFetch {
                             method: "GET".to_string(),
-                            url: "https://api.github.com/repos/bhrumom/gpui-telegram/pulls"
+                            url: "https://api.github.com/repos/bhrumom/gpui-fabushi/pulls"
                                 .to_string(),
                             headers: BTreeMap::from([(
                                 "Authorization".to_string(),
@@ -288,7 +288,7 @@ async fn zero_token_http_dedupe_foreach_mcp_and_cross_run_deduplication() {
         ],
     };
 
-    // Run #1: both PRs are new -> 2 Telegram MCP calls, strictly 0 LLM tokens.
+    // Run #1: both PRs are new -> 2 Fabushi MCP calls, strictly 0 LLM tokens.
     let r1 = engine
         .run(&workflow, json!({ "tick": 1 }), ExecutionSurface::Desktop)
         .await

@@ -2,7 +2,7 @@
 
 ## Overview
 
-Module 08 Slice 10 (`ui/boxes`) provides the core subcomponent boxes, dialog controllers, and specialized modal pickers for GPUI Telegram Desktop. This subsystem encompasses 22 distinct modal/box components covering:
+Module 08 Slice 10 (`ui/boxes`) provides the core subcomponent boxes, dialog controllers, and specialized modal pickers for Fabushi Desktop. This subsystem encompasses 22 distinct modal/box components covering:
 1. **Cocoon Privacy Translation Box** (`about_cocoon_box`): Particle animations, dark gradients, privacy features, and instant translate links.
 2. **Channel & Group Boost Flow** (`boost_box`): Multi-tier level progress bar, fireworks, perks overview, and administrative boost management.
 3. **Interactive Calendar Date Picker** (`calendar_box`): Month grid navigation, 7-day rows, thumbnail rendering, date range selection, and year/month jump menus.
@@ -17,12 +17,12 @@ Module 08 Slice 10 (`ui/boxes`) provides the core subcomponent boxes, dialog con
 12. **User Birthday Editor** (`edit_birthday_box`): Cylindrical 3-drum picker for day, month, and year with leap-year clamping.
 13. **Channel Fact-Check Editor** (`edit_factcheck_box`): Entity-aware fact-check explanations with character limits and dynamic action buttons.
 14. **Chat Invite Link Editor** (`edit_invite_link`): Time expiration, usage limits, join request approvals, and Star subscription pricing.
-15. **Invite Link Star Subscriptions Session Wiring** (`edit_invite_link_session`): Telegram Stars subscription recurring payment setup.
+15. **Invite Link Star Subscriptions Session Wiring** (`edit_invite_link_session`): Fabushi Stars subscription recurring payment setup.
 16. **Emoji Game Stakes & TON Input** (`emoji_stake_box`): Casino-style stake presets, jackpot multipliers, and TON currency entry.
 17. **Peer QR Code & Share Modal** (`peer_qr_box`): High-contrast vector QR rendering, color theme presets, copy link, and image export.
 18. **Call Quality Rating Dialog** (`rate_call_box`): 5-star interactive rating with contextual feedback comments.
 19. **Content Report Categories & Details** (`report_box_graphics`): Multi-stage abuse reporting flow covering spam, fake, copyright, and violence.
-20. **Last Seen Privacy vs Premium Dialog** (`show_or_premium_box`): Reciprocal privacy prompt vs Telegram Premium subscription upsell.
+20. **Last Seen Privacy vs Premium Dialog** (`show_or_premium_box`): Reciprocal privacy prompt vs Fabushi Premium subscription upsell.
 21. **Single-Choice Radio Dialog** (`single_choice_box`): Generic radio group with keyboard navigation and instant callback.
 22. **TTL Message Lifetime Picker** (`time_picker_box`): Cylindrical drum selector with 16 discrete duration steps from 15m to 3mo.
 
@@ -39,54 +39,54 @@ This specification complies strictly with:
 
 | # | Upstream Source Path | Line Count | Upstream Symbols & Responsibilities | Extracted Constants & Logic | Target GPUI Module & Symbol |
 |---|---|---|---|---|---|
-| 1 | `Telegram/SourceFiles/ui/boxes/about_cocoon_box.cpp` | 319 | `AddCocoonBoxCover`, `State`, `AddUniqueCloseButton` | `kParticlesCount = 50`, `kParticleColors = 12`, gradient `(0x06, 0x11, 0x29)` to `(0x09, 0x16, 0x43)` | `crates/gpui_telegram_desktop/src/components/ui/boxes/about_cocoon_box.rs` (`AboutCocoonBoxBoxes`) |
-| 2 | `Telegram/SourceFiles/ui/boxes/about_cocoon_box.h` | 17 | `AboutCocoonBox`, `CocoonLinkInfo` | Cocoon translation feature explainer box header | `crates/gpui_telegram_desktop/src/components/ui/boxes/about_cocoon_box.rs` (`AboutCocoonBoxBoxes`) |
-| 3 | `Telegram/SourceFiles/ui/boxes/boost_box.cpp` | 996 | `BoostBox`, `BoostBoxAlready`, `AskBoostBox`, `FillBoostLimit` | Level progress math `boosts / nextLevelBoosts`, fireworks trigger on boost | `crates/gpui_telegram_desktop/src/components/ui/boxes/boost_box.rs` (`BoostBoxBoxes`) |
-| 4 | `Telegram/SourceFiles/ui/boxes/boost_box.h` | 154 | `BoostCounters`, `BoostFeatures`, `BoostBoxData`, `AskBoostReason` | Boost level counters, feature gates, giveaway & statistics routing | `crates/gpui_telegram_desktop/src/components/ui/boxes/boost_box.rs` (`BoostBoxBoxes`) |
-| 5 | `Telegram/SourceFiles/ui/boxes/calendar_box.cpp` | 1591 | `CalendarBox`, `Selection`, `paintMonth`, `handleJump` | `kDaysInWeek = 7`, `kThumbnailsPerPaint = 4`, `kKeepMonthsAround = 2`, `kTooltipDelay = 1000ms`, `kJumpDelay = 2000ms` | `crates/gpui_telegram_desktop/src/components/ui/boxes/calendar_box.rs` (`CalendarBoxBoxes`) |
-| 6 | `Telegram/SourceFiles/ui/boxes/calendar_box.h` | 131 | `CalendarBoxArgs`, `CalendarImageSetter`, `JumpCallback` | Monthly calendar navigation, date range selection, date jump callbacks | `crates/gpui_telegram_desktop/src/components/ui/boxes/calendar_box.rs` (`CalendarBoxBoxes`) |
-| 7 | `Telegram/SourceFiles/ui/boxes/calendar_box.style` | 21 | `calendarTitleFont`, `calendarDaysFont`, `calendarScroll` | Title font, weekday font, day cell padding, solid scroll metrics | `crates/gpui_telegram_desktop/src/theme/ui/calendar_box_style.rs` (`CalendarBoxBoxesStyleSheet`) |
-| 8 | `Telegram/SourceFiles/ui/boxes/choose_date_time.cpp` | 424 | `ChooseDateTimeBox`, `State`, `parseDateTime` | `kMinimalSchedule = 10` sec, date-time input synchronization and clamping | `crates/gpui_telegram_desktop/src/components/ui/boxes/choose_date_time.rs` (`ChooseDateTimeBoxes`) |
-| 9 | `Telegram/SourceFiles/ui/boxes/choose_date_time.h` | 68 | `ChooseDateTimeBoxDescriptor`, `ChooseDateTimeBoxArgs` | Schedule send dialog arguments with recurring repeat dropdown | `crates/gpui_telegram_desktop/src/components/ui/boxes/choose_date_time.rs` (`ChooseDateTimeBoxes`) |
-| 10 | `Telegram/SourceFiles/ui/boxes/choose_date_time.style` | 58 | `scheduleHeight`, `scheduleDateField`, `scheduleRepeatLabel` | Field widths 136px / 72px, repeat height 28px, radius 14px | `crates/gpui_telegram_desktop/src/theme/ui/choose_date_time_style.rs` (`ChooseDateTimeBoxesStyleSheet`) |
-| 11 | `Telegram/SourceFiles/ui/boxes/choose_font_box.cpp` | 965 | `ChooseFontBox`, `PreviewPainter`, `PreviewRequest` | `kMinTextWidth = 120`, live font preview rendering with sample text | `crates/gpui_telegram_desktop/src/components/ui/boxes/choose_font_box.rs` (`ChooseFontBoxBoxes`) |
-| 12 | `Telegram/SourceFiles/ui/boxes/choose_font_box.h` | 20 | `ChooseFontBox` | Typographic font picker signature and callback | `crates/gpui_telegram_desktop/src/components/ui/boxes/choose_font_box.rs` (`ChooseFontBoxBoxes`) |
-| 13 | `Telegram/SourceFiles/ui/boxes/choose_language_box.cpp` | 383 | `ChooseLanguageBox`, `LanguageNameLocal`, `ToggleOne` | Localized language names, single and multi-selection language list | `crates/gpui_telegram_desktop/src/components/ui/boxes/choose_language_box.rs` (`ChooseLanguageBoxBoxes`) |
-| 14 | `Telegram/SourceFiles/ui/boxes/choose_language_box.h` | 36 | `ChooseLanguageBox`, `TranslateBarTo` | Language selection dialog with dynamic toggle checker | `crates/gpui_telegram_desktop/src/components/ui/boxes/choose_language_box.rs` (`ChooseLanguageBoxBoxes`) |
-| 15 | `Telegram/SourceFiles/ui/boxes/choose_time.cpp` | 156 | `ChooseTimeWidget`, `TimeField`, `focusHandling` | Days/hours/minutes segmented field with input validation | `crates/gpui_telegram_desktop/src/components/ui/boxes/choose_time.rs` (`ChooseTimeBoxes`) |
-| 16 | `Telegram/SourceFiles/ui/boxes/choose_time.h` | 26 | `ChooseTimeResult`, `ChooseTimeWidget` | Segmented time duration input controller with seconds producer | `crates/gpui_telegram_desktop/src/components/ui/boxes/choose_time.rs` (`ChooseTimeBoxes`) |
-| 17 | `Telegram/SourceFiles/ui/boxes/collectible_info_box.cpp` | 283 | `CollectibleInfoBox`, `DetectCollectibleType`, `FormatEntity` | Phone regex non-digit replacement, TON emoji price formatting | `crates/gpui_telegram_desktop/src/components/ui/boxes/collectible_info_box.rs` (`CollectibleInfoBoxBoxes`) |
-| 18 | `Telegram/SourceFiles/ui/boxes/collectible_info_box.h` | 37 | `CollectibleType`, `CollectibleInfo` | Phone vs Username collectible types, Fragment web URL and owner info | `crates/gpui_telegram_desktop/src/components/ui/boxes/collectible_info_box.rs` (`CollectibleInfoBoxBoxes`) |
-| 19 | `Telegram/SourceFiles/ui/boxes/collectible_info_box.style` | 28 | `collectibleIconDiameter`, `collectibleHeader`, `collectibleMore` | Icon diameter 72px, header padding 24/16/24/12, button height 36px | `crates/gpui_telegram_desktop/src/theme/ui/collectible_info_box_style.rs` (`CollectibleInfoBoxBoxesStyleSheet`) |
-| 20 | `Telegram/SourceFiles/ui/boxes/confirm_box.cpp` | 159 | `ConfirmBox`, `MakeConfirmBox`, `IconWithTitle` | Centered icon banner, strict cancel semantics, confirm/cancel callbacks | `crates/gpui_telegram_desktop/src/components/ui/boxes/confirm_box.rs` (`ConfirmBoxBoxes`) |
-| 21 | `Telegram/SourceFiles/ui/boxes/confirm_box.h` | 70 | `ConfirmBoxArgs`, `InformBox`, `MakeInformBox` | Action confirmation and alert dialog arguments with custom styles | `crates/gpui_telegram_desktop/src/components/ui/boxes/confirm_box.rs` (`ConfirmBoxBoxes`) |
-| 22 | `Telegram/SourceFiles/ui/boxes/confirm_phone_box.cpp` | 187 | `ConfirmPhoneBox`, `sendCode`, `sendCall`, `checkPhoneAndHash` | Autosubmit on code length match, call countdown, Fragment fallback | `crates/gpui_telegram_desktop/src/components/ui/boxes/confirm_phone_box.rs` (`ConfirmPhoneBoxBoxes`) |
-| 23 | `Telegram/SourceFiles/ui/boxes/confirm_phone_box.h` | 70 | `ConfirmPhoneBox` | SMS / Phone confirmation code dialog with resend streams | `crates/gpui_telegram_desktop/src/components/ui/boxes/confirm_phone_box.rs` (`ConfirmPhoneBoxBoxes`) |
-| 24 | `Telegram/SourceFiles/ui/boxes/country_select_box.cpp` | 786 | `CountrySelectBox`, `Inner`, `applyFilterUpdate` | Multi-select search filtering, ISO alpha-2 flags, calling code matching | `crates/gpui_telegram_desktop/src/components/ui/boxes/country_select_box.rs` (`CountrySelectBoxBoxes`) |
-| 25 | `Telegram/SourceFiles/ui/boxes/country_select_box.h` | 59 | `CountrySelectBox`, `Type`, `Entry` | Country and calling code picker definitions (Phones vs Countries) | `crates/gpui_telegram_desktop/src/components/ui/boxes/country_select_box.rs` (`CountrySelectBoxBoxes`) |
-| 26 | `Telegram/SourceFiles/ui/boxes/country_select_box.style` | 23 | `countryRowHeight`, `countryRowPadding`, `countriesScroll` | Row height 36px, padding margins(22, 9, 8, 0), skip 12px | `crates/gpui_telegram_desktop/src/theme/ui/country_select_box_style.rs` (`CountrySelectBoxBoxesStyleSheet`) |
-| 27 | `Telegram/SourceFiles/ui/boxes/edit_birthday_box.cpp` | 221 | `EditBirthdayBox`, `DrumPicker`, `paint` | Day (1..31), Month (1..12), Year (1900..now) 3-drum picker layout | `crates/gpui_telegram_desktop/src/components/ui/boxes/edit_birthday_box.rs` (`EditBirthdayBoxBoxes`) |
-| 28 | `Telegram/SourceFiles/ui/boxes/edit_birthday_box.h` | 30 | `EditBirthdayBox`, `EditBirthdayType` | Birthday editor modal header (`Edit`, `Suggest`, `ConfirmSuggestion`) | `crates/gpui_telegram_desktop/src/components/ui/boxes/edit_birthday_box.rs` (`EditBirthdayBoxBoxes`) |
-| 29 | `Telegram/SourceFiles/ui/boxes/edit_factcheck_box.cpp` | 89 | `EditFactcheckBox`, `State` | 3-state action buttons (`Initial`, `Changed`, `Removed`), character limit | `crates/gpui_telegram_desktop/src/components/ui/boxes/edit_factcheck_box.rs` (`EditFactcheckBoxBoxes`) |
-| 30 | `Telegram/SourceFiles/ui/boxes/edit_factcheck_box.h` | 21 | `EditFactcheckBox` | Message fact-check explanation modal with rich text entities | `crates/gpui_telegram_desktop/src/components/ui/boxes/edit_factcheck_box.rs` (`EditFactcheckBoxBoxes`) |
-| 31 | `Telegram/SourceFiles/ui/boxes/edit_invite_link.cpp` | 474 | `EditInviteLinkBox`, `CreateInviteLinkBox` | `kMaxLimit = INT_MAX`, `kHour = 3600`, `kDay = 86400`, `kMaxLabelLength = 32` | `crates/gpui_telegram_desktop/src/components/ui/boxes/edit_invite_link.rs` (`EditInviteLinkBoxes`) |
-| 32 | `Telegram/SourceFiles/ui/boxes/edit_invite_link.h` | 51 | `InviteLinkFields`, `InviteLinkSubscriptionToggle` | Invite link properties, usage count, expiration, admin approvals | `crates/gpui_telegram_desktop/src/components/ui/boxes/edit_invite_link.rs` (`EditInviteLinkBoxes`) |
-| 33 | `Telegram/SourceFiles/ui/boxes/edit_invite_link_session.cpp` | 154 | `FillCreateInviteLinkSubscriptionToggle` | Telegram Stars monthly subscription pricing setup for links | `crates/gpui_telegram_desktop/src/components/ui/boxes/edit_invite_link_session.rs` (`EditInviteLinkSessionBoxes`) |
-| 34 | `Telegram/SourceFiles/ui/boxes/edit_invite_link_session.h` | 23 | `FillCreateInviteLinkSubscriptionToggle` | Session integration header for Star subscription toggling | `crates/gpui_telegram_desktop/src/components/ui/boxes/edit_invite_link_session.rs` (`EditInviteLinkSessionBoxes`) |
-| 35 | `Telegram/SourceFiles/ui/boxes/emoji_stake_box.cpp` | 654 | `EmojiGameStakeBox`, `AddStarsInputField`, `AddTonInputField` | `kPerRow = 4`, preset stake options, prize multiplier rewards | `crates/gpui_telegram_desktop/src/components/ui/boxes/emoji_stake_box.rs` (`EmojiStakeBoxBoxes`) |
-| 36 | `Telegram/SourceFiles/ui/boxes/emoji_stake_box.h` | 69 | `StarsInputFieldArgs`, `TonInputFieldArgs`, `EmojiGameStakeArgs` | Emoji game stake modal and toast configuration | `crates/gpui_telegram_desktop/src/components/ui/boxes/emoji_stake_box.rs` (`EmojiStakeBoxBoxes`) |
-| 37 | `Telegram/SourceFiles/ui/boxes/peer_qr_box.cpp` | 1891 | `FillPeerQrBox`, `FreeMode`, `LinkExpiry` | `kToastDuration = 2800ms`, `kShareCutoff = 3000ms`, `kMaxEmojiPicks = 6` | `crates/gpui_telegram_desktop/src/components/ui/boxes/peer_qr_box.rs` (`PeerQrBoxBoxes`) |
-| 38 | `Telegram/SourceFiles/ui/boxes/peer_qr_box.h` | 28 | `FillPeerQrBox`, `DefaultShowFillPeerQrBoxCallback` | Peer QR code presentation modal header | `crates/gpui_telegram_desktop/src/components/ui/boxes/peer_qr_box.rs` (`PeerQrBoxBoxes`) |
-| 39 | `Telegram/SourceFiles/ui/boxes/rate_call_box.cpp` | 149 | `RateCallBox`, `ratingChanged`, `send` | `kMaxRating = 5`, `kRateCallCommentLengthMax = 200` characters | `crates/gpui_telegram_desktop/src/components/ui/boxes/rate_call_box.rs` (`RateCallBoxBoxes`) |
-| 40 | `Telegram/SourceFiles/ui/boxes/rate_call_box.h` | 51 | `RateCallBox`, `Result` | 5-star call quality feedback dialog with comment field | `crates/gpui_telegram_desktop/src/components/ui/boxes/rate_call_box.rs` (`RateCallBoxBoxes`) |
-| 41 | `Telegram/SourceFiles/ui/boxes/report_box_graphics.cpp` | 224 | `ReportReasonBox`, `ReportDetailsBox`, `AddReportOptionButton` | `kReportReasonLengthMax = 512` characters, category selection | `crates/gpui_telegram_desktop/src/components/ui/boxes/report_box_graphics.rs` (`ReportBoxGraphicsBoxes`) |
-| 42 | `Telegram/SourceFiles/ui/boxes/report_box_graphics.h` | 64 | `ReportSource`, `ReportReason` | Content reporting source enums (Message, Channel, Bot, Story) | `crates/gpui_telegram_desktop/src/components/ui/boxes/report_box_graphics.rs` (`ReportBoxGraphicsBoxes`) |
-| 43 | `Telegram/SourceFiles/ui/boxes/show_or_premium_box.cpp` | 218 | `ShowOrPremiumBox`, `MakeShowOrLabel` | `kShowOrLineOpacity = 0.3`, two-choice layout (reveal vs subscribe) | `crates/gpui_telegram_desktop/src/components/ui/boxes/show_or_premium_box.rs` (`ShowOrPremiumBoxBoxes`) |
-| 44 | `Telegram/SourceFiles/ui/boxes/show_or_premium_box.h` | 32 | `ShowOrPremium`, `ShowOrPremiumBox` | LastSeen & ReadTime reciprocal privacy vs Premium upsell | `crates/gpui_telegram_desktop/src/components/ui/boxes/show_or_premium_box.rs` (`ShowOrPremiumBoxBoxes`) |
-| 45 | `Telegram/SourceFiles/ui/boxes/single_choice_box.cpp` | 55 | `SingleChoiceBox`, `RadiobuttonGroup` | Radio group layout, option list spacing, auto-close on selection | `crates/gpui_telegram_desktop/src/components/ui/boxes/single_choice_box.rs` (`SingleChoiceBoxBoxes`) |
-| 46 | `Telegram/SourceFiles/ui/boxes/single_choice_box.h` | 32 | `SingleChoiceBoxArgs`, `SingleChoiceBox` | Generic single-choice radio dialog definitions | `crates/gpui_telegram_desktop/src/components/ui/boxes/single_choice_box.rs` (`SingleChoiceBoxBoxes`) |
-| 47 | `Telegram/SourceFiles/ui/boxes/time_picker_box.cpp` | 132 | `DefaultTimePickerValues`, `TimePickerBox` | 16 discrete time intervals (15m to 3mo), nearest-value binary search | `crates/gpui_telegram_desktop/src/components/ui/boxes/time_picker_box.rs` (`TimePickerBoxBoxes`) |
-| 48 | `Telegram/SourceFiles/ui/boxes/time_picker_box.h` | 22 | `DefaultTimePickerValues`, `TimePickerBox` | TTL message timer picker signature and discrete values provider | `crates/gpui_telegram_desktop/src/components/ui/boxes/time_picker_box.rs` (`TimePickerBoxBoxes`) |
+| 1 | `Fabushi/SourceFiles/ui/boxes/about_cocoon_box.cpp` | 319 | `AddCocoonBoxCover`, `State`, `AddUniqueCloseButton` | `kParticlesCount = 50`, `kParticleColors = 12`, gradient `(0x06, 0x11, 0x29)` to `(0x09, 0x16, 0x43)` | `crates/fabushi_desktop/src/components/ui/boxes/about_cocoon_box.rs` (`AboutCocoonBoxBoxes`) |
+| 2 | `Fabushi/SourceFiles/ui/boxes/about_cocoon_box.h` | 17 | `AboutCocoonBox`, `CocoonLinkInfo` | Cocoon translation feature explainer box header | `crates/fabushi_desktop/src/components/ui/boxes/about_cocoon_box.rs` (`AboutCocoonBoxBoxes`) |
+| 3 | `Fabushi/SourceFiles/ui/boxes/boost_box.cpp` | 996 | `BoostBox`, `BoostBoxAlready`, `AskBoostBox`, `FillBoostLimit` | Level progress math `boosts / nextLevelBoosts`, fireworks trigger on boost | `crates/fabushi_desktop/src/components/ui/boxes/boost_box.rs` (`BoostBoxBoxes`) |
+| 4 | `Fabushi/SourceFiles/ui/boxes/boost_box.h` | 154 | `BoostCounters`, `BoostFeatures`, `BoostBoxData`, `AskBoostReason` | Boost level counters, feature gates, giveaway & statistics routing | `crates/fabushi_desktop/src/components/ui/boxes/boost_box.rs` (`BoostBoxBoxes`) |
+| 5 | `Fabushi/SourceFiles/ui/boxes/calendar_box.cpp` | 1591 | `CalendarBox`, `Selection`, `paintMonth`, `handleJump` | `kDaysInWeek = 7`, `kThumbnailsPerPaint = 4`, `kKeepMonthsAround = 2`, `kTooltipDelay = 1000ms`, `kJumpDelay = 2000ms` | `crates/fabushi_desktop/src/components/ui/boxes/calendar_box.rs` (`CalendarBoxBoxes`) |
+| 6 | `Fabushi/SourceFiles/ui/boxes/calendar_box.h` | 131 | `CalendarBoxArgs`, `CalendarImageSetter`, `JumpCallback` | Monthly calendar navigation, date range selection, date jump callbacks | `crates/fabushi_desktop/src/components/ui/boxes/calendar_box.rs` (`CalendarBoxBoxes`) |
+| 7 | `Fabushi/SourceFiles/ui/boxes/calendar_box.style` | 21 | `calendarTitleFont`, `calendarDaysFont`, `calendarScroll` | Title font, weekday font, day cell padding, solid scroll metrics | `crates/fabushi_desktop/src/theme/ui/calendar_box_style.rs` (`CalendarBoxBoxesStyleSheet`) |
+| 8 | `Fabushi/SourceFiles/ui/boxes/choose_date_time.cpp` | 424 | `ChooseDateTimeBox`, `State`, `parseDateTime` | `kMinimalSchedule = 10` sec, date-time input synchronization and clamping | `crates/fabushi_desktop/src/components/ui/boxes/choose_date_time.rs` (`ChooseDateTimeBoxes`) |
+| 9 | `Fabushi/SourceFiles/ui/boxes/choose_date_time.h` | 68 | `ChooseDateTimeBoxDescriptor`, `ChooseDateTimeBoxArgs` | Schedule send dialog arguments with recurring repeat dropdown | `crates/fabushi_desktop/src/components/ui/boxes/choose_date_time.rs` (`ChooseDateTimeBoxes`) |
+| 10 | `Fabushi/SourceFiles/ui/boxes/choose_date_time.style` | 58 | `scheduleHeight`, `scheduleDateField`, `scheduleRepeatLabel` | Field widths 136px / 72px, repeat height 28px, radius 14px | `crates/fabushi_desktop/src/theme/ui/choose_date_time_style.rs` (`ChooseDateTimeBoxesStyleSheet`) |
+| 11 | `Fabushi/SourceFiles/ui/boxes/choose_font_box.cpp` | 965 | `ChooseFontBox`, `PreviewPainter`, `PreviewRequest` | `kMinTextWidth = 120`, live font preview rendering with sample text | `crates/fabushi_desktop/src/components/ui/boxes/choose_font_box.rs` (`ChooseFontBoxBoxes`) |
+| 12 | `Fabushi/SourceFiles/ui/boxes/choose_font_box.h` | 20 | `ChooseFontBox` | Typographic font picker signature and callback | `crates/fabushi_desktop/src/components/ui/boxes/choose_font_box.rs` (`ChooseFontBoxBoxes`) |
+| 13 | `Fabushi/SourceFiles/ui/boxes/choose_language_box.cpp` | 383 | `ChooseLanguageBox`, `LanguageNameLocal`, `ToggleOne` | Localized language names, single and multi-selection language list | `crates/fabushi_desktop/src/components/ui/boxes/choose_language_box.rs` (`ChooseLanguageBoxBoxes`) |
+| 14 | `Fabushi/SourceFiles/ui/boxes/choose_language_box.h` | 36 | `ChooseLanguageBox`, `TranslateBarTo` | Language selection dialog with dynamic toggle checker | `crates/fabushi_desktop/src/components/ui/boxes/choose_language_box.rs` (`ChooseLanguageBoxBoxes`) |
+| 15 | `Fabushi/SourceFiles/ui/boxes/choose_time.cpp` | 156 | `ChooseTimeWidget`, `TimeField`, `focusHandling` | Days/hours/minutes segmented field with input validation | `crates/fabushi_desktop/src/components/ui/boxes/choose_time.rs` (`ChooseTimeBoxes`) |
+| 16 | `Fabushi/SourceFiles/ui/boxes/choose_time.h` | 26 | `ChooseTimeResult`, `ChooseTimeWidget` | Segmented time duration input controller with seconds producer | `crates/fabushi_desktop/src/components/ui/boxes/choose_time.rs` (`ChooseTimeBoxes`) |
+| 17 | `Fabushi/SourceFiles/ui/boxes/collectible_info_box.cpp` | 283 | `CollectibleInfoBox`, `DetectCollectibleType`, `FormatEntity` | Phone regex non-digit replacement, TON emoji price formatting | `crates/fabushi_desktop/src/components/ui/boxes/collectible_info_box.rs` (`CollectibleInfoBoxBoxes`) |
+| 18 | `Fabushi/SourceFiles/ui/boxes/collectible_info_box.h` | 37 | `CollectibleType`, `CollectibleInfo` | Phone vs Username collectible types, Fragment web URL and owner info | `crates/fabushi_desktop/src/components/ui/boxes/collectible_info_box.rs` (`CollectibleInfoBoxBoxes`) |
+| 19 | `Fabushi/SourceFiles/ui/boxes/collectible_info_box.style` | 28 | `collectibleIconDiameter`, `collectibleHeader`, `collectibleMore` | Icon diameter 72px, header padding 24/16/24/12, button height 36px | `crates/fabushi_desktop/src/theme/ui/collectible_info_box_style.rs` (`CollectibleInfoBoxBoxesStyleSheet`) |
+| 20 | `Fabushi/SourceFiles/ui/boxes/confirm_box.cpp` | 159 | `ConfirmBox`, `MakeConfirmBox`, `IconWithTitle` | Centered icon banner, strict cancel semantics, confirm/cancel callbacks | `crates/fabushi_desktop/src/components/ui/boxes/confirm_box.rs` (`ConfirmBoxBoxes`) |
+| 21 | `Fabushi/SourceFiles/ui/boxes/confirm_box.h` | 70 | `ConfirmBoxArgs`, `InformBox`, `MakeInformBox` | Action confirmation and alert dialog arguments with custom styles | `crates/fabushi_desktop/src/components/ui/boxes/confirm_box.rs` (`ConfirmBoxBoxes`) |
+| 22 | `Fabushi/SourceFiles/ui/boxes/confirm_phone_box.cpp` | 187 | `ConfirmPhoneBox`, `sendCode`, `sendCall`, `checkPhoneAndHash` | Autosubmit on code length match, call countdown, Fragment fallback | `crates/fabushi_desktop/src/components/ui/boxes/confirm_phone_box.rs` (`ConfirmPhoneBoxBoxes`) |
+| 23 | `Fabushi/SourceFiles/ui/boxes/confirm_phone_box.h` | 70 | `ConfirmPhoneBox` | SMS / Phone confirmation code dialog with resend streams | `crates/fabushi_desktop/src/components/ui/boxes/confirm_phone_box.rs` (`ConfirmPhoneBoxBoxes`) |
+| 24 | `Fabushi/SourceFiles/ui/boxes/country_select_box.cpp` | 786 | `CountrySelectBox`, `Inner`, `applyFilterUpdate` | Multi-select search filtering, ISO alpha-2 flags, calling code matching | `crates/fabushi_desktop/src/components/ui/boxes/country_select_box.rs` (`CountrySelectBoxBoxes`) |
+| 25 | `Fabushi/SourceFiles/ui/boxes/country_select_box.h` | 59 | `CountrySelectBox`, `Type`, `Entry` | Country and calling code picker definitions (Phones vs Countries) | `crates/fabushi_desktop/src/components/ui/boxes/country_select_box.rs` (`CountrySelectBoxBoxes`) |
+| 26 | `Fabushi/SourceFiles/ui/boxes/country_select_box.style` | 23 | `countryRowHeight`, `countryRowPadding`, `countriesScroll` | Row height 36px, padding margins(22, 9, 8, 0), skip 12px | `crates/fabushi_desktop/src/theme/ui/country_select_box_style.rs` (`CountrySelectBoxBoxesStyleSheet`) |
+| 27 | `Fabushi/SourceFiles/ui/boxes/edit_birthday_box.cpp` | 221 | `EditBirthdayBox`, `DrumPicker`, `paint` | Day (1..31), Month (1..12), Year (1900..now) 3-drum picker layout | `crates/fabushi_desktop/src/components/ui/boxes/edit_birthday_box.rs` (`EditBirthdayBoxBoxes`) |
+| 28 | `Fabushi/SourceFiles/ui/boxes/edit_birthday_box.h` | 30 | `EditBirthdayBox`, `EditBirthdayType` | Birthday editor modal header (`Edit`, `Suggest`, `ConfirmSuggestion`) | `crates/fabushi_desktop/src/components/ui/boxes/edit_birthday_box.rs` (`EditBirthdayBoxBoxes`) |
+| 29 | `Fabushi/SourceFiles/ui/boxes/edit_factcheck_box.cpp` | 89 | `EditFactcheckBox`, `State` | 3-state action buttons (`Initial`, `Changed`, `Removed`), character limit | `crates/fabushi_desktop/src/components/ui/boxes/edit_factcheck_box.rs` (`EditFactcheckBoxBoxes`) |
+| 30 | `Fabushi/SourceFiles/ui/boxes/edit_factcheck_box.h` | 21 | `EditFactcheckBox` | Message fact-check explanation modal with rich text entities | `crates/fabushi_desktop/src/components/ui/boxes/edit_factcheck_box.rs` (`EditFactcheckBoxBoxes`) |
+| 31 | `Fabushi/SourceFiles/ui/boxes/edit_invite_link.cpp` | 474 | `EditInviteLinkBox`, `CreateInviteLinkBox` | `kMaxLimit = INT_MAX`, `kHour = 3600`, `kDay = 86400`, `kMaxLabelLength = 32` | `crates/fabushi_desktop/src/components/ui/boxes/edit_invite_link.rs` (`EditInviteLinkBoxes`) |
+| 32 | `Fabushi/SourceFiles/ui/boxes/edit_invite_link.h` | 51 | `InviteLinkFields`, `InviteLinkSubscriptionToggle` | Invite link properties, usage count, expiration, admin approvals | `crates/fabushi_desktop/src/components/ui/boxes/edit_invite_link.rs` (`EditInviteLinkBoxes`) |
+| 33 | `Fabushi/SourceFiles/ui/boxes/edit_invite_link_session.cpp` | 154 | `FillCreateInviteLinkSubscriptionToggle` | Fabushi Stars monthly subscription pricing setup for links | `crates/fabushi_desktop/src/components/ui/boxes/edit_invite_link_session.rs` (`EditInviteLinkSessionBoxes`) |
+| 34 | `Fabushi/SourceFiles/ui/boxes/edit_invite_link_session.h` | 23 | `FillCreateInviteLinkSubscriptionToggle` | Session integration header for Star subscription toggling | `crates/fabushi_desktop/src/components/ui/boxes/edit_invite_link_session.rs` (`EditInviteLinkSessionBoxes`) |
+| 35 | `Fabushi/SourceFiles/ui/boxes/emoji_stake_box.cpp` | 654 | `EmojiGameStakeBox`, `AddStarsInputField`, `AddTonInputField` | `kPerRow = 4`, preset stake options, prize multiplier rewards | `crates/fabushi_desktop/src/components/ui/boxes/emoji_stake_box.rs` (`EmojiStakeBoxBoxes`) |
+| 36 | `Fabushi/SourceFiles/ui/boxes/emoji_stake_box.h` | 69 | `StarsInputFieldArgs`, `TonInputFieldArgs`, `EmojiGameStakeArgs` | Emoji game stake modal and toast configuration | `crates/fabushi_desktop/src/components/ui/boxes/emoji_stake_box.rs` (`EmojiStakeBoxBoxes`) |
+| 37 | `Fabushi/SourceFiles/ui/boxes/peer_qr_box.cpp` | 1891 | `FillPeerQrBox`, `FreeMode`, `LinkExpiry` | `kToastDuration = 2800ms`, `kShareCutoff = 3000ms`, `kMaxEmojiPicks = 6` | `crates/fabushi_desktop/src/components/ui/boxes/peer_qr_box.rs` (`PeerQrBoxBoxes`) |
+| 38 | `Fabushi/SourceFiles/ui/boxes/peer_qr_box.h` | 28 | `FillPeerQrBox`, `DefaultShowFillPeerQrBoxCallback` | Peer QR code presentation modal header | `crates/fabushi_desktop/src/components/ui/boxes/peer_qr_box.rs` (`PeerQrBoxBoxes`) |
+| 39 | `Fabushi/SourceFiles/ui/boxes/rate_call_box.cpp` | 149 | `RateCallBox`, `ratingChanged`, `send` | `kMaxRating = 5`, `kRateCallCommentLengthMax = 200` characters | `crates/fabushi_desktop/src/components/ui/boxes/rate_call_box.rs` (`RateCallBoxBoxes`) |
+| 40 | `Fabushi/SourceFiles/ui/boxes/rate_call_box.h` | 51 | `RateCallBox`, `Result` | 5-star call quality feedback dialog with comment field | `crates/fabushi_desktop/src/components/ui/boxes/rate_call_box.rs` (`RateCallBoxBoxes`) |
+| 41 | `Fabushi/SourceFiles/ui/boxes/report_box_graphics.cpp` | 224 | `ReportReasonBox`, `ReportDetailsBox`, `AddReportOptionButton` | `kReportReasonLengthMax = 512` characters, category selection | `crates/fabushi_desktop/src/components/ui/boxes/report_box_graphics.rs` (`ReportBoxGraphicsBoxes`) |
+| 42 | `Fabushi/SourceFiles/ui/boxes/report_box_graphics.h` | 64 | `ReportSource`, `ReportReason` | Content reporting source enums (Message, Channel, Bot, Story) | `crates/fabushi_desktop/src/components/ui/boxes/report_box_graphics.rs` (`ReportBoxGraphicsBoxes`) |
+| 43 | `Fabushi/SourceFiles/ui/boxes/show_or_premium_box.cpp` | 218 | `ShowOrPremiumBox`, `MakeShowOrLabel` | `kShowOrLineOpacity = 0.3`, two-choice layout (reveal vs subscribe) | `crates/fabushi_desktop/src/components/ui/boxes/show_or_premium_box.rs` (`ShowOrPremiumBoxBoxes`) |
+| 44 | `Fabushi/SourceFiles/ui/boxes/show_or_premium_box.h` | 32 | `ShowOrPremium`, `ShowOrPremiumBox` | LastSeen & ReadTime reciprocal privacy vs Premium upsell | `crates/fabushi_desktop/src/components/ui/boxes/show_or_premium_box.rs` (`ShowOrPremiumBoxBoxes`) |
+| 45 | `Fabushi/SourceFiles/ui/boxes/single_choice_box.cpp` | 55 | `SingleChoiceBox`, `RadiobuttonGroup` | Radio group layout, option list spacing, auto-close on selection | `crates/fabushi_desktop/src/components/ui/boxes/single_choice_box.rs` (`SingleChoiceBoxBoxes`) |
+| 46 | `Fabushi/SourceFiles/ui/boxes/single_choice_box.h` | 32 | `SingleChoiceBoxArgs`, `SingleChoiceBox` | Generic single-choice radio dialog definitions | `crates/fabushi_desktop/src/components/ui/boxes/single_choice_box.rs` (`SingleChoiceBoxBoxes`) |
+| 47 | `Fabushi/SourceFiles/ui/boxes/time_picker_box.cpp` | 132 | `DefaultTimePickerValues`, `TimePickerBox` | 16 discrete time intervals (15m to 3mo), nearest-value binary search | `crates/fabushi_desktop/src/components/ui/boxes/time_picker_box.rs` (`TimePickerBoxBoxes`) |
+| 48 | `Fabushi/SourceFiles/ui/boxes/time_picker_box.h` | 22 | `DefaultTimePickerValues`, `TimePickerBox` | TTL message timer picker signature and discrete values provider | `crates/fabushi_desktop/src/components/ui/boxes/time_picker_box.rs` (`TimePickerBoxBoxes`) |
 
 ---
 
@@ -225,14 +225,14 @@ This specification complies strictly with:
 - **Extracted Session Logic**:
   - `FillCreateInviteLinkSubscriptionToggle`: Checks peer capabilities for channel/supergroup subscription monetization.
   - Integrates `NumberInput` for monthly Star fee pricing alongside settings button toggle.
-  - Validates minimum and maximum Star subscription pricing constraints set by Telegram platform.
+  - Validates minimum and maximum Star subscription pricing constraints set by Fabushi platform.
 
 ### 2.16 Emoji Game Stakes Modal (`emoji_stake_box.cpp`, `emoji_stake_box.h`)
 - **Upstream C++ Implementation**: `emoji_stake_box.cpp:L35-L654`, `emoji_stake_box.h:L25-L69`
 - **Extracted Constants & Math**:
   - `kPerRow = 4` (`emoji_stake_box.cpp:L45`): 4 stake preset chips per horizontal row in quick-select grid.
   - Multipliers & Rewards: `milliRewards` (array of 6 prize multipliers in thousandths, e.g., 2000 = 2.0x) and `jackpotMilliReward` for full matches.
-  - Dual currency inputs: `AddStarsInputField` (Telegram Stars) and `AddTonInputField` (TON cryptocurrency with nano-TON conversions and USD approximation).
+  - Dual currency inputs: `AddStarsInputField` (Fabushi Stars) and `AddTonInputField` (TON cryptocurrency with nano-TON conversions and USD approximation).
   - Insufficient balance modal (`InsufficientTonBox`) routing to wallet top-up.
 
 ### 2.17 Peer QR Code Presentation Modal (`peer_qr_box.cpp`, `peer_qr_box.h`)
@@ -268,7 +268,7 @@ This specification complies strictly with:
     - `ShowOrPremium::ReadTime`: Prompts user when attempting to view message read receipts while having read receipts disabled.
   - Dual action choices:
     1. "Share My Last Seen / Read Time" (`justShow`): Removes privacy restriction for reciprocal viewing.
-    2. "Subscribe to Telegram Premium" (`toPremium`): Grants unilateral visibility without exposing own status.
+    2. "Subscribe to Fabushi Premium" (`toPremium`): Grants unilateral visibility without exposing own status.
 
 ### 2.21 Single Choice Radio Dialog (`single_choice_box.cpp`, `single_choice_box.h`)
 - **Upstream C++ Implementation**: `single_choice_box.cpp:L20-L55`, `single_choice_box.h:L15-L32`
@@ -304,9 +304,9 @@ This specification complies strictly with:
 
 ## 3. GPUI Rust Component Architecture
 
-All 22 target Rust files in `crates/gpui_telegram_desktop/src/components/ui/boxes/*.rs` are refactored into high-fidelity, strongly-typed GPUI components:
-- **Zero Boilerplate**: Completely eradicates Pattern B `//! Autogenerated authentic GPUI Telegram view component` and `{ label: String, value: i64 }` mock structs.
-- **Strict Symbol Conformance**: Directly implements and exports the target symbols declared in `docs/specs/ledger/shards/ui.json` and `crates/gpui_telegram_desktop/src/components/ui/boxes/mod.rs`:
+All 22 target Rust files in `crates/fabushi_desktop/src/components/ui/boxes/*.rs` are refactored into high-fidelity, strongly-typed GPUI components:
+- **Zero Boilerplate**: Completely eradicates Pattern B `//! Autogenerated authentic Fabushi view component` and `{ label: String, value: i64 }` mock structs.
+- **Strict Symbol Conformance**: Directly implements and exports the target symbols declared in `docs/specs/ledger/shards/ui.json` and `crates/fabushi_desktop/src/components/ui/boxes/mod.rs`:
   - `AboutCocoonBoxBoxes`
   - `BoostBoxBoxes`
   - `CalendarBoxBoxes`
@@ -339,7 +339,7 @@ All 22 target Rust files in `crates/gpui_telegram_desktop/src/components/ui/boxe
 
 ## 4. Verification and Subsystem Test Suite
 
-The subsystem test suite `crates/gpui_telegram_desktop/tests/ui_boxes_subcomponents_subsystem_tests.rs` covers:
+The subsystem test suite `crates/fabushi_desktop/tests/ui_boxes_subcomponents_subsystem_tests.rs` covers:
 1. `test_about_cocoon_constants_and_particles`: Asserts 50 particles count, 12 color steps, and correct gradient endpoints.
 2. `test_boost_box_progress_and_reasons`: Validates level fraction math and 8 ask-boost reason variants.
 3. `test_calendar_box_geometry_and_weekdays`: Verifies 7 columns per week, 6 max rows, and date range highlighting.

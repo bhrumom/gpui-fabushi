@@ -6,7 +6,7 @@
 //! XSS/shell-pipe malware patterns, and explicit prompt-injection smuggling BEFORE spending
 //! official AI moderation quota.
 
-use gpui_telegram_proto::{ModerationContentDomain, ModerationViolationDto};
+use fabushi_proto::{ModerationContentDomain, ModerationViolationDto};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

@@ -1,0 +1,57 @@
+//! Submodule: crates/fabushi_desktop/src/views/auth
+pub mod auth_wizard_actions;
+pub mod auth_wizard_advanced_actions;
+pub mod auth_wizard_state;
+pub mod auth_wizard_tabs_render;
+pub mod auth_wizard_view;
+pub mod local_passkey_store;
+pub use auth_wizard_state::{
+    extract_qr_pair_token, AuthWizardEvent, AuthWizardTab, LoginInputField, LoginWizardStep,
+    PendingAuthVaultBootstrap,
+};
+pub use auth_wizard_view::AuthWizardView;
+pub mod cable;
+pub use cable::Cable;
+pub mod cable_box;
+pub use cable_box::CableBox;
+pub mod cable_ceremony;
+pub use cable_ceremony::CableCeremony;
+pub mod cable_core;
+pub use cable_core::CableCore;
+pub mod cable_scanner;
+pub use cable_scanner::CableScanner;
+pub mod cable_scanner_linux;
+pub use cable_scanner_linux::CableScannerLinux;
+pub mod cable_scanner_mac;
+pub use cable_scanner_mac::CableScannerMac;
+pub mod cable_scanner_win;
+pub use cable_scanner_win::CableScannerWin;
+pub mod countries_instance;
+pub use countries_instance::CountriesInstance;
+pub mod countries_manager;
+pub use countries_manager::CountriesManager;
+pub mod intro_code;
+pub use intro_code::IntroCode;
+pub mod intro_code_input;
+pub use intro_code_input::IntroCodeInput;
+pub mod intro_email;
+pub use intro_email::IntroEmail;
+pub mod intro_password_check;
+pub use intro_password_check::IntroPasswordCheck;
+pub mod intro_phone;
+pub use intro_phone::IntroPhone;
+pub mod intro_qr;
+pub use intro_qr::IntroQr;
+pub mod intro_signup;
+pub use intro_signup::IntroSignup;
+pub mod intro_start;
+pub use intro_start::IntroStart;
+pub mod intro_step;
+pub use intro_step::IntroStep;
+pub mod intro_widget;
+pub mod intro_chrome;
+pub mod intro_topbar;
+pub use intro_chrome::IntroAction;
+pub use intro_widget::{IntroEnterPoint, IntroWidget};
+pub mod webauthn_common;
+pub use webauthn_common::WebauthnCommon;

@@ -12,17 +12,17 @@ Implemented pure-Rust, `#![forbid(unsafe_code)]` algorithmic upgrades in `crates
 | 100,000-Row Viewport Virtualizer (`O(N)` -> Fenwick `O(log N)`) | 23.88 ms | 0.0262 ms | **911x** |
 | Layout Memo Cache Hit Rate (`LayoutMemoCache`) | — | — | **99.90%** |
 
-Additionally upgraded `crates/gpui_telegram_server/src/db/pool.rs` SQLite WAL pool PRAGMAs:
+Additionally upgraded `crates/fabushi_server/src/db/pool.rs` SQLite WAL pool PRAGMAs:
 - `PRAGMA cache_size = -65536` (64 MB page cache, up from 8 MB)
 - `PRAGMA mmap_size = 268435456` (256 MB memory-mapped I/O)
 - `PRAGMA wal_autocheckpoint = 2000`
 - `PRAGMA journal_size_limit = 67108864` (64 MB)
 
-## 2. Kid-Friendly Progressive Disclosure UI/UX (`fabushi_ui_specs::simple_ux` + `gpui_telegram_desktop::views::simple_welcome`)
+## 2. Kid-Friendly Progressive Disclosure UI/UX (`fabushi_ui_specs::simple_ux` + `fabushi_desktop::views::simple_welcome`)
 
 Redesigned the entry experience so a child can master the app in seconds while keeping 100% of pro features intact:
 - **`UxComplexityMode::Simple` (Default)** vs **`UxComplexityMode::Pro`** (1-click toggle): zero features removed.
-- **Desktop Controller**: `SimpleModeShellController` in `crates/gpui_telegram_desktop/src/views/simple_welcome.rs` (exported via `views/mod.rs`), mapping the 4 primary tabs (`聊天 / Chat`, `AI 伙伴 / AI Helper`, `发现 / Explore`, `设置 / Settings`) directly to `ActiveWorkspacePanel`.
+- **Desktop Controller**: `SimpleModeShellController` in `crates/fabushi_desktop/src/views/simple_welcome.rs` (exported via `views/mod.rs`), mapping the 4 primary tabs (`聊天 / Chat`, `AI 伙伴 / AI Helper`, `发现 / Explore`, `设置 / Settings`) directly to `ActiveWorkspacePanel`.
 - **4 One-Tap Visual Starter Cards** (`🎨 画一张画`, `📖 讲个故事`, `🌟 十万个为什么`, `👋 和朋友打招呼`): eliminates blank-screen paralysis with zero typing required.
 - **Ergonomic Targets**: `MIN_KID_FRIENDLY_TARGET_PX = 48.0`, `FRIENDLY_CARD_RADIUS_PX = 16.0`, clean composer without inline raw tool toggles in Simple mode.
 - **Jargon-Free Bilingual Error Translator** (`translate_friendly_error`): converts raw TCP/HTTP/rate-limit errors into calm, human-friendly notices with a single clear retry action.
@@ -41,5 +41,5 @@ Redesigned the entry experience so a child can master the app in seconds while k
 - `python3 scripts/check_opencode_guardrails.py`: **6/6 PASS** (R1–R6, 4,412 files)
 - `python3 scripts/check_fabushi_harness_guardrails.py`: **7/7 PASS** (H1–H7, strict mode)
 - `cargo test --release -p opencode_core --test perf_1000x_bench -- --nocapture`: **PASS**
-- `cargo test -p opencode_core -p fabushi_ui_specs -p gpui_telegram_core -p gpui_telegram_proto -p fabushi-messaging-core -p mahayana-node-agent-coordinator --lib`: **251/251 PASS**
-- `cargo check -p mahayana-host-runtime -p gpui_telegram_agent -p gpui_telegram_server`: **0 errors**
+- `cargo test -p opencode_core -p fabushi_ui_specs -p fabushi_core -p fabushi_proto -p fabushi-messaging-core -p mahayana-node-agent-coordinator --lib`: **251/251 PASS**
+- `cargo check -p mahayana-host-runtime -p fabushi_agent -p fabushi_server`: **0 errors**

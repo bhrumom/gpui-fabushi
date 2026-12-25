@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use gpui_telegram_proto::remote_control_contracts::AccessibilityNodeDto;
+use fabushi_proto::remote_control_contracts::AccessibilityNodeDto;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_PROMPT_ELEMENTS: usize = 150;

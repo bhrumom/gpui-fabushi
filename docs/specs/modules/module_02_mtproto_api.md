@@ -2,7 +2,7 @@
 
 ## 1. Architecture & Subsystem Overview
 
-The MTProto subsystem is the secure transport and cryptographic networking foundation of Telegram Desktop. In the upstream C++ implementation (`Telegram/SourceFiles/mtproto/` and its subdirectories `details/`, `web_proxy/`, and `scheme/`), it encapsulates the entire lifecycle of encrypted client-server interaction:
+The MTProto subsystem is the secure transport and cryptographic networking foundation of Fabushi Desktop. In the upstream C++ implementation (`Fabushi/SourceFiles/mtproto/` and its subdirectories `details/`, `web_proxy/`, and `scheme/`), it encapsulates the entire lifecycle of encrypted client-server interaction:
 - **Wire Framing & Obfuscated Transports**: Encapsulating TL-serialized MTProto payloads within TCP (Abridged, Intermediate, Padded Intermediate) and HTTP/HTTPS streams, obfuscated via 64-byte randomized CTR preambles to defeat deep packet inspection (DPI).
 - **Cryptographic Key Exchange (Diffie-Hellman & RSA)**: Initiating unencrypted handshake sessions via `req_pq_multi` / `resPQ`, factoring composite modulus $PQ$, verifying server public keys against built-in 2048-bit RSA fingerprints, and computing 2048-bit `AuthKey` secrets alongside ephemeral server salts.
 - **Session Multiplexing & Sequential Integrity**: Maintaining client session IDs, monotonically increasing client message IDs ($msg\_id = \lfloor unixtime \rfloor \times 2^{32} + \mu s \times 4$), calculating request sequence numbers (`seq_no`), tracking acknowledgments (`msgs_ack`), container packing (`msg_container`), and automatic resending of unacknowledged RPC queries.
@@ -262,7 +262,7 @@ For an encrypted packet with `auth_key` (256 bytes):
 
 ## 6. DC Options & Dynamic Routing
 
-Telegram operates 5 primary datacenters globally (DC 1 through DC 5), each hosting multiple endpoints with specific capabilities.
+Fabushi operates 5 primary datacenters globally (DC 1 through DC 5), each hosting multiple endpoints with specific capabilities.
 
 ### 6.1 Shifted DC ID Schema
 
@@ -326,7 +326,7 @@ Helper functions categorize errors:
 
 ## 8. API Wrap Architecture
 
-In Telegram Desktop (`Telegram/SourceFiles/apiwrap.h` and `Telegram/SourceFiles/apiwrap.cpp`), `ApiWrap` serves as the central high-level API coordinator. It sits directly above the raw MTProto transport layer and orchestrates the entire fleet of specialized domain API managers.
+In Fabushi Desktop (`Fabushi/SourceFiles/apiwrap.h` and `Fabushi/SourceFiles/apiwrap.cpp`), `ApiWrap` serves as the central high-level API coordinator. It sits directly above the raw MTProto transport layer and orchestrates the entire fleet of specialized domain API managers.
 
 ### 8.1 Subsystem Decomposition and Ownership Model
 
@@ -357,7 +357,7 @@ In Telegram Desktop (`Telegram/SourceFiles/apiwrap.h` and `Telegram/SourceFiles/
                          └───────────────────────────┘
 ```
 
-The 58 sub-APIs in `gpui_telegram_proto::api` map 1:1 with the upstream C++ subsystem managers:
+The 58 sub-APIs in `fabushi_proto::api` map 1:1 with the upstream C++ subsystem managers:
 - **Session & Identity**: `ApiAuthorizations`, `ApiCloudPassword`, `ApiConfirmPhone`, `ApiSelfDestruct`, `ApiWebsites`.
 - **Updates & State Synchronization**: `ApiUpdates`, `ApiFilterUpdates`, `ApiReadMetrics`, `ApiUnreadThings`, `ApiViews`.
 - **Messaging & Search**: `ApiSending`, `ApiSendProgress`, `ApiEditing`, `ApiMessagesSearch`, `ApiMessagesSearchMerged`, `ApiSingleMessageSearch`, `ApiTextEntities`.
@@ -369,7 +369,7 @@ The 58 sub-APIs in `gpui_telegram_proto::api` map 1:1 with the upstream C++ subs
 
 ### 8.2 Architectural Principles in Rust / GPUI
 
-1. **Explicit Strongly-Typed Identifiers**: Every API struct operates with concrete identifier types (`UserId`, `ChatId`, `ChannelId`, `MsgId`, `PeerId`, `TopicId`) from `gpui_telegram_core::types`, preventing integer ambiguity errors.
+1. **Explicit Strongly-Typed Identifiers**: Every API struct operates with concrete identifier types (`UserId`, `ChatId`, `ChannelId`, `MsgId`, `PeerId`, `TopicId`) from `fabushi_core::types`, preventing integer ambiguity errors.
 2. **Deterministic State Transitions**: State modifications produce explicit event variants rather than hidden side-effects, allowing GPUI view models to re-render reactively.
 3. **Zero Allocation Fallbacks**: Query methods and cache checks avoid heap cloning whenever borrowed references suffice.
 4. **Transport Decoupling**: API managers construct abstract RPC envelopes that can serialize either to MTProto binary frames or TDRP self-hosted payloads without changing domain models.
@@ -425,7 +425,7 @@ Each outbound RPC request transitions through a strict finite state machine:
 
 ## 10. Updates Dispatcher & PTS Sequence Alignment
 
-The `ApiUpdates` subsystem implements the updates alignment algorithm specified in upstream `Telegram/SourceFiles/api/api_updates.cpp` and `Telegram/SourceFiles/data/data_pts_waiter.h`.
+The `ApiUpdates` subsystem implements the updates alignment algorithm specified in upstream `Fabushi/SourceFiles/api/api_updates.cpp` and `Fabushi/SourceFiles/data/data_pts_waiter.h`.
 
 ### 10.1 PTS (Persistent Tracking Sequence) Invariants
 
@@ -464,8 +464,8 @@ pub enum DifferenceSyncOutcome {
 Reaction operations are coordinated through `ApiReactionsNotifySettings` and `ApiWhoReacted`:
 - **Send Reaction**: Dispatches `messages.sendReaction(peer, msg_id, reaction, big)` where `reaction` can be:
   - Standard Unicode emoji (e.g. `👍`, `❤️`, `🔥`).
-  - Telegram Custom Emoji Document ID (`u64`).
-  - Paid reaction (`stars` count for Telegram Stars reactions).
+  - Fabushi Custom Emoji Document ID (`u64`).
+  - Paid reaction (`stars` count for Fabushi Stars reactions).
 - **Who Reacted Cursor Pagination**: `messages.getMessageReactionsList` with offset cursor, filtering by specific reaction emoji or returning all reactions.
 - **Reaction Notifications**: Gated by `ApiReactionsNotifySettings`, controlling whether reactions trigger system notifications, sound, or preview banners.
 
@@ -487,7 +487,7 @@ Reaction operations are coordinated through `ApiReactionsNotifySettings` and `Ap
 
 ### 12.1 Bitfield Rights Enforcement
 
-Upstream Telegram uses 32-bit bitmasks for chat permissions (`ChatAdminRights` and `ChatBannedRights`), fully modeled in `ApiChatParticipants`:
+Upstream Fabushi uses 32-bit bitmasks for chat permissions (`ChatAdminRights` and `ChatBannedRights`), fully modeled in `ApiChatParticipants`:
 
 ```rust
 pub struct ChatAdminRights {
@@ -542,7 +542,7 @@ pub struct ChatBannedRights {
 
 ### 13.1 Leaky-Bucket Rate Limiter
 
-To comply with Telegram server rate limits without triggering `420 FLOOD_WAIT`, `ApiCommon::RateLimiter` enforces client-side smoothing:
+To comply with Fabushi server rate limits without triggering `420 FLOOD_WAIT`, `ApiCommon::RateLimiter` enforces client-side smoothing:
 - Outbound messages: max 30 messages/second globally; max 1 message/second per private peer.
 - Channel posts: max 20 posts/minute.
 - Reactions: max 3 reaction toggles per second per chat.
@@ -568,11 +568,11 @@ When an RPC returns `FLOOD_WAIT_X`:
 
 ## 14. Self-Hosted TDRP Server Integration Contracts
 
-Under the project mandate, the client must seamlessly operate either against official Telegram MTProto datacenters or against a self-hosted Rust server (`gpui_telegram_server` via TDRP - Telegram Desktop Rust Protocol).
+Under the project mandate, the client must seamlessly operate either against official Fabushi MTProto datacenters or against a self-hosted Rust server (`fabushi_server` via TDRP - Fabushi Desktop Rust Protocol).
 
 ### 14.1 Protocol Equivalence Matrix
 
-| Telegram MTProto RPC | Self-Hosted TDRP Message | Payload Format |
+| Fabushi MTProto RPC | Self-Hosted TDRP Message | Payload Format |
 |---|---|---|
 | `messages.sendMessage` | `TdrpSendMessage` | Protobuf / JSON over WebSocket TLS |
 | `messages.getHistory` | `TdrpGetHistory` | Fast range slice query over SQLite |
@@ -584,7 +584,7 @@ Under the project mandate, the client must seamlessly operate either against off
 
 `ApiWrap` supports a transparent `TransportKind`:
 - `TransportKind::Mtproto`: Serializes to binary TL frames, routes via MTProto session multiplexer to DC endpoints.
-- `TransportKind::Tdrp`: Serializes to `WsClientFrame` / TDRP command structures, routes via persistent WebSocket connection to `gpui_telegram_server`.
+- `TransportKind::Tdrp`: Serializes to `WsClientFrame` / TDRP command structures, routes via persistent WebSocket connection to `fabushi_server`.
 
-Both backends emit uniform `UpdateEvent` and `PtsUpdate` streams into `gpui_telegram_proto::sync`, ensuring that the GPUI desktop interface operates identically regardless of whether connected to cloud Telegram or the local private server.
+Both backends emit uniform `UpdateEvent` and `PtsUpdate` streams into `fabushi_proto::sync`, ensuring that the GPUI desktop interface operates identically regardless of whether connected to cloud Fabushi or the local private server.
 

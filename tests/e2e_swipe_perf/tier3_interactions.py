@@ -96,21 +96,21 @@ def t3_x03_f03_x_f04_multifile_aot_preprepare_from_non_tokio_thread(ctx: RunCont
 
 
 def t3_x04_f04_x_f05_preprepared_html_and_mutation_observer_ready(ctx: RunContext) -> None:
-    desktop = _desktop_scenes_joined(ctx) + "\n" + ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs")
+    desktop = _desktop_scenes_joined(ctx) + "\n" + ctx.read_repo_file("crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs")
     check_in(".set_feed_sequence(", desktop, "T3-X04: desktop must wire set_feed_sequence for AOT pre-prepare")
     br = _vm_cached(ctx, "bridge_fast_ready_and_lifecycle")
     check(br["hasMutationObserver"] and br["firstFrameReadyWithoutOnload"], "T3-X04: pre-prepared HTML must signal fast MutationObserver first_frame_ready")
 
 
 def t3_x05_f05_x_f07_native_scroll_wheel_and_bridge_ownership_lock(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
     check_in("scrollWheel:", wk, "T3-X05: macOS GPUIWKWebView::scrollWheel: required")
     br = _vm_cached(ctx, "bridge_fast_ready_and_lifecycle")
     check(br["hostScrollBlockedJsWheel"] and br["swipeLockBlockedMomentum"], "T3-X05: host scroll ownership & swipeLockUntil must eliminate split-brain double-jumps")
 
 
 def t3_x06_f07_x_f08_finger_drag_animation_only_and_cached_cgimage(ctx: RunContext) -> None:
-    deck_m = ctx.read_repo_file("crates/gpui_telegram_desktop/native/macos_scene_deck.m")
+    deck_m = ctx.read_repo_file("crates/fabushi_desktop/native/macos_scene_deck.m")
     ws = _desktop_scenes_joined(ctx)
     check_in("settlingDuration", deck_m, "T3-X06: velocity-seeded CASpringAnimation must use true settlingDuration")
     check_regex(r"NSCache|posterImageCache|cgimage_cache|dispatch_async\s*\(\s*dispatch_get_global_queue", deck_m, "T3-X06: off-thread cached CGImageRef required during finger drag")
@@ -123,8 +123,8 @@ def t3_x06_f07_x_f08_finger_drag_animation_only_and_cached_cgimage(ctx: RunConte
 
 def t3_x07_f08_x_f09_deferred_resume_1deep_prewarm_and_shared_store(ctx: RunContext) -> None:
     ws = _desktop_scenes_joined(ctx)
-    wk = ctx.read_repo_file("crates/gpui_telegram_desktop/src/components/bots/macos_wkwebview.rs")
-    pool_rs = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/pool.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    pool_rs = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/pool.rs")
     check(
         re.search(r"^[ \t]*(?!//)[^\n]*scene_slot_isolated\s*\(", ws, re.M) is None,
         "T3-X07: loopback slots must share ONE persistent WKWebsiteDataStore",
@@ -151,7 +151,7 @@ def t3_x08_f09_x_f10_cross_platform_pool_recycling_parity(ctx: RunContext) -> No
 
 
 def t3_x09_f06_x_f11_single_hash_active_first_etag304_unified_cover(ctx: RunContext) -> None:
-    ss = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/app_shell/shell_scenes.rs")
+    ss = ctx.read_repo_file("crates/fabushi_desktop/src/views/app_shell/shell_scenes.rs")
     ws = _desktop_scenes_joined(ctx)
     harness = _harness_joined(ctx) + "\n" + _apps_harness_joined(ctx)
     check_in("list_fapp_catalog_if_modified", ss, "T3-X09: ETag 304 catalog sync required")
@@ -194,7 +194,7 @@ def t3_x12_f06_x_f12_inside_one_token_and_106_signed_catalog_parity(ctx: RunCont
 def t3_x13_f05_x_f09_eviction_suppresses_error_without_release_webgl(ctx: RunContext) -> None:
     br = _vm_cached(ctx, "bridge_fast_ready_and_lifecycle")
     check(br["evictSuppressedContextLost"], "T3-X13: bridge setEvicting(true) must suppress false webglcontextlost")
-    ws = ctx.read_repo_file("crates/gpui_telegram_desktop/src/views/scenes/workspace.rs")
+    ws = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/workspace.rs")
     park_body = extract_fn_body(ws, "park_and_release_recycled_slot")
     check(park_body is not None and "SCENE_RELEASE_WEBGL_JS" not in strip_rust_comments(park_body), "T3-X13: recycle path must not fire SCENE_RELEASE_WEBGL_JS")
 

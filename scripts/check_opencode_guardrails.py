@@ -343,40 +343,40 @@ _HTTPS_TME_RE = re.compile(r"https://t\.me/", re.IGNORECASE)
 _ALLOWED_TME_PARSER_CALL_RE = re.compile(
     r"\.\s*(?:starts_with|strip_prefix|trim_start_matches)\s*\(\s*\"https://t\.me/\"\s*\)"
 )
-_LOCAL_URL_HANDLERS_SUFFIX = "crates/gpui_telegram_core/src/core/local_url_handlers.rs"
+_LOCAL_URL_HANDLERS_SUFFIX = "crates/fabushi_core/src/core/local_url_handlers.rs"
 _LOCAL_URL_HANDLERS_PREFIX_ELEM_RE = re.compile(r'^\s*"https://t\.me/"\s*,?\s*$')
 
 DESKTOP_LAYOUT_CONTRACTS: tuple[tuple[str, str, str], ...] = (
-    ("crates/gpui_telegram_desktop/src/views/nav_rail.rs", "NAV_RAIL_WIDTH", "52.0"),
-    ("crates/gpui_telegram_desktop/src/views/chat_sidebar.rs", "DEFAULT_WIDTH", "288.0"),
-    ("crates/gpui_telegram_desktop/src/views/chat_sidebar.rs", "ROW_HEIGHT", "62.0"),
+    ("crates/fabushi_desktop/src/views/nav_rail.rs", "NAV_RAIL_WIDTH", "52.0"),
+    ("crates/fabushi_desktop/src/views/chat_sidebar.rs", "DEFAULT_WIDTH", "288.0"),
+    ("crates/fabushi_desktop/src/views/chat_sidebar.rs", "ROW_HEIGHT", "62.0"),
     (
-        "crates/gpui_telegram_desktop/src/views/context_inspector.rs",
+        "crates/fabushi_desktop/src/views/context_inspector.rs",
         "DRAWER_WIDTH",
         "320.0",
     ),
     (
-        "crates/gpui_telegram_desktop/src/views/stage/history_element.rs",
+        "crates/fabushi_desktop/src/views/stage/history_element.rs",
         "MSG_MIN_WIDTH",
         "160.0",
     ),
     (
-        "crates/gpui_telegram_desktop/src/views/stage/history_element.rs",
+        "crates/fabushi_desktop/src/views/stage/history_element.rs",
         "MSG_MAX_WIDTH",
         "430.0",
     ),
     (
-        "crates/gpui_telegram_desktop/src/views/stage/cards/text_card.rs",
+        "crates/fabushi_desktop/src/views/stage/cards/text_card.rs",
         "MSG_MIN_WIDTH",
         "160.0",
     ),
     (
-        "crates/gpui_telegram_desktop/src/views/stage/cards/text_card.rs",
+        "crates/fabushi_desktop/src/views/stage/cards/text_card.rs",
         "MSG_MAX_WIDTH",
         "430.0",
     ),
     (
-        "crates/gpui_telegram_desktop/src/views/apple_sidebar.rs",
+        "crates/fabushi_desktop/src/views/apple_sidebar.rs",
         "OPENBOT_PAGE_RAIL_WIDTH",
         "52.0",
     ),
@@ -516,7 +516,7 @@ _EXPECT_ORCA_DESKTOP_RE = re.compile(r'\.expect\(\s*"open OrcaDesktopRuntime"\s*
 
 
 def check_server_src_security_text(rel_path: str, code: str) -> list[str]:
-    """Check one `crates/gpui_telegram_server/src/**` file for P0 regressions."""
+    """Check one `crates/fabushi_server/src/**` file for P0 regressions."""
     prod_nc, prod_masked = strip_cfg_test_items(code)
     violations: list[str] = []
 
@@ -525,7 +525,7 @@ def check_server_src_security_text(rel_path: str, code: str) -> list[str]:
             lineno = line_number_at(prod_nc, m.start())
             violations.append(f"{rel_path}:{lineno}: forbidden server pattern `{label}`")
 
-    if rel_path.endswith("crates/gpui_telegram_server/src/server.rs"):
+    if rel_path.endswith("crates/fabushi_server/src/server.rs"):
         create_fns = extract_rust_fn(prod_nc, prod_masked, "alipay_create_order")
         if not create_fns:
             violations.append(
@@ -579,10 +579,10 @@ def check_desktop_app_shell_security_text(rel_path: str, code: str) -> list[str]
 
 def rule_3_p0_security_stability(repo_root: Path) -> RuleResult:
     violations: list[str] = []
-    server_src = repo_root / "crates" / "gpui_telegram_server" / "src"
+    server_src = repo_root / "crates" / "fabushi_server" / "src"
     server_files: list[Path] = []
     if not server_src.is_dir():
-        violations.append("crates/gpui_telegram_server/src: directory missing")
+        violations.append("crates/fabushi_server/src: directory missing")
     else:
         for root, dirs, filenames in os.walk(server_src):
             dirs.sort()
@@ -593,10 +593,10 @@ def rule_3_p0_security_stability(repo_root: Path) -> RuleResult:
     server_rs_seen = False
     for path in server_files:
         rel = path.relative_to(repo_root).as_posix()
-        if rel == "crates/gpui_telegram_server/src/server.rs":
+        if rel == "crates/fabushi_server/src/server.rs":
             server_rs_seen = True
         raw = path.read_bytes()
-        if rel != "crates/gpui_telegram_server/src/server.rs" and not any(
+        if rel != "crates/fabushi_server/src/server.rs" and not any(
             tok in raw
             for tok in (b"sign_mock", b'"invalid"', b'"tampered"', b"user-isolated Orca")
         ):
@@ -605,11 +605,11 @@ def rule_3_p0_security_stability(repo_root: Path) -> RuleResult:
         violations.extend(check_server_src_security_text(rel, text))
 
     if server_src.is_dir() and not server_rs_seen:
-        violations.append("crates/gpui_telegram_server/src/server.rs: file missing")
+        violations.append("crates/fabushi_server/src/server.rs: file missing")
 
     desktop_checks = (
-        "crates/gpui_telegram_desktop/src/views/app_shell/shell_observers.rs",
-        "crates/gpui_telegram_desktop/src/views/app_shell/shell_orca.rs",
+        "crates/fabushi_desktop/src/views/app_shell/shell_observers.rs",
+        "crates/fabushi_desktop/src/views/app_shell/shell_orca.rs",
     )
     for rel in desktop_checks:
         path = repo_root / rel
@@ -955,7 +955,7 @@ mod tests {
     }
 }
 """
-    srv_path = "crates/gpui_telegram_server/src/server.rs"
+    srv_path = "crates/fabushi_server/src/server.rs"
     _assert(
         check_server_src_security_text(srv_path, clean_server) == [],
         f"clean server failed: {check_server_src_security_text(srv_path, clean_server)}",
@@ -976,8 +976,8 @@ mod tests {
         errs = check_server_src_security_text(srv_path, src)
         _assert(bool(errs), f"R3 server case #{idx} not caught")
 
-    obs_path = "crates/gpui_telegram_desktop/src/views/app_shell/shell_observers.rs"
-    orca_path = "crates/gpui_telegram_desktop/src/views/app_shell/shell_orca.rs"
+    obs_path = "crates/fabushi_desktop/src/views/app_shell/shell_observers.rs"
+    orca_path = "crates/fabushi_desktop/src/views/app_shell/shell_orca.rs"
     _assert(
         check_desktop_app_shell_security_text(
             obs_path, "// dto.is_premium = true;\n#[cfg(test)] fn t() { dto.is_premium = true; }\n"

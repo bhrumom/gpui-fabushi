@@ -3,7 +3,7 @@ pub mod pty_os;
 
 use self::pty_os::SpawnedPty;
 use crate::error::{EngineResult, RemoteEngineError};
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     ClipboardPayloadDto, LocalIpcRequest, LocalIpcResponse, TerminalExecResultDto,
     TerminalSessionDto,
 };
@@ -298,7 +298,7 @@ impl Drop for PtyMuxServer {
 }
 
 fn default_shell() -> String {
-    gpui_telegram_core::shell_env::resolve_local_exec_shell().program
+    fabushi_core::shell_env::resolve_local_exec_shell().program
 }
 
 impl PtyMuxServer {

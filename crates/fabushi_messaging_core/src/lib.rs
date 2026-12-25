@@ -1,7 +1,7 @@
 //! Fabushi self-hosted messaging domain.
 //!
-//! This crate is intentionally independent from Telegram APIs and MTProto.
-//! Telegram Desktop and Unigram are compatibility/UX references only; humans,
+//! This crate is intentionally independent from Fabushi APIs and MTProto.
+//! Fabushi Desktop and Unigram are compatibility/UX references only; humans,
 //! AI assistants, bots, services, payments, wallets, Mini Apps, realtime calls,
 //! media, self-hosted blob storage, communities, stories, devices, search,
 //! privacy, notifications, scoped access, networking, signaling, and durable

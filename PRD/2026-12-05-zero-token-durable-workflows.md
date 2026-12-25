@@ -1,7 +1,7 @@
 # PRD：零 Token 持久化工作流引擎（Plan B：Durable Script + MCP + 跨端浏览器路由）
 
 > **创建日期**：2026-12-05
-> **适用基线**：`bhrumom/gpui-telegram`（`fabushi_ui_specs` / `fabushi_harness` / `bot-browser`）
+> **适用基线**：`bhrumom/gpui-fabushi`（`fabushi_ui_specs` / `fabushi_harness` / `bot-browser`）
 > **状态**：核心引擎、图契约扩展与自动化测试已完成实现
 
 ---
@@ -20,10 +20,10 @@ n8n 的核心价值是**零 LLM Token 的确定性自动化**，但直接复制�
 
 | 原语 | Token 消耗 | 职责 |
 | :--- | :--- | :--- |
-| **`Trigger`** | `0` | 统一事件入口（Schedule/Cron、Webhook、Telegram、GitHub、FileWatch、Manual） |
+| **`Trigger`** | `0` | 统一事件入口（Schedule/Cron、Webhook、Fabushi、GitHub、FileWatch、Manual） |
 | **`Run`** | `0` | 确定性微操作块：直调 `ToolExecutor`（122+ 内置与 MCP 工具）、`HttpFetch`、`Transform`、`KvGet`/`KvSet`/`KvDedupe`、`ForEach`、`BrowserScript`、`Sleep`、`WaitEvent` |
 | **`AiStep`** | 按需 | 仅在真正需要非结构化抽取或语义总结时显式插入 |
-| **`Approval`** | `0` | 持久化人工审批门，挂起落盘等待 Telegram/桌面端确认后从断点续跑 |
+| **`Approval`** | `0` | 持久化人工审批门，挂起落盘等待 Fabushi/桌面端确认后从断点续跑 |
 
 ### 关键能力闭环
 
@@ -56,6 +56,6 @@ n8n 的核心价值是**零 LLM Token 的确定性自动化**，但直接复制�
 | :--- | :--- | :--- |
 | **Layer 0（纯底座契约）** | `crates/fabushi_ui_specs/src/contracts/{workflows.rs, workflow_runtime.rs}` | 统一声明式 Cron/月度/时区调度契约、`Run` 节点运行模式（`browser_script` / `shell_script` / `http_fetch` / `tool_call` / `transform`）、Dry-Run / Trace / `HumanCheckpoint` 共享只读模型 |
 | **Layer 1（唯一内核 & 浏览器栈）** | `crates/fabushi_harness/src/workflows/{service.rs, service_types.rs, store.rs, script_store.rs, backends.rs, validator.rs, trace.rs, scheduler_bridge.rs, runtime.rs, browser_bridge.rs}`、`crates/fabushi_harness/src/scheduler/{cron.rs, types.rs, runtime.rs, store.rs}`、`crates/bot-browser/src/{orchestrator.rs, script_app.rs}` | 规范 `FabushiWorkflowService`（统一落盘 `fabushi_state.db` + 隔离托管脚本目录 `~/.fabushi/workflows/`）、标准 5 段 Cron / `@monthly` / IANA 时区 / `RunOnceOnWake` 补跑调度器、`SafeWorkflowHttpClient`、`VaultWorkflowSecretResolver`、`BotBrowserWorkflowBackend`（共享 CEF 156 栈 + Cookie 持久化 + 策略/SSRF 拦截 + 登录/验证码/支付自动 `HumanCheckpoint` 挂起与续跑） |
-| **Layer 2（薄代理适配）** | `crates/gpui_telegram_agent/src/hermes/{workflow_tools.rs, mod.rs, toolsets.rs, tools_agentic.rs, tools_web_media.rs, context.rs, security.rs}`、`crates/gpui_telegram_agent/src/fabushi_bot/mod.rs` | 一等内置工具 `workflow_manage` 与 `replay_browser_script_app`、`DynamicBotBrowserWorkflowBackend` 延迟绑定、修复并统一 `cronjob_manage`（移除假触发桩）、Tier-1 系统提示词「内部工作流优先原则」、以及外部 OS 定时任务（`launchctl` / `crontab` / `schtasks` / `systemd`）高危护栏 |
-| **Layer 3（Desktop / Server / CLI）** | `crates/gpui_telegram_desktop/src/views/{app_shell/{fabushi_local_harness.rs, workflow_executors.rs, shell_bot_browser.rs, shell_bot_fusion.rs, shell_hermes_studio_sync.rs}, openbot/{workflow_canvas.rs, workflow_interactive.rs, workspace_shell.rs}, global_tasks_workspace.rs}`；`crates/gpui_telegram_server/src/{harness_service.rs, server.rs, db/{migrations.rs, agentic_store.rs}, routes/{fabushi_workflows.rs, fabushi_harness.rs, hermes.rs}}`；`crates/gpui_telegram_cli/src/{workflow_cmd.rs, cli_parser.rs, help.rs}` | 桌面端单一本地 `FabushiLocalHarness` + 共享 CEF 156 浏览器桥 + 启动后台调度 + Workflows Studio（月度/Cron/时区编辑器、Run 节点编辑器、`试跑 (Dry-Run)`、实时追踪 HUD 与断点续跑）+ Global Tasks 交互式定时工作流管理；服务端 `/api/v1/fabushi/workflows*` 与升级版 `/api/v1/fabushi/cron*`（Migration `v55`）；原生 `fabushi workflow` CLI 套件（支持 `--data-dir` / `--desktop-account` 与桌面端状态库自动发现对齐） |
+| **Layer 2（薄代理适配）** | `crates/fabushi_agent/src/hermes/{workflow_tools.rs, mod.rs, toolsets.rs, tools_agentic.rs, tools_web_media.rs, context.rs, security.rs}`、`crates/fabushi_agent/src/fabushi_bot/mod.rs` | 一等内置工具 `workflow_manage` 与 `replay_browser_script_app`、`DynamicBotBrowserWorkflowBackend` 延迟绑定、修复并统一 `cronjob_manage`（移除假触发桩）、Tier-1 系统提示词「内部工作流优先原则」、以及外部 OS 定时任务（`launchctl` / `crontab` / `schtasks` / `systemd`）高危护栏 |
+| **Layer 3（Desktop / Server / CLI）** | `crates/fabushi_desktop/src/views/{app_shell/{fabushi_local_harness.rs, workflow_executors.rs, shell_bot_browser.rs, shell_bot_fusion.rs, shell_hermes_studio_sync.rs}, openbot/{workflow_canvas.rs, workflow_interactive.rs, workspace_shell.rs}, global_tasks_workspace.rs}`；`crates/fabushi_server/src/{harness_service.rs, server.rs, db/{migrations.rs, agentic_store.rs}, routes/{fabushi_workflows.rs, fabushi_harness.rs, hermes.rs}}`；`crates/fabushi_cli/src/{workflow_cmd.rs, cli_parser.rs, help.rs}` | 桌面端单一本地 `FabushiLocalHarness` + 共享 CEF 156 浏览器桥 + 启动后台调度 + Workflows Studio（月度/Cron/时区编辑器、Run 节点编辑器、`试跑 (Dry-Run)`、实时追踪 HUD 与断点续跑）+ Global Tasks 交互式定时工作流管理；服务端 `/api/v1/fabushi/workflows*` 与升级版 `/api/v1/fabushi/cron*`（Migration `v55`）；原生 `fabushi workflow` CLI 套件（支持 `--data-dir` / `--desktop-account` 与桌面端状态库自动发现对齐） |
 

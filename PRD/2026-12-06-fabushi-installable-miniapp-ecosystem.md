@@ -13,7 +13,7 @@
 
 ### 1.1 现状痛点与演进动因
 
-现有 Mini App 体系（`crates/gpui_telegram_proto/src/miniapp_contracts.rs`、`crates/gpui_telegram_server/src/routes/bots_miniapps.rs`、桌面端 `macos_wkwebview.rs` 与扩展端 `MiniAppHost.tsx`）采用传统 **Web-Hosted Mini App（在线 URL 壳）** 模型：应用静态资源和逻辑完全托管于远端 `web_url`，依赖实时网络连接，仅以弹窗/标签页形式挂载，无法作为一等公民深度扩展宿主 UI、斜杠命令、AI 工具与持久化工作流。
+现有 Mini App 体系（`crates/fabushi_proto/src/miniapp_contracts.rs`、`crates/fabushi_server/src/routes/bots_miniapps.rs`、桌面端 `macos_wkwebview.rs` 与扩展端 `MiniAppHost.tsx`）采用传统 **Web-Hosted Mini App（在线 URL 壳）** 模型：应用静态资源和逻辑完全托管于远端 `web_url`，依赖实时网络连接，仅以弹窗/标签页形式挂载，无法作为一等公民深度扩展宿主 UI、斜杠命令、AI 工具与持久化工作流。
 
 要将 Fabushi 从“IM + Agent 工具集”升级为“**本地可安装、离线优先、AI 原生、安全可验证的跨平台应用生态**”，必须构建标准化、可签名、可事务回滚的 **`.fapp` 可安装小程序体系**，实现：
 
@@ -28,7 +28,7 @@
 |---|---|---|
 | **1. 移动端架构** | **原生 UI（iOS SwiftUI + Android Kotlin/Jetpack Compose）+ 共享 Rust Core（UniFFI）** | 严格满足 Apple App Store Guideline 3.3.2（无 JIT 动态原生代码下载执行）；安全校验、A/B 槽安装、桥接鉴权、同步存储全收口至 `fabushi_harness::apps::mobile_ffi::FabushiMobileAppCore`，通过 `sdk/mobile/uniffi/fabushi_app_core.udl` 暴露给 SwiftUI 与 Compose。 |
 | **2. 开发者 SDK** | **Rust + TypeScript 双栈并行** | 同步交付 `sdk/rust`（`fabushi_app_sdk` `v1.0.0`）与 `sdk/typescript`（`@fabushi/app-sdk` `v1.0.0`，零运行时依赖、内置 Node 22 SHA-256/Ed25519/ZIP 打包器），1:1 遵循 `fabushi.app/v1` 与 `fabushi.host.v1`。 |
-| **3. 首个旗舰 `.fapp`** | **改造现有“全球法布施 / 禅房”（`crates/fabushi_miniapp` + `crates/fabushi_miniapp_wasm`）** | 升级为官方签名旗舰包 `com.fabushi.global-dharma`（`v1.4.0`），内嵌离线地球/禅房资产与 WASM 逻辑、声明式卡片/侧栏、AI 功德回向工具、Skill 与每日功德工作流，同时 100% 向后兼容既有在线模式与 `Telegram.WebApp`。 |
+| **3. 首个旗舰 `.fapp`** | **改造现有“全球法布施 / 禅房”（`crates/fabushi_miniapp` + `crates/fabushi_miniapp_wasm`）** | 升级为官方签名旗舰包 `com.fabushi.global-dharma`（`v1.4.0`），内嵌离线地球/禅房资产与 WASM 逻辑、声明式卡片/侧栏、AI 功德回向工具、Skill 与每日功德工作流，同时 100% 向后兼容既有在线模式与 `Fabushi.WebApp`。 |
 | **4. 交付终点** | **全量实现、护栏与测试全绿、双仓提交推送并发布新版本** | `bhrumom/gpui-fabushi` 发布 `v2.5.0`，`fabushi-extension/fabushi-Extension` 发布 `v0.3.0`，确保 CI/Release 流水线与版本锁步检查全绿。 |
 
 ---
@@ -42,15 +42,15 @@
 ```mermaid
 flowchart TB
     subgraph L3["Layer 3 — 统一多端接入面"]
-        Desktop["gpui_telegram_desktop\n(AppStore / InstalledApps / L1 GPUI Card / WKWebView)"]
-        Server["gpui_telegram_server\n(/api/v1/fabushi/apps/* 目录/包分发/同步)"]
-        CLI["gpui_telegram_cli\n(fabushi app init/pack/sign/verify/install/rollback\n零 gpui_telegram_desktop 依赖)"]
+        Desktop["fabushi_desktop\n(AppStore / InstalledApps / L1 GPUI Card / WKWebView)"]
+        Server["fabushi_server\n(/api/v1/fabushi/apps/* 目录/包分发/同步)"]
+        CLI["fabushi_cli\n(fabushi app init/pack/sign/verify/install/rollback\n零 fabushi_desktop 依赖)"]
         Mobile["Native Mobile Host SDK\n(iOS SwiftUI + Android Compose + UniFFI)"]
         Ext["fabushi-Extension (MV3)\n(IndexedDB A/B 槽 + WebWorker WASM + Sandboxed iframe)"]
     end
 
     subgraph L2["Layer 2 — 协议与旗舰适配"]
-        Proto["gpui_telegram_proto::miniapp_package_contracts\n(fabushi.app/v1, fabushi.host.v1, Diff, Sync DTO)"]
+        Proto["fabushi_proto::miniapp_package_contracts\n(fabushi.app/v1, fabushi.host.v1, Diff, Sync DTO)"]
         Flagship["crates/fabushi_miniapp + fabushi_miniapp_wasm\n(com.fabushi.global-dharma v1.4.0 旗舰 .fapp)"]
         SDKs["Dual-Stack SDKs\n(sdk/rust + sdk/typescript)"]
     end
@@ -90,8 +90,8 @@ flowchart TB
 |---|---|---|
 | **红线 1** | `inherited/` 下 194 条锁定路径原样不动；保留 6 crate 依赖与 5 crate `use` | 零改动 `inherited/`；`MiniAppPermission` 继续复用 `fabushi_messaging_core::miniapp::MiniAppPermission` 并做显式双向映射。 |
 | **红线 2** | 3,441 条 tdesktop Ledger 零破坏（1,897 个目标 `.rs` 文件与 `pub` 符号） | 所有新增能力以新增模块（`miniapp_package_contracts.rs`、`apps/*`）与增量兼容扩展完成，零删除/改名存量导出符号。 |
-| **红线 3** | Gate 6.7 (`CAP-01..05`) 严禁裸 `pub use`；保留 `gpui_telegram_desktop` 二进制名与 `dist/GPUI Telegram.app` 锚点 | 不触碰 `acp/tasks/mcp/computer/talk` 入口包装与 `package_release.py` 兼容锚点。 |
-| **红线 4** | `check_opencode_guardrails.py`（R1–R6）与 `check_fabushi_harness_guardrails.py`（H1–H7）全绿 | `crates/fabushi_harness/src/apps/*.rs` 严格拆分（每文件 **≤ 800 行**）；全仓零 `#![allow(dead_code)]`/`#![allow(unused)]`；生产路径零 `InMemoryKeyringProvider`、零 `simulate_*` 开关；`gpui_telegram_cli/Cargo.toml` 严禁依赖 `gpui_telegram_desktop`（H5）；保留 9 个桌面布局 `pub const`（R5）。 |
+| **红线 3** | Gate 6.7 (`CAP-01..05`) 严禁裸 `pub use`；保留 `fabushi_desktop` 二进制名与 `dist/Fabushi.app` 锚点 | 不触碰 `acp/tasks/mcp/computer/talk` 入口包装与 `package_release.py` 兼容锚点。 |
+| **红线 4** | `check_opencode_guardrails.py`（R1–R6）与 `check_fabushi_harness_guardrails.py`（H1–H7）全绿 | `crates/fabushi_harness/src/apps/*.rs` 严格拆分（每文件 **≤ 800 行**）；全仓零 `#![allow(dead_code)]`/`#![allow(unused)]`；生产路径零 `InMemoryKeyringProvider`、零 `simulate_*` 开关；`fabushi_cli/Cargo.toml` 严禁依赖 `fabushi_desktop`（H5）；保留 9 个桌面布局 `pub const`（R5）。 |
 | **红线 5** | `TEST_INFRA.md` 与 `TEST_READY.md` 严格 append-only | 仅在需要记录新验证基线时于末尾追加，绝不覆写或裁剪既有内容。 |
 | **红线 6** | `crates/browser-policy/Cargo.toml` 严禁使用 `{ workspace = true }` | 严禁修改 `crates/browser-policy/Cargo.toml`，保障 `apps/browser-engine` 独立构建不受影响。 |
 
@@ -286,13 +286,13 @@ flowchart TB
 
 | 命名空间 | 方法清单 | 关键行为与兼容性 |
 |---|---|---|
-| `host.*` | `host.getCapabilities`, `host.getContext` | 启动握手返回 `{ hostApiVersion, platform, appId, grantedCapabilities, unsupportedCapabilities, deniedCapabilities, offline, theme, locale }` 及 `Telegram.WebApp.initData` 兼容上下文。 |
+| `host.*` | `host.getCapabilities`, `host.getContext` | 启动握手返回 `{ hostApiVersion, platform, appId, grantedCapabilities, unsupportedCapabilities, deniedCapabilities, offline, theme, locale }` 及 `Fabushi.WebApp.initData` 兼容上下文。 |
 | `storage.local.*` | `.get`, `.set`, `.remove`, `.keys` | 设备私有本地 KV，零网络依赖，即时落盘。 |
-| `storage.sync.*` | `.get`, `.set`, `.remove`, `.keys` | 跨设备 LWW 同步 KV，1:1 遵循 Telegram CloudStorage 限额（1024 键 / 128B 键 / 4096B 值 / 5MB 总计）。 |
+| `storage.sync.*` | `.get`, `.set`, `.remove`, `.keys` | 跨设备 LWW 同步 KV，1:1 遵循 Fabushi CloudStorage 限额（1024 键 / 128B 键 / 4096B 值 / 5MB 总计）。 |
 | `vault.*` | `vault.get`, `vault.set`, `vault.delete` | 应用隔离密文保险箱（OS Keyring / 加密存储）。 |
 | `net.*` | `net.fetch` | 宿主代发 HTTP（强制 `allowHosts` + `SafeHttpPolicy` SSRF 防护 + 响应体有界读取）。 |
-| `ui.*` | `ui.toast`, `ui.modal`, `ui.setChrome`, `ui.haptics`, `ui.openExternal`, `ui.close` | 统一宿主壳层控制（主/副按钮、返回键、顶栏色、震动反馈），兼容 `Telegram.WebApp.MainButton` 等调用。 |
-| `chat.*` | `chat.sendCard`, `chat.sendData` | 发送 L1 动态卡片到会话；`chat.sendData` 100% 兼容 `Telegram.WebApp.sendData`。 |
+| `ui.*` | `ui.toast`, `ui.modal`, `ui.setChrome`, `ui.haptics`, `ui.openExternal`, `ui.close` | 统一宿主壳层控制（主/副按钮、返回键、顶栏色、震动反馈），兼容 `Fabushi.WebApp.MainButton` 等调用。 |
+| `chat.*` | `chat.sendCard`, `chat.sendData` | 发送 L1 动态卡片到会话；`chat.sendData` 100% 兼容 `Fabushi.WebApp.sendData`。 |
 | `ai.*` | `ai.registerTools`, `ai.unregisterTools`, `ai.emitState` | WebMCP 动态注册工具到 `FabushiToolCatalog`，向伴随 Agent 发布结构化可读状态。 |
 | `workflow.*` | `workflow.trigger` | 触发包内声明的 `DurableWorkflow`。 |
 
@@ -311,9 +311,9 @@ flowchart TB
 | 渲染层级 | 数据来源 | 目标载体与渲染引擎 | 典型适用场景 | 性能与安全特性 |
 |---|---|---|---|---|
 | **L1 原生声明式 UI** | `ui/schema.json` 或运行时动态产出的 `MiniAppUiSchema` | Desktop GPUI 原生组件、iOS SwiftUI、Android Jetpack Compose、Web/Extension React (`DeclarativeCardView`) | 聊天流内交互式消息卡片（`messageCards`）、侧栏上下文面板（`contextInspector`）、极速离线控制面板 | 零 WebView 启动开销（< 5ms）、100% 原生主题/字体/无障碍适配、无任意 JS 攻击面 |
-| **L2 离线沙盒 Web/Canvas/WASM** | 包内 `ui/web/*`（入口 `ui/web/index.html`） | Desktop `WKWebView`/WebView2、iOS `WKWebView` (`WKURLSchemeHandler`)、Android `WebView` (`WebViewAssetLoader`)、Chrome Extension 沙盒 iframe + Blob URL | 2D/3D 地球渲染、禅房动画、富文本/图表/交互工作台 | 本地 `fabushi-app://<app_id>/<rel_path>` 校验后直接响应字节流；严格 CSP `default-src 'self' fabushi-app:; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'`；断网全功能可用；兼容在线 `fallbackWebUrl` 与 `Telegram.WebApp` |
+| **L2 离线沙盒 Web/Canvas/WASM** | 包内 `ui/web/*`（入口 `ui/web/index.html`） | Desktop `WKWebView`/WebView2、iOS `WKWebView` (`WKURLSchemeHandler`)、Android `WebView` (`WebViewAssetLoader`)、Chrome Extension 沙盒 iframe + Blob URL | 2D/3D 地球渲染、禅房动画、富文本/图表/交互工作台 | 本地 `fabushi-app://<app_id>/<rel_path>` 校验后直接响应字节流；严格 CSP `default-src 'self' fabushi-app:; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'`；断网全功能可用；兼容在线 `fallbackWebUrl` 与 `Fabushi.WebApp` |
 
-> **桌面端布局契约保护**：桌面端将已安装应用接入 `AppStoreHubView`（`crates/gpui_telegram_desktop/src/views/content_hub/app_store_view.rs`）、侧栏快捷入口与 Context Inspector 时，严禁改动 R5 锁定的 9 个 `pub const` 布局常量（如 `NAV_RAIL_WIDTH = 52.0`、`DRAWER_WIDTH = 320.0`）。
+> **桌面端布局契约保护**：桌面端将已安装应用接入 `AppStoreHubView`（`crates/fabushi_desktop/src/views/content_hub/app_store_view.rs`）、侧栏快捷入口与 Context Inspector 时，严禁改动 R5 锁定的 9 个 `pub const` 布局常量（如 `NAV_RAIL_WIDTH = 52.0`、`DRAWER_WIDTH = 320.0`）。
 
 ---
 
@@ -504,13 +504,13 @@ stateDiagram-v2
 
 - 面向 Web / React / Canvas 生态开发者，**零运行时外部依赖**，直接基于 Node 22 原生 `crypto`（SHA-256 + Ed25519）与 `zlib`：
   - `manifest.ts`：`fabushi.app/v1` 完整 TypeScript 类型、严格运行时校验器与 `computePermissionDiff`；
-  - `bridge.ts`：`FabushiHostClient`（自动探测 `postMessage` / iOS `webkit.messageHandlers.fabushiHost` / Android `window.FabushiNativeBridge` / Web Worker），支持能力探测降级、`storage.local` / `storage.sync`、`ai.registerTools`（WebMCP）、`net.fetch`、以及 `window.Telegram.WebApp` 双向兼容垫片；
+  - `bridge.ts`：`FabushiHostClient`（自动探测 `postMessage` / iOS `webkit.messageHandlers.fabushiHost` / Android `window.FabushiNativeBridge` / Web Worker），支持能力探测降级、`storage.local` / `storage.sync`、`ai.registerTools`（WebMCP）、`net.fetch`、以及 `window.Fabushi.WebApp` 双向兼容垫片；
   - `ui_schema.ts`：强类型 L1 `MiniAppUiSchema` 构造器；
   - `packager.ts` + `cli.mjs`：纯 Node 确定性 `.fapp` 脚手架与打包/Ed25519 签名/验签/检查/本地模拟工具（`init`、`pack`、`verify`、`inspect`、`dev-sim`）。
 
-### 5.3 官方 CLI 子命令（`crates/gpui_telegram_cli` → `fabushi app ...`）
+### 5.3 官方 CLI 子命令（`crates/fabushi_cli` → `fabushi app ...`）
 
-由 `fabushi_harness::apps` 直接驱动，**严守 H5 绝不反向依赖 `gpui_telegram_desktop`**：
+由 `fabushi_harness::apps` 直接驱动，**严守 H5 绝不反向依赖 `fabushi_desktop`**：
 - `fabushi app init <dir> --id <app_id> --name <name>`：生成标准 `.fapp` 项目模板；
 - `fabushi app pack <dir> --out <file.fapp> [--key <ed25519.key>]`：确定性打包并生成 `integrity.sha256`（可选签名）；
 - `fabushi app sign <file.fapp> --key <ed25519.key> --key-id <id>`：签发 `signature.ed25519`；
@@ -528,12 +528,12 @@ stateDiagram-v2
 
 - **现有实现**：
   - `crates/fabushi_miniapp/`（`v1.3.0`）：纯 Rust 状态机（`state.rs`）、国家坐标（`countries.rs`）、经文与功德包（`sutras.rs`）、成就系统（`achievements.rs`）、2D/3D 地球与禅房绘制指令（`scene_math.rs`），内嵌 `earth_texture.jpg`、`home_world_lightfield.webp`、`zen_room_backdrop_2d.webp`、`concap.csv`、`r2-files-list.json`、`fabushi_miniapp.wasm`、`hosted_bundle.html`。
-  - `crates/fabushi_miniapp_wasm/`：C-ABI WASM 适配层与 `host_shell.html`（当前硬编码 `/api/v1/fabushi-miniapp/assets/*` 与仅支持 `Telegram.WebApp`）。
+  - `crates/fabushi_miniapp_wasm/`：C-ABI WASM 适配层与 `host_shell.html`（当前硬编码 `/api/v1/fabushi-miniapp/assets/*` 与仅支持 `Fabushi.WebApp`）。
 - **改造目标**：
   1. **保留 100% 向后兼容**：既有 `fabushi_miniapp_server`、`publish_fabushi_miniapp`、在线 `/miniapps/*` 路由及所有既有公开 API/测试零破坏。
   2. **升级为官方首个可安装旗舰 `.fapp`**（`com.fabushi.global-dharma` `v1.4.0`）：
      - 离线资产路径自适配：在 `fabushi-app://com.fabushi.global-dharma/...` 离线模式下直接从本地已验签资产加载地球贴图、光场、禅房背景、国家 CSV 与 WASM；在在线 URL 模式下自动回退 `/api/v1/fabushi-miniapp/assets/...`。
-     - 双协议桥接：优先接入 `fabushi.host.v1`（`storage.local` 瞬时保存禅修计次与锁定法门、`storage.sync` 跨设备同步修行记录与回向目标、`ui.setChrome`/`ui.toast`/`ui.haptics`、`ai.registerTools`），当宿主机仅提供 `Telegram.WebApp` 时平滑回退。
+     - 双协议桥接：优先接入 `fabushi.host.v1`（`storage.local` 瞬时保存禅修计次与锁定法门、`storage.sync` 跨设备同步修行记录与回向目标、`ui.setChrome`/`ui.toast`/`ui.haptics`、`ai.registerTools`），当宿主机仅提供 `Fabushi.WebApp` 时平滑回退。
      - **完整宿主扩展点贡献**：
        - `navRail`：侧栏快捷入口“全球法布施”；
        - `slashCommands`：`/dharma [country]`、`/zen [minutes]`；
@@ -552,9 +552,9 @@ stateDiagram-v2
 
 | 测试层 | 覆盖目标与关键断言 | 执行命令（串行化锁 + 垃圾清理） |
 |---|---|---|
-| **Rust 核心协议与安全单测** | `fabushi.app/v1` 校验、Zip-Slip/Zip-Bomb 拒绝、1 字节篡改拒绝、Ed25519 验签/伪签拒绝、Permission Diff Gate 阻断静默提权、A/B 槽升级与回滚、Circuit Breaker 3 次崩溃熔断、SSRF/非白名单 Host 阻断、跨应用存储隔离、LWW Delta 合并、UniFFI 边界往返 | `flock /tmp/fabushi-cargo.lock cargo test -p gpui_telegram_proto -p fabushi_harness --lib apps -- --test-threads=2` |
-| **旗舰 `.fapp` 与 CLI / Rust SDK** | 旗舰 `com.fabushi.global-dharma` 打包/验签/安装/加载全链路、`fabushi app` 全子命令、`fabushi_app_sdk` 编解码与 ABI、既有 `fabushi_miniapp` 测试零回归 | `flock /tmp/fabushi-cargo.lock cargo test -p fabushi_miniapp -p gpui_telegram_cli -- --test-threads=2` + `sdk/rust` 测试 |
-| **服务端 HTTP & 桌面端集成** | `/api/v1/fabushi/apps/*` 目录、`.fapp` 下载与 `X-Fabushi-Package-Sha256`、`installed` 期望状态同步、`sync` Delta 配额与合并、桌面端编译零告警 | `flock /tmp/fabushi-cargo.lock cargo test -p gpui_telegram_server` & `cargo check -p gpui_telegram_desktop` |
+| **Rust 核心协议与安全单测** | `fabushi.app/v1` 校验、Zip-Slip/Zip-Bomb 拒绝、1 字节篡改拒绝、Ed25519 验签/伪签拒绝、Permission Diff Gate 阻断静默提权、A/B 槽升级与回滚、Circuit Breaker 3 次崩溃熔断、SSRF/非白名单 Host 阻断、跨应用存储隔离、LWW Delta 合并、UniFFI 边界往返 | `flock /tmp/fabushi-cargo.lock cargo test -p fabushi_proto -p fabushi_harness --lib apps -- --test-threads=2` |
+| **旗舰 `.fapp` 与 CLI / Rust SDK** | 旗舰 `com.fabushi.global-dharma` 打包/验签/安装/加载全链路、`fabushi app` 全子命令、`fabushi_app_sdk` 编解码与 ABI、既有 `fabushi_miniapp` 测试零回归 | `flock /tmp/fabushi-cargo.lock cargo test -p fabushi_miniapp -p fabushi_cli -- --test-threads=2` + `sdk/rust` 测试 |
+| **服务端 HTTP & 桌面端集成** | `/api/v1/fabushi/apps/*` 目录、`.fapp` 下载与 `X-Fabushi-Package-Sha256`、`installed` 期望状态同步、`sync` Delta 配额与合并、桌面端编译零告警 | `flock /tmp/fabushi-cargo.lock cargo test -p fabushi_server` & `cargo check -p fabushi_desktop` |
 | **TypeScript SDK & Mobile 契约** | `node --test` 全绿（Manifest 校验、Permission Diff、Bridge RPC 往返与降级、Node 原生 `.fapp` 打包/Ed25519 签名/篡改拦截）；SwiftUI / Kotlin / `.udl` 签名与协议 1:1 对齐核查 | `node --test sdk/typescript/**/*.test.*` |
 | **Chrome MV3 Extension** | TypeScript 类型检查、`vite`/esbuild 构建、`.fapp` 管理器单测（解析/校验/Diff Gate/A-B 回滚/熔断/离线加载/同步）、`package.mjs` 打包产出 `fabushi-browser-extension-v0.3.0.zip` + `SHA256SUMS` | `npm --prefix browser-extension run typecheck && npm --prefix browser-extension run build && npm --prefix browser-extension run package` |
 

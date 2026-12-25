@@ -2,7 +2,7 @@
 //! untrusted-screen-context fencing for **Fabushi Point and Chat (指向提问)**.
 //!
 //! Shared across Layer 0/1/3 crates (including `gpui_telegram_desktop` and
-//! `gpui_telegram_cli`) without pulling GPUI into headless or CLI targets.
+//! `fabushi_cli`) without pulling GPUI into headless or CLI targets.
 
 pub mod context_fence;
 pub mod geometry;

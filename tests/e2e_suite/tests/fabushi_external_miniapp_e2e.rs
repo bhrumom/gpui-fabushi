@@ -9,7 +9,7 @@
 //! Server B (standalone `fabushi_miniapp::web_server`) on ephemeral port B + own SQLite DB:
 //!   - Serves HTML/WASM/assets + `/js/telegram-web-app.js` proxy
 //!   - Verifies ES256 `init_data` over HTTP against Server A's `/.well-known/jwks.json`
-//!     and verified legacy `X-Telegram-Init-Data` via `HttpFabushiPlatformBridge`
+//!     and verified legacy `X-Fabushi-Init-Data` via `HttpFabushiPlatformBridge`
 //!   - Streams real multi-chunk binary payloads (`POST /broadcast/sessions` -> `PUT /chunks/{idx}`
 //!     -> `POST /commit`) with SHA-256 verification and disables legacy fake `/transfer` (410),
 //!     free-VIP `/membership` (403), and canned `/ai-chat` (503 when unconfigured)
@@ -17,9 +17,9 @@
 
 use fabushi_miniapp::storage;
 use fabushi_miniapp::web_server::{build_router, FabushiServerConfig, FabushiServerState};
-use gpui_telegram_core::types::UserId;
-use gpui_telegram_proto::miniapp_contracts::{AllowSendMessageResponse, MiniAppLaunchContext};
-use gpui_telegram_server::{build_router_with_state, config::ServerConfig, server::AppState};
+use fabushi_core::types::UserId;
+use fabushi_proto::miniapp_contracts::{AllowSendMessageResponse, MiniAppLaunchContext};
+use fabushi_server::{build_router_with_state, config::ServerConfig, server::AppState};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -396,7 +396,7 @@ async fn external_fabushi_miniapp_e2e_with_two_servers_and_bot_api_receipts() {
         .to_string();
     assert!(es256_token.starts_with("fbms_"));
 
-    // 9. Authenticated calls with valid signed X-Telegram-Init-Data (delegated through bridge)
+    // 9. Authenticated calls with valid signed X-Fabushi-Init-Data (delegated through bridge)
     let boot_resp = client
         .get(format!("{ext_base_url}/api/v1/fabushi-miniapp/bootstrap"))
         .header("X-Telegram-Init-Data", &init_data)

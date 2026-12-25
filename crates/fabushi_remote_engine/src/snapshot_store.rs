@@ -693,7 +693,7 @@ fn parse_query_terms(query: Option<&str>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn node_matches_terms(node: &gpui_telegram_proto::AccessibilityNodeDto, terms: &[String]) -> bool {
+fn node_matches_terms(node: &fabushi_proto::AccessibilityNodeDto, terms: &[String]) -> bool {
     if terms.is_empty() {
         return true;
     }
@@ -708,7 +708,7 @@ fn node_matches_terms(node: &gpui_telegram_proto::AccessibilityNodeDto, terms: &
 fn format_ax_row(
     idx: usize,
     depth: usize,
-    node: &gpui_telegram_proto::AccessibilityNodeDto,
+    node: &fabushi_proto::AccessibilityNodeDto,
 ) -> String {
     let indent = "  ".repeat(depth.min(8));
     let mut line = format!("{indent}[{idx}] {}", node.role);
@@ -738,7 +738,7 @@ fn format_ax_row(
 /// case-insensitive substring / `a|b` OR query filtering, while separating display-only
 /// static text into `observations`.
 pub fn project_ax_tree_markdown(
-    root: &gpui_telegram_proto::AccessibilityNodeDto,
+    root: &fabushi_proto::AccessibilityNodeDto,
     query: Option<&str>,
     max_elements: usize,
 ) -> ProjectedAxTree {
@@ -749,7 +749,7 @@ pub fn project_ax_tree_markdown(
     let mut next_idx = 0usize;
 
     fn visit(
-        node: &gpui_telegram_proto::AccessibilityNodeDto,
+        node: &fabushi_proto::AccessibilityNodeDto,
         depth: usize,
         terms: &[String],
         next_idx: &mut usize,
@@ -903,7 +903,7 @@ pub fn compute_ax_diff_markdown(
 #[cfg(test)]
 mod parity_tests {
     use super::*;
-    use gpui_telegram_proto::AccessibilityNodeDto;
+    use fabushi_proto::AccessibilityNodeDto;
 
     #[test]
     fn query_filter_preserves_ancestors_and_extracts_static_observations() {

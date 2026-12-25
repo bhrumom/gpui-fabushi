@@ -1,9 +1,9 @@
 //! Fabushi Sidebar UI E2E — R5 Layout Constants Invariant Check.
 
-use gpui_telegram_desktop::views::apple_sidebar::OPENBOT_PAGE_RAIL_WIDTH;
-use gpui_telegram_desktop::views::chat_sidebar::{DEFAULT_WIDTH, ROW_HEIGHT};
-use gpui_telegram_desktop::views::context_inspector::DRAWER_WIDTH;
-use gpui_telegram_desktop::views::nav_rail::NAV_RAIL_WIDTH;
+use fabushi_desktop::views::apple_sidebar::OPENBOT_PAGE_RAIL_WIDTH;
+use fabushi_desktop::views::chat_sidebar::{DEFAULT_WIDTH, ROW_HEIGHT};
+use fabushi_desktop::views::context_inspector::DRAWER_WIDTH;
+use fabushi_desktop::views::nav_rail::NAV_RAIL_WIDTH;
 
 #[test]
 fn fabushi_desktop_layout_contracts_preserved() {

@@ -11,12 +11,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use gpui_telegram_proto::computer_contracts::{
+use fabushi_proto::computer_contracts::{
     AgentCursorPresenceDto, ComputerWindowStreamEventKind, CuaTrajectoryDto, HostCapabilitiesDto,
     InputDeliveryMode, TakeoverController, TeleportApprovalDto, TeleportItemKind,
     TeleportManifestDto, TeleportTransferResultDto, TeleportTransferStatus, TrajectoryStepDto,
 };
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     OpenWindowStreamRequest, StreamTargetKind, WindowStreamMode, WindowStreamTicketDto,
 };
 use serde_json::{Value, json};

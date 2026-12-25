@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary & Architectural Role
 
-Module 11 Slice 9 (`worker_module_11_settings_advanced_folders`) implements the advanced configuration subsystems, chat folder management, dynamic interface scaling, active device sessions, local storage cache budgeting, power saving optimizations, hardware & experimental capabilities, calls media preferences, Telegram Stars & Premium management, keyboard navigation, and pixel-perfect settings styling for the 1:1 Telegram Desktop refactor in pure Rust and GPUI.
+Module 11 Slice 9 (`worker_module_11_settings_advanced_folders`) implements the advanced configuration subsystems, chat folder management, dynamic interface scaling, active device sessions, local storage cache budgeting, power saving optimizations, hardware & experimental capabilities, calls media preferences, Fabushi Stars & Premium management, keyboard navigation, and pixel-perfect settings styling for the 1:1 Fabushi Desktop refactor in pure Rust and GPUI.
 
 Key architectural responsibilities include:
 - **Advanced System Preferences (`SettingsAdvancedSections`)**: Network proxy configuration (HTTP, SOCKS5, MTProto), connection type auto-fallback, OpenGL/hardware acceleration toggling, native window frame integration, and system tray lifecycle.
@@ -12,7 +12,7 @@ Key architectural responsibilities include:
 - **Local Storage Management & Cache Compaction (`SettingsLocalStorageSections`)**: 6-part pie chart visualization (`kChartPartsCount = 6`, `kMegabyte = 1048576`), storage limit quantizations (`kTotalSizeLimitsCount = 18`), automatic cache eviction schedules (3 days, 1 week, 1 month, forever), and granular media purges.
 - **Power Saving & Battery Heuristics (`SettingsPowerSaving`)**: Fine-grained animation disablement flags, video autoplay controls, sticker looping toggles, and battery threshold monitors.
 - **Hardware, Calls & Experimental Features (`SettingsCallsSections`, `SettingsExperimental`)**: Audio/video device enumeration, microphone testing (`kMicTestUpdateInterval = 100ms`, `kMicTestAnimationDuration = 200ms`), P2P privacy, and experimental codec switches.
-- **Telegram Stars, Credits & Premium Tiers (`SettingsCreditsSections`, `SettingsCreditsGraphics`, `SettingsPremiumSections`)**: Telegram Stars balance rendering, topup tiers, transaction history pagination (`kFirstPageLimit = 20`, `kPreloadCount = 10`), and Premium feature carousels.
+- **Fabushi Stars, Credits & Premium Tiers (`SettingsCreditsSections`, `SettingsCreditsGraphics`, `SettingsPremiumSections`)**: Fabushi Stars balance rendering, topup tiers, transaction history pagination (`kFirstPageLimit = 20`, `kPreloadCount = 10`), and Premium feature carousels.
 - **Settings Stylesheets (`SettingsStyleSheet`, `SettingsActiveSessionsSectionsStyleSheet`, `SettingsLocalStorageSectionsStyleSheet`, `SettingsNotificationsSectionsStyleSheet`, `SettingsPremiumSectionsStyleSheet`)**: Strict 1:1 token and geometry parity with upstream `.style` declarations.
 
 ---
@@ -21,47 +21,47 @@ Key architectural responsibilities include:
 
 | # | Upstream Source Path | Lines | Key Extracted Symbols | Formulas & Constants | Target Path | Target Symbol |
 |---|---|---|---|---|---|---|
-| 1 | `Telegram/SourceFiles/settings/sections/settings_advanced.cpp` | L1-L2058 | `State, Advanced, Source` | `BuildOpenGLOption`, proxy auto/custom | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_advanced.rs` | `SettingsAdvancedSections` |
-| 2 | `Telegram/SourceFiles/settings/sections/settings_advanced.h` | L1-L52 | `Account, Session, GenericBox` | Interface declarations | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_advanced.rs` | `SettingsAdvancedSections` |
-| 3 | `Telegram/SourceFiles/settings/sections/settings_folders.cpp` | L1-L1340 | `FilterRowButton, State, FilterRow` | Tags, inclusion/exclusion filters | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_folders.rs` | `SettingsFoldersSections` |
-| 4 | `Telegram/SourceFiles/settings/sections/settings_folders.h` | L1-L20 | `SessionController` | Section lifecycle | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_folders.rs` | `SettingsFoldersSections` |
-| 5 | `Telegram/SourceFiles/settings/settings_scale_preview.cpp` | L1-L812 | `Preview` | `kMinTextWidth = 120`, `kMaxTextWidth = 320`, `kMaxTextLines = 3` | `crates/gpui_telegram_desktop/src/views/settings/settings_scale_preview.rs` | `SettingsScalePreview` |
-| 6 | `Telegram/SourceFiles/settings/settings_scale_preview.h` | L1-L30 | `RpWidget, Controller, ScalePreviewShow` | Preview show interface | `crates/gpui_telegram_desktop/src/views/settings/settings_scale_preview.rs` | `SettingsScalePreview` |
-| 7 | `Telegram/SourceFiles/settings/sections/settings_active_sessions.style` | L1-L30 | `sessionLocationTop: 54px`, `sessionCurrentSkip: 8px` | `sessionBigUserpicSize: 70px`, device icons | `crates/gpui_telegram_desktop/src/theme/settings/settings_active_sessions_style.rs` | `SettingsActiveSessionsSectionsStyleSheet` |
-| 8 | `Telegram/SourceFiles/settings/sections/settings_local_storage.style` | L1-L89 | `localStorageChartHeight: 200px`, `localStorageChartDiameter: 172px` | `thickness: 38px`, `particles: 15px`, `clearingLottie: 150px` | `crates/gpui_telegram_desktop/src/theme/settings/settings_local_storage_style.rs` | `SettingsLocalStorageSectionsStyleSheet` |
-| 9 | `Telegram/SourceFiles/settings/sections/settings_notifications.style` | L1-L18 | `notificationsBoxScreenSize: (280, 160)` | `notificationSampleSize: (64, 16)`, opacity `0.5` | `crates/gpui_telegram_desktop/src/theme/settings/settings_notifications_style.rs` | `SettingsNotificationsSectionsStyleSheet` |
-| 10 | `Telegram/SourceFiles/settings/sections/settings_premium.style` | L1-L39 | `settingsPremiumUserHeight: 205px` | 24x24 icons, title margins (0, 16, 0, 6) | `crates/gpui_telegram_desktop/src/theme/settings/settings_premium_style.rs` | `SettingsPremiumSectionsStyleSheet` |
-| 11 | `Telegram/SourceFiles/settings/settings.style` | L1-L772 | `SettingsButton`, `settingsButtonHeight` | `icon_left: 20px`, `padding: 16px`, `button_right: 16px` | `crates/gpui_telegram_desktop/src/theme/settings/settings_style.rs` | `SettingsStyleSheet` |
-| 12 | `Telegram/SourceFiles/settings/sections/settings_active_sessions.cpp` | L1-L1364 | `DeviceType, Row, RowDelegate` | `kShortPollTimeout = 60000ms`, `kMaxDeviceModelLength = 32` | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_active_sessions.rs` | `SettingsActiveSessionsSections` |
-| 13 | `Telegram/SourceFiles/settings/sections/settings_active_sessions.h` | L1-L30 | `VerticalLayout, SessionController` | Inner list controller | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_active_sessions.rs` | `SettingsActiveSessionsSections` |
-| 14 | `Telegram/SourceFiles/settings/sections/settings_local_storage.cpp` | L1-L2118 | `CompleteParticles, LocalStorage, Geometry` | `kChartPartsCount = 6`, `kMegabyte = 1048576`, `kLimits = 18` | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_local_storage.rs` | `SettingsLocalStorageSections` |
-| 15 | `Telegram/SourceFiles/settings/sections/settings_local_storage.h` | L1-L154 | `Session, SessionController, Database` | Media slider, chart widget | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_local_storage.rs` | `SettingsLocalStorageSections` |
-| 16 | `Telegram/SourceFiles/settings/settings_power_saving.cpp` | L1-L192 | `State, Label` | `kForceDisableTooltipDuration = 3000ms` | `crates/gpui_telegram_desktop/src/views/settings/settings_power_saving.rs` | `SettingsPowerSaving` |
-| 17 | `Telegram/SourceFiles/settings/settings_power_saving.h` | L1-L33 | `EditFlagsDescriptor, Flag, GenericBox` | Flag descriptors | `crates/gpui_telegram_desktop/src/views/settings/settings_power_saving.rs` | `SettingsPowerSaving` |
-| 18 | `Telegram/SourceFiles/settings/settings_experimental.cpp` | L1-L640 | `DecodeOptionsResult, Category` | Category parsing, codec flags | `crates/gpui_telegram_desktop/src/views/settings/settings_experimental.rs` | `SettingsExperimental` |
-| 19 | `Telegram/SourceFiles/settings/settings_experimental.h` | L1-L44 | `InputField, SearchFieldController, Experimental` | Search controller | `crates/gpui_telegram_desktop/src/views/settings/settings_experimental.rs` | `SettingsExperimental` |
-| 20 | `Telegram/SourceFiles/settings/sections/settings_calls.cpp` | L1-L916 | `LevelState, LevelStateStub, State` | Audio device tester, P2P options | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_calls.rs` | `SettingsCallsSections` |
-| 21 | `Telegram/SourceFiles/settings/sections/settings_calls.h` | L1-L65 | `Checkbox, Radio, VideoTrack` | `kMicTestUpdateInterval = 100ms`, `kMicTestAnimationDuration = 200ms` | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_calls.rs` | `SettingsCallsSections` |
-| 22 | `Telegram/SourceFiles/settings/sections/settings_credits.cpp` | L1-L1172 | `Credits, State, Currency` | `kFirstPageLimit = 20`, balance loader | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_credits.rs` | `SettingsCreditsSections` |
-| 23 | `Telegram/SourceFiles/settings/sections/settings_credits.h` | L1-L43 | `CreditsTopupOptions, SessionShow, BuyStarsHandler` | Topup handler | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_credits.rs` | `SettingsCreditsSections` |
-| 24 | `Telegram/SourceFiles/settings/settings_credits_graphics.cpp` | L1-L3928 | `Balance, State, StarsState` | `kPreloadCount = 10`, `kMinus = 0x2212`, `kDateUpdateInterval = 250ms` | `crates/gpui_telegram_desktop/src/views/settings/settings_credits_graphics.rs` | `SettingsCreditsGraphics` |
-| 25 | `Telegram/SourceFiles/settings/settings_credits_graphics.h` | L1-L345 | `object_ptr, PeerData, ShareBoxStyleOverrides` | Balance badge, star gift item | `crates/gpui_telegram_desktop/src/views/settings/settings_credits_graphics.rs` | `SettingsCreditsGraphics` |
-| 26 | `Telegram/SourceFiles/settings/sections/settings_premium.cpp` | L1-L2180 | `Data, Entry, PremiumState` | Carousel items, tier switchers | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_premium.rs` | `SettingsPremiumSections` |
-| 27 | `Telegram/SourceFiles/settings/sections/settings_premium.h` | L1-L113 | `DocumentData, PremiumFeature, RoundButton` | Premium features list | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_premium.rs` | `SettingsPremiumSections` |
-| 28 | `Telegram/SourceFiles/settings/sections/settings_shortcuts.cpp` | L1-L868 | `Labeled, SetupShortcutsResult, Button` | Key conflict detector, modifier masks | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_shortcuts.rs` | `SettingsShortcutsSections` |
-| 29 | `Telegram/SourceFiles/settings/sections/settings_shortcuts.h` | L1-L25 | `Command, SessionController` | Shortcut commands list | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_shortcuts.rs` | `SettingsShortcutsSections` |
-| 30 | `Telegram/SourceFiles/settings/sections/settings_websites.cpp` | L1-L862 | `Row, RowDelegate, Content` | `kShortPollTimeout = 60000ms`, sessions poll | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_websites.rs` | `SettingsWebsitesSections` |
-| 31 | `Telegram/SourceFiles/settings/sections/settings_websites.h` | L1-L20 | `SessionController` | Connected bot session | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_websites.rs` | `SettingsWebsitesSections` |
-| 32 | `Telegram/SourceFiles/settings/settings_faq_suggestions.cpp` | L1-L161 | `TocTextUrl` | Search topic index, anchors | `crates/gpui_telegram_desktop/src/views/settings/settings_faq_suggestions.rs` | `SettingsFaqSuggestions` |
-| 33 | `Telegram/SourceFiles/settings/settings_faq_suggestions.h` | L1-L43 | `Session, FaqEntry, FaqSuggestions` | FAQ suggestions loader | `crates/gpui_telegram_desktop/src/views/settings/settings_faq_suggestions.rs` | `SettingsFaqSuggestions` |
-| 34 | `Telegram/SourceFiles/settings/settings_key_navigation.cpp` | L1-L407 | `rect::center` | `kPageSkip = 5`, Arrow/Page keys navigation | `crates/gpui_telegram_desktop/src/views/settings/settings_key_navigation.rs` | `SettingsKeyNavigation` |
-| 35 | `Telegram/SourceFiles/settings/settings_key_navigation.h` | L1-L60 | `AbstractButton, ContinuousSlider, KeyNavigation` | Key event filter | `crates/gpui_telegram_desktop/src/views/settings/settings_key_navigation.rs` | `SettingsKeyNavigation` |
-| 36 | `Telegram/SourceFiles/settings/settings_recent_searches.cpp` | L1-L109 | `RecentSearches::RecentSearches` | `kLimit = 32`, LRU eviction | `crates/gpui_telegram_desktop/src/views/settings/settings_recent_searches.rs` | `SettingsRecentSearches` |
-| 37 | `Telegram/SourceFiles/settings/settings_recent_searches.h` | L1-L36 | `Session, RecentSearches` | Query history controller | `crates/gpui_telegram_desktop/src/views/settings/settings_recent_searches.rs` | `SettingsRecentSearches` |
-| 38 | `Telegram/SourceFiles/settings/settings_codes.cpp` | L1-L327 | `SessionController` | 2FA codes display, recovery codes format | `crates/gpui_telegram_desktop/src/views/settings/settings_codes.rs` | `SettingsCodes` |
-| 39 | `Telegram/SourceFiles/settings/settings_codes.h` | L1-L18 | `SessionController` | Two-step codes controller | `crates/gpui_telegram_desktop/src/views/settings/settings_codes.rs` | `SettingsCodes` |
-| 40 | `Telegram/SourceFiles/settings/sections/settings_business.cpp` | L1-L1041 | `Entry, BusinessState, Business` | Business features menu, status | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_business.rs` | `SettingsBusinessSections` |
-| 41 | `Telegram/SourceFiles/settings/sections/settings_business.h` | L1-L32 | `PremiumFeature, Session, SessionController` | Business section controller | `crates/gpui_telegram_desktop/src/views/settings/sections/settings_business.rs` | `SettingsBusinessSections` |
+| 1 | `Fabushi/SourceFiles/settings/sections/settings_advanced.cpp` | L1-L2058 | `State, Advanced, Source` | `BuildOpenGLOption`, proxy auto/custom | `crates/fabushi_desktop/src/views/settings/sections/settings_advanced.rs` | `SettingsAdvancedSections` |
+| 2 | `Fabushi/SourceFiles/settings/sections/settings_advanced.h` | L1-L52 | `Account, Session, GenericBox` | Interface declarations | `crates/fabushi_desktop/src/views/settings/sections/settings_advanced.rs` | `SettingsAdvancedSections` |
+| 3 | `Fabushi/SourceFiles/settings/sections/settings_folders.cpp` | L1-L1340 | `FilterRowButton, State, FilterRow` | Tags, inclusion/exclusion filters | `crates/fabushi_desktop/src/views/settings/sections/settings_folders.rs` | `SettingsFoldersSections` |
+| 4 | `Fabushi/SourceFiles/settings/sections/settings_folders.h` | L1-L20 | `SessionController` | Section lifecycle | `crates/fabushi_desktop/src/views/settings/sections/settings_folders.rs` | `SettingsFoldersSections` |
+| 5 | `Fabushi/SourceFiles/settings/settings_scale_preview.cpp` | L1-L812 | `Preview` | `kMinTextWidth = 120`, `kMaxTextWidth = 320`, `kMaxTextLines = 3` | `crates/fabushi_desktop/src/views/settings/settings_scale_preview.rs` | `SettingsScalePreview` |
+| 6 | `Fabushi/SourceFiles/settings/settings_scale_preview.h` | L1-L30 | `RpWidget, Controller, ScalePreviewShow` | Preview show interface | `crates/fabushi_desktop/src/views/settings/settings_scale_preview.rs` | `SettingsScalePreview` |
+| 7 | `Fabushi/SourceFiles/settings/sections/settings_active_sessions.style` | L1-L30 | `sessionLocationTop: 54px`, `sessionCurrentSkip: 8px` | `sessionBigUserpicSize: 70px`, device icons | `crates/fabushi_desktop/src/theme/settings/settings_active_sessions_style.rs` | `SettingsActiveSessionsSectionsStyleSheet` |
+| 8 | `Fabushi/SourceFiles/settings/sections/settings_local_storage.style` | L1-L89 | `localStorageChartHeight: 200px`, `localStorageChartDiameter: 172px` | `thickness: 38px`, `particles: 15px`, `clearingLottie: 150px` | `crates/fabushi_desktop/src/theme/settings/settings_local_storage_style.rs` | `SettingsLocalStorageSectionsStyleSheet` |
+| 9 | `Fabushi/SourceFiles/settings/sections/settings_notifications.style` | L1-L18 | `notificationsBoxScreenSize: (280, 160)` | `notificationSampleSize: (64, 16)`, opacity `0.5` | `crates/fabushi_desktop/src/theme/settings/settings_notifications_style.rs` | `SettingsNotificationsSectionsStyleSheet` |
+| 10 | `Fabushi/SourceFiles/settings/sections/settings_premium.style` | L1-L39 | `settingsPremiumUserHeight: 205px` | 24x24 icons, title margins (0, 16, 0, 6) | `crates/fabushi_desktop/src/theme/settings/settings_premium_style.rs` | `SettingsPremiumSectionsStyleSheet` |
+| 11 | `Fabushi/SourceFiles/settings/settings.style` | L1-L772 | `SettingsButton`, `settingsButtonHeight` | `icon_left: 20px`, `padding: 16px`, `button_right: 16px` | `crates/fabushi_desktop/src/theme/settings/settings_style.rs` | `SettingsStyleSheet` |
+| 12 | `Fabushi/SourceFiles/settings/sections/settings_active_sessions.cpp` | L1-L1364 | `DeviceType, Row, RowDelegate` | `kShortPollTimeout = 60000ms`, `kMaxDeviceModelLength = 32` | `crates/fabushi_desktop/src/views/settings/sections/settings_active_sessions.rs` | `SettingsActiveSessionsSections` |
+| 13 | `Fabushi/SourceFiles/settings/sections/settings_active_sessions.h` | L1-L30 | `VerticalLayout, SessionController` | Inner list controller | `crates/fabushi_desktop/src/views/settings/sections/settings_active_sessions.rs` | `SettingsActiveSessionsSections` |
+| 14 | `Fabushi/SourceFiles/settings/sections/settings_local_storage.cpp` | L1-L2118 | `CompleteParticles, LocalStorage, Geometry` | `kChartPartsCount = 6`, `kMegabyte = 1048576`, `kLimits = 18` | `crates/fabushi_desktop/src/views/settings/sections/settings_local_storage.rs` | `SettingsLocalStorageSections` |
+| 15 | `Fabushi/SourceFiles/settings/sections/settings_local_storage.h` | L1-L154 | `Session, SessionController, Database` | Media slider, chart widget | `crates/fabushi_desktop/src/views/settings/sections/settings_local_storage.rs` | `SettingsLocalStorageSections` |
+| 16 | `Fabushi/SourceFiles/settings/settings_power_saving.cpp` | L1-L192 | `State, Label` | `kForceDisableTooltipDuration = 3000ms` | `crates/fabushi_desktop/src/views/settings/settings_power_saving.rs` | `SettingsPowerSaving` |
+| 17 | `Fabushi/SourceFiles/settings/settings_power_saving.h` | L1-L33 | `EditFlagsDescriptor, Flag, GenericBox` | Flag descriptors | `crates/fabushi_desktop/src/views/settings/settings_power_saving.rs` | `SettingsPowerSaving` |
+| 18 | `Fabushi/SourceFiles/settings/settings_experimental.cpp` | L1-L640 | `DecodeOptionsResult, Category` | Category parsing, codec flags | `crates/fabushi_desktop/src/views/settings/settings_experimental.rs` | `SettingsExperimental` |
+| 19 | `Fabushi/SourceFiles/settings/settings_experimental.h` | L1-L44 | `InputField, SearchFieldController, Experimental` | Search controller | `crates/fabushi_desktop/src/views/settings/settings_experimental.rs` | `SettingsExperimental` |
+| 20 | `Fabushi/SourceFiles/settings/sections/settings_calls.cpp` | L1-L916 | `LevelState, LevelStateStub, State` | Audio device tester, P2P options | `crates/fabushi_desktop/src/views/settings/sections/settings_calls.rs` | `SettingsCallsSections` |
+| 21 | `Fabushi/SourceFiles/settings/sections/settings_calls.h` | L1-L65 | `Checkbox, Radio, VideoTrack` | `kMicTestUpdateInterval = 100ms`, `kMicTestAnimationDuration = 200ms` | `crates/fabushi_desktop/src/views/settings/sections/settings_calls.rs` | `SettingsCallsSections` |
+| 22 | `Fabushi/SourceFiles/settings/sections/settings_credits.cpp` | L1-L1172 | `Credits, State, Currency` | `kFirstPageLimit = 20`, balance loader | `crates/fabushi_desktop/src/views/settings/sections/settings_credits.rs` | `SettingsCreditsSections` |
+| 23 | `Fabushi/SourceFiles/settings/sections/settings_credits.h` | L1-L43 | `CreditsTopupOptions, SessionShow, BuyStarsHandler` | Topup handler | `crates/fabushi_desktop/src/views/settings/sections/settings_credits.rs` | `SettingsCreditsSections` |
+| 24 | `Fabushi/SourceFiles/settings/settings_credits_graphics.cpp` | L1-L3928 | `Balance, State, StarsState` | `kPreloadCount = 10`, `kMinus = 0x2212`, `kDateUpdateInterval = 250ms` | `crates/fabushi_desktop/src/views/settings/settings_credits_graphics.rs` | `SettingsCreditsGraphics` |
+| 25 | `Fabushi/SourceFiles/settings/settings_credits_graphics.h` | L1-L345 | `object_ptr, PeerData, ShareBoxStyleOverrides` | Balance badge, star gift item | `crates/fabushi_desktop/src/views/settings/settings_credits_graphics.rs` | `SettingsCreditsGraphics` |
+| 26 | `Fabushi/SourceFiles/settings/sections/settings_premium.cpp` | L1-L2180 | `Data, Entry, PremiumState` | Carousel items, tier switchers | `crates/fabushi_desktop/src/views/settings/sections/settings_premium.rs` | `SettingsPremiumSections` |
+| 27 | `Fabushi/SourceFiles/settings/sections/settings_premium.h` | L1-L113 | `DocumentData, PremiumFeature, RoundButton` | Premium features list | `crates/fabushi_desktop/src/views/settings/sections/settings_premium.rs` | `SettingsPremiumSections` |
+| 28 | `Fabushi/SourceFiles/settings/sections/settings_shortcuts.cpp` | L1-L868 | `Labeled, SetupShortcutsResult, Button` | Key conflict detector, modifier masks | `crates/fabushi_desktop/src/views/settings/sections/settings_shortcuts.rs` | `SettingsShortcutsSections` |
+| 29 | `Fabushi/SourceFiles/settings/sections/settings_shortcuts.h` | L1-L25 | `Command, SessionController` | Shortcut commands list | `crates/fabushi_desktop/src/views/settings/sections/settings_shortcuts.rs` | `SettingsShortcutsSections` |
+| 30 | `Fabushi/SourceFiles/settings/sections/settings_websites.cpp` | L1-L862 | `Row, RowDelegate, Content` | `kShortPollTimeout = 60000ms`, sessions poll | `crates/fabushi_desktop/src/views/settings/sections/settings_websites.rs` | `SettingsWebsitesSections` |
+| 31 | `Fabushi/SourceFiles/settings/sections/settings_websites.h` | L1-L20 | `SessionController` | Connected bot session | `crates/fabushi_desktop/src/views/settings/sections/settings_websites.rs` | `SettingsWebsitesSections` |
+| 32 | `Fabushi/SourceFiles/settings/settings_faq_suggestions.cpp` | L1-L161 | `TocTextUrl` | Search topic index, anchors | `crates/fabushi_desktop/src/views/settings/settings_faq_suggestions.rs` | `SettingsFaqSuggestions` |
+| 33 | `Fabushi/SourceFiles/settings/settings_faq_suggestions.h` | L1-L43 | `Session, FaqEntry, FaqSuggestions` | FAQ suggestions loader | `crates/fabushi_desktop/src/views/settings/settings_faq_suggestions.rs` | `SettingsFaqSuggestions` |
+| 34 | `Fabushi/SourceFiles/settings/settings_key_navigation.cpp` | L1-L407 | `rect::center` | `kPageSkip = 5`, Arrow/Page keys navigation | `crates/fabushi_desktop/src/views/settings/settings_key_navigation.rs` | `SettingsKeyNavigation` |
+| 35 | `Fabushi/SourceFiles/settings/settings_key_navigation.h` | L1-L60 | `AbstractButton, ContinuousSlider, KeyNavigation` | Key event filter | `crates/fabushi_desktop/src/views/settings/settings_key_navigation.rs` | `SettingsKeyNavigation` |
+| 36 | `Fabushi/SourceFiles/settings/settings_recent_searches.cpp` | L1-L109 | `RecentSearches::RecentSearches` | `kLimit = 32`, LRU eviction | `crates/fabushi_desktop/src/views/settings/settings_recent_searches.rs` | `SettingsRecentSearches` |
+| 37 | `Fabushi/SourceFiles/settings/settings_recent_searches.h` | L1-L36 | `Session, RecentSearches` | Query history controller | `crates/fabushi_desktop/src/views/settings/settings_recent_searches.rs` | `SettingsRecentSearches` |
+| 38 | `Fabushi/SourceFiles/settings/settings_codes.cpp` | L1-L327 | `SessionController` | 2FA codes display, recovery codes format | `crates/fabushi_desktop/src/views/settings/settings_codes.rs` | `SettingsCodes` |
+| 39 | `Fabushi/SourceFiles/settings/settings_codes.h` | L1-L18 | `SessionController` | Two-step codes controller | `crates/fabushi_desktop/src/views/settings/settings_codes.rs` | `SettingsCodes` |
+| 40 | `Fabushi/SourceFiles/settings/sections/settings_business.cpp` | L1-L1041 | `Entry, BusinessState, Business` | Business features menu, status | `crates/fabushi_desktop/src/views/settings/sections/settings_business.rs` | `SettingsBusinessSections` |
+| 41 | `Fabushi/SourceFiles/settings/sections/settings_business.h` | L1-L32 | `PremiumFeature, Session, SessionController` | Business section controller | `crates/fabushi_desktop/src/views/settings/sections/settings_business.rs` | `SettingsBusinessSections` |
 
 ---
 
@@ -70,7 +70,7 @@ Key architectural responsibilities include:
 Under Mandate #17, the 41 upstream C++ and style sources map directly to 23 cohesive, authentic Rust/GPUI targets:
 
 ```
-crates/gpui_telegram_desktop/
+crates/fabushi_desktop/
 ├── src/
 │   ├── theme/
 │   │   └── settings/
@@ -82,7 +82,7 @@ crates/gpui_telegram_desktop/
 │   └── views/
 │       └── settings/
 │           ├── settings_codes.rs                          # SettingsCodes: 2FA backup and recovery code verification
-│           ├── settings_credits_graphics.rs               # SettingsCreditsGraphics: Telegram Stars balance and graphics
+│           ├── settings_credits_graphics.rs               # SettingsCreditsGraphics: Fabushi Stars balance and graphics
 │           ├── settings_experimental.rs                   # SettingsExperimental: Experimental flags, codec & network switches
 │           ├── settings_faq_suggestions.rs                # SettingsFaqSuggestions: FAQ topic navigation & suggestions
 │           ├── settings_key_navigation.rs                 # SettingsKeyNavigation: Keyboard navigation (Arrow/Page, kPageSkip = 5)
@@ -94,12 +94,12 @@ crates/gpui_telegram_desktop/
 │               ├── settings_advanced.rs                   # SettingsAdvancedSections: Proxy, OpenGL, tray & connection options
 │               ├── settings_business.rs                   # SettingsBusinessSections: Business features directory & status
 │               ├── settings_calls.rs                      # SettingsCallsSections: Audio/video device setup & mic level tester
-│               ├── settings_credits.rs                    # SettingsCreditsSections: Telegram Stars topup & transactions
+│               ├── settings_credits.rs                    # SettingsCreditsSections: Fabushi Stars topup & transactions
 │               ├── settings_folders.rs                    # SettingsFoldersSections: Chat folder filters, tags & tabs
 │               ├── settings_local_storage.rs              # SettingsLocalStorageSections: Cache pie chart (6 parts) & cleanup
 │               ├── settings_premium.rs                    # SettingsPremiumSections: Premium subscriptions & feature carousels
 │               ├── settings_shortcuts.rs                  # SettingsShortcutsSections: Custom keyboard shortcut mapper
-│               └── settings_websites.rs                   # SettingsWebsitesSections: Connected Telegram Login bot sessions
+│               └── settings_websites.rs                   # SettingsWebsitesSections: Connected Fabushi Login bot sessions
 ```
 
 ---
@@ -110,7 +110,7 @@ crates/gpui_telegram_desktop/
 - **Proxy Configuration**: Supports three distinct proxy transport models:
   1. `HTTP`: Standard HTTP/HTTPS proxy with optional basic authentication.
   2. `SOCKS5`: Standard SOCKS5 proxy with username/password authentication.
-  3. `MTProto`: Telegram native MTProto proxy utilizing 16-byte secret keys or `dd` domain-fronted secret hashes.
+  3. `MTProto`: Fabushi native MTProto proxy utilizing 16-byte secret keys or `dd` domain-fronted secret hashes.
 - **Connection Type FSM**: Dynamically switches between `Auto` (direct connection with automatic MTProto failover), `HttpProxy`, `TcpProxy`, and `CustomProxy` (`settings_advanced.cpp:L450-L520`).
 - **Hardware Acceleration**: On non-macOS platforms, `BuildOpenGLOption` configures the desktop rendering pipeline between native ANGLE/DirectX, Modern QRhi (Vulkan/Metal), and software raster fallback.
 - **System Integration**: Controls tray icon presence (`workMode`), taskbar flash notifications, native window frame vs custom client-side decorations (CSD), and auto-update channel selection.
@@ -171,9 +171,9 @@ crates/gpui_telegram_desktop/
   - `kMicTestUpdateInterval = 100ms` (`settings_calls.h:L26`): Audio input level poll rate.
   - `kMicTestAnimationDuration = 200ms` (`settings_calls.h:L27`): Smooth sound meter bar transition period.
 - **Hardware Selection**: Discrete audio input device (microphones), audio output device (speakers/headphones), and video capture source (webcam).
-- **Peer-to-Peer Privacy**: `CallsPeerToPeerMode` with 3 privacy settings: `Everyone`, `MyContacts`, and `Nobody` (routed strictly through Telegram relay servers).
+- **Peer-to-Peer Privacy**: `CallsPeerToPeerMode` with 3 privacy settings: `Everyone`, `MyContacts`, and `Nobody` (routed strictly through Fabushi relay servers).
 
-### 4.9 Telegram Stars & Credits Graphics Pipeline (`settings_credits.cpp:L1-L1172`, `settings_credits_graphics.cpp:L1-L3928`)
+### 4.9 Fabushi Stars & Credits Graphics Pipeline (`settings_credits.cpp:L1-L1172`, `settings_credits_graphics.cpp:L1-L3928`)
 - **Credits Constants & Formatting**:
   - `kFirstPageLimit = 20` (`settings_credits.cpp:L45`): Initial page size for Stars transaction ledger.
   - `kPreloadCount = 10` (`settings_credits_graphics.cpp:L52`): Prefetch threshold for infinite scroll.
@@ -181,14 +181,14 @@ crates/gpui_telegram_desktop/
   - `kDateUpdateInterval = 250ms` (`settings_credits_graphics.cpp:L54`): Relative date string refresh interval.
 - **Stars Balance & Topup Tiering**: Dynamic topup tiers (50, 100, 250, 500, 1000, 2500, 5000, 10000 Stars) with local currency calculation and App Store / Fragment checkout routes.
 
-### 4.10 Telegram Premium Tiers & Feature Showcase (`settings_premium.cpp:L1-L2180`)
+### 4.10 Fabushi Premium Tiers & Feature Showcase (`settings_premium.cpp:L1-L2180`)
 - **Subscription Cycles**: Monthly and Yearly billing cycles with discounted percentage badges (e.g. 40% off).
 - **Feature Showcase Matrix**: Double limits (1000 channels, 30 folders, 10 pinned chats), 4 GB file uploads, voice-to-text transcription, real-time chat translation, animated emoji reactions, and verified badges.
 - **Sticker Carousel**: Top sticker animation preview (`TopBarWithSticker`) with gradient button trigger (`GradientButton`).
 
 ### 4.11 Custom Shortcuts, Connected Websites & Search Cache
 - **Key Conflict Resolution (`settings_shortcuts.cpp:L1-L868`)**: Modifier bitmask evaluation (`CommandModifier`, `ControlModifier`, `AltModifier`, `ShiftModifier`) preventing duplicate assignments.
-- **Connected Websites Polling (`settings_websites.cpp:L1-L862`)**: `kShortPollTimeout = 60000ms`, polling connected Telegram Login web authorizations with IP, browser glyph, and location string.
+- **Connected Websites Polling (`settings_websites.cpp:L1-L862`)**: `kShortPollTimeout = 60000ms`, polling connected Fabushi Login web authorizations with IP, browser glyph, and location string.
 - **Search History LRU Cache (`settings_recent_searches.cpp:L1-L109`)**: `kLimit = 32`, LRU eviction policy with single-click query recall and bulk clear.
 
 ### 4.12 Key Navigation, Security Codes & Business Section Overview
@@ -196,7 +196,7 @@ crates/gpui_telegram_desktop/
   - `kPageSkip = 5` (`settings_key_navigation.cpp:L32`): Jump step count for PageUp / PageDown keys.
   - Continuous slider stepping via ArrowLeft / ArrowRight keys.
 - **Two-Step Verification Codes (`settings_codes.cpp:L1-L327`)**: Recovery email setup, 16-word emergency recovery code display, and 2FA password validation.
-- **Business Section Overview (`settings_business.cpp:L1-L1041`)**: High-level status dashboard for Telegram Business tools (Greeting Messages, Away Messages, Quick Replies, Business Hours, Chat Links, Chatbots).
+- **Business Section Overview (`settings_business.cpp:L1-L1041`)**: High-level status dashboard for Fabushi Business tools (Greeting Messages, Away Messages, Quick Replies, Business Hours, Chat Links, Chatbots).
 
 ### 4.13 Settings Style Tokens & Pixel Geometry
 - **Active Sessions Style (`settings_active_sessions.style`)**:
@@ -245,7 +245,7 @@ To completely satisfy Mandate #15 and the Zero-Tolerance Boilerplate Rule:
 - [x] **Gate 5**: Authentic source feature extraction verified.
 - [x] **Gate 6.1**: Physical existence of all 23 target files confirmed.
 - [x] **Gate 6.2**: 0 boilerplate stubs in assigned target files (Patterns A, B, C, D eradicated).
-- [x] **Gate 6.3**: Clean workspace compilation (`cargo check --package gpui_telegram_desktop`).
+- [x] **Gate 6.3**: Clean workspace compilation (`cargo check --package fabushi_desktop`).
 - [x] **Gate 6.6**: 100% upstream source coverage across all 41 assigned files in `docs/specs/modules/module_11_settings_advanced_folders.md`.
 - [x] **Mandate #11**: `python3 scripts/clean_build_garbage.py` executed after builds and tests.
 - [x] **Mandate #20**: All single file write operations <= 200 lines per call.

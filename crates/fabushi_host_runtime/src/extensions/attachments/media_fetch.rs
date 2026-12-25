@@ -225,7 +225,7 @@ pub struct SaveResponseMediaOptions {
     pub base_dir: Option<PathBuf>,
 }
 
-/// Redact sensitive tokens (Telegram bot tokens, passwords, bearer secrets) from text and URLs.
+/// Redact sensitive tokens (Fabushi bot tokens, passwords, bearer secrets) from text and URLs.
 pub fn redact_sensitive_text(text: &str) -> String {
     let re = Regex::new(r"bot(\d{6,}:[A-Za-z0-9_-]{10,})").unwrap();
     re.replace_all(text, |caps: &regex::Captures| {

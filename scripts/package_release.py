@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
 scripts/package_release.py
-Automated release packager for Fabushi (GPUI Telegram Desktop Client).
+Automated release packager for Fabushi (Fabushi Desktop Client).
 
 Generates in dist/:
 1. bin/gpui_telegram_desktop (standalone executable)
 2. Fabushi.app (primary macOS application bundle with Info.plist, PkgInfo, AppIcon.icns)
-3. GPUI Telegram.app (compatibility bundle mirror for existing CI/evidence scripts)
+3. Fabushi.app (compatibility bundle mirror for existing CI/evidence scripts)
 4. Fabushi-{version}-macos-{arch}.zip (auto-update self-replacement archive)
 5. Fabushi-{version}-macos-{arch}.dmg (drag-to-Applications disk image, on macOS)
 6. Fabushi-{version}-macos-{arch}.pkg (click-to-install macOS installer, on macOS)
-7. latest-mac.json (in-app auto-updater manifest for bhrumom/gpui-telegram GitHub Releases)
+7. latest-mac.json (in-app auto-updater manifest for bhrumom/gpui-fabushi GitHub Releases)
 8. gpui_telegram_desktop-v{version}-macos-{arch}.tar.gz + universal_or_arm64 alias
 9. SHA256SUMS & RELEASE_NOTES.md
 
@@ -38,7 +38,7 @@ import base64
 from pathlib import Path
 from datetime import datetime, timezone
 
-GITHUB_REPO = "bhrumom/gpui-telegram"
+GITHUB_REPO = "bhrumom/gpui-fabushi"
 
 # Styled macOS drag-to-Applications DMG window & icon geometry (1x Finder points)
 DMG_WINDOW_ORIGIN = (380, 300)
@@ -285,7 +285,7 @@ def run_clean_hygiene(repo_root: Path):
 
 def generate_icns(repo_root: Path, output_icns: Path, is_beta: bool = False) -> bool:
     """Installs prebuilt AppIcon.icns if present, else generates ICNS from PNG via sips/iconutil."""
-    assets_root = repo_root / "crates" / "gpui_telegram_desktop" / "assets"
+    assets_root = repo_root / "crates" / "fabushi_desktop" / "assets"
     if is_beta:
         prebuilt_candidates = [assets_root / "AppIcon-Beta.icns"]
     else:
@@ -697,7 +697,7 @@ def build_macos_app_bundle(
     generate_icns(repo_root, icns_path, is_beta=is_beta)
 
     # 4b. Bundle desktop assets/themes/icons/wallpapers/avatars into Contents/Resources/assets
-    src_assets = repo_root / "crates" / "gpui_telegram_desktop" / "assets"
+    src_assets = repo_root / "crates" / "fabushi_desktop" / "assets"
     if src_assets.is_dir():
         dest_assets = resources_dir / "assets"
         shutil.copytree(
@@ -832,11 +832,11 @@ def build_macos_installer_app(
 def mirror_compat_bundle(
     primary_app: Path,
     dist_dir: Path,
-    compat_name: str = "GPUI Telegram",
+    compat_name: str = "Fabushi",
     sign_identity: str | None = None,
     entitlements: Path | None = None,
 ) -> Path:
-    """Maintains dist/GPUI Telegram.app mirror for existing CI & evidence verification scripts."""
+    """Maintains dist/Fabushi.app mirror for existing CI & evidence verification scripts."""
     compat_app = dist_dir / f"{compat_name}.app"
     if compat_app == primary_app:
         return compat_app
@@ -992,7 +992,7 @@ def create_macos_dmg(
     volume_name = f"{app_name} {version}"
     volume_icns = app_dir / "Contents" / "Resources" / "AppIcon.icns"
     if not volume_icns.is_file():
-        fallback_icns = resolved_repo_root / "crates" / "gpui_telegram_desktop" / "assets" / "AppIcon.icns"
+        fallback_icns = resolved_repo_root / "crates" / "fabushi_desktop" / "assets" / "AppIcon.icns"
         volume_icns = fallback_icns if fallback_icns.is_file() else None
     background_png = resolve_dmg_background_path(resolved_repo_root)
     dmgbuild_exe = resolve_dmgbuild_executable(dmgbuild_bin)
@@ -1474,10 +1474,10 @@ def generate_sha256sums(dist_dir: Path) -> Path:
 
 
 def stop_stale_app_instances(app_name: str):
-    """Terminates stale Fabushi/GPUI Telegram desktop app instances without touching FabushiSupervisor."""
+    """Terminates stale Fabushi/Fabushi desktop app instances without touching FabushiSupervisor."""
     patterns = [
         f"/Applications/{app_name}.app/Contents/MacOS/",
-        "dist/GPUI Telegram.app/Contents/MacOS/gpui_telegram_desktop",
+        "dist/Fabushi.app/Contents/MacOS/gpui_telegram_desktop",
         f"dist/{app_name}.app/Contents/MacOS/gpui_telegram_desktop",
     ]
     for pat in patterns:
@@ -1526,7 +1526,7 @@ def install_to_applications(
         # Unregister build-tree staging bundles in dist/ so LaunchServices & TCC
         # never resolve com.ombhrum.fabushi to a stale ad-hoc dist/ copy over /Applications.
         staging_dir = app_dir.parent
-        for stale_bundle in (staging_dir / f"{app_name}.app", staging_dir / "GPUI Telegram.app"):
+        for stale_bundle in (staging_dir / f"{app_name}.app", staging_dir / "Fabushi.app"):
             if stale_bundle.exists() and stale_bundle.resolve() != target_app.resolve():
                 subprocess.run([lsregister, "-u", str(stale_bundle)], check=False, capture_output=True)
         subprocess.run([lsregister, "-f", str(target_app)], check=False, capture_output=True)
@@ -1675,7 +1675,7 @@ def main():
     compat_dir = mirror_compat_bundle(
         app_dir,
         dist_dir,
-        "GPUI Telegram",
+        "Fabushi",
         sign_identity=effective_sign_identity,
         entitlements=entitlements_path,
     )

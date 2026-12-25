@@ -1,7 +1,7 @@
 //! Domain/origin access policy engine and protected-page (payment / auth / CAPTCHA) classifier.
 //!
 //! Pure, offline, `#![deny(unsafe_code)]`, and `wasm32`-safe. Shared across `bot-browser`,
-//! `gpui_telegram_agent`, `gpui_telegram_desktop`, and `apps/browser-engine`.
+//! `fabushi_agent`, `gpui_telegram_desktop`, and `apps/browser-engine`.
 
 use serde::{Deserialize, Serialize};
 

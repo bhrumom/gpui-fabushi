@@ -1,7 +1,7 @@
 # Fabushi Interactive Plugin, Game & 3D Asset Package Standard (`fabushi.app/v1`)
 
 > **Date**: 2026-12-12  
-> **Status**: Active Normative Specification (Layer 1 `fabushi_harness` & Wire Protocol `gpui_telegram_proto`)  
+> **Status**: Active Normative Specification (Layer 1 `fabushi_harness` & Wire Protocol `fabushi_proto`)  
 > **Scope**: Unified packaging, security, offline 3D vendor runtime, camera-tour takeover bridge, Plugin Market distribution, and direct "刷一刷" live playback across Desktop (macOS / Linux / Windows), Server, CLI, and Bot Co-Creation.
 
 ---
@@ -29,7 +29,7 @@ There are **zero** parallel plugin runtimes, separate game-only stores, or stati
 
 All fields below are **strictly additive** on `FabushiAppManifestV1` (zero `#[serde(deny_unknown_fields)]`) and mirrored identically between:
 - Layer 1 Kernel: `crates/fabushi_harness/src/apps/interactive_spec.rs` (re-exported via `fabushi_harness::apps::*` and `fabushi_harness::apps::manifest::*`)
-- Wire Protocol: `crates/gpui_telegram_proto/src/miniapp_package_contracts.rs` (re-exported via `gpui_telegram_proto::*`)
+- Wire Protocol: `crates/fabushi_proto/src/miniapp_package_contracts.rs` (re-exported via `fabushi_proto::*`)
 
 ### 2.1 Canonical JSON Schema (`manifest.interactive` & `manifest.interactive.tour`)
 
@@ -89,7 +89,7 @@ All fields below are **strictly additive** on `FabushiAppManifestV1` (zero `#[se
 
 ### 2.3 Backwards-Compatible UI & Swipe-Feed Predicates
 
-Both `fabushi_harness::apps::FabushiAppManifestV1` and `gpui_telegram_proto::FabushiAppManifestV1` implement:
+Both `fabushi_harness::apps::FabushiAppManifestV1` and `fabushi_proto::FabushiAppManifestV1` implement:
 
 - **`has_ui(&self) -> bool`**:
   - When `manifest.interactive` is `Some(spec)`: returns `spec.has_ui` (allows explicit opt-out for headless packages).

@@ -32,7 +32,7 @@ COPY vendor ./vendor
 
 ENV CARGO_INCREMENTAL=0
 
-RUN cargo build --release --locked -p gpui_telegram_server --bin gpui_telegram_server \
+RUN cargo build --release --locked -p fabushi_server --bin gpui_telegram_server \
  && cargo build --release --locked -p fabushi_miniapp --features server \
       --bin fabushi_miniapp_server --bin publish_fabushi_miniapp
 

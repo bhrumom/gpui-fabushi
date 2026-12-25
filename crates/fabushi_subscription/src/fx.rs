@@ -2,7 +2,7 @@
 //! unified multi-rail [`CheckoutQuote`] calculation, mid-stream disconnect token estimation,
 //! and upstream cost / gross margin accounting.
 
-use gpui_telegram_proto::{BillingPaymentRail, BillingPlanId, OpenCodeTokenBreakdown};
+use fabushi_proto::{BillingPaymentRail, BillingPlanId, OpenCodeTokenBreakdown};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{

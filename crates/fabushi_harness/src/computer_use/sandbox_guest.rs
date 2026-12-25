@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use chrono::Utc;
-use gpui_telegram_proto::computer_contracts::{HostCapabilitiesDto, SandboxStreamAttachmentDto};
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::computer_contracts::{HostCapabilitiesDto, SandboxStreamAttachmentDto};
+use fabushi_proto::remote_control_contracts::{
     OpenWindowStreamRequest, StreamTargetKind, WindowStreamTicketDto,
 };
 use parking_lot::RwLock;

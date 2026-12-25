@@ -4,7 +4,7 @@
 //! Tolerates common LLM formatting noise (markdown code fences, camelCase vs snake_case keys)
 //! while failing closed on missing required fields, non-finite confidence, or out-of-range scores.
 
-use gpui_telegram_proto::{
+use fabushi_proto::{
     ModerationDimensionScoreDto, ModerationOutcomeStatus, ModerationViolationDto,
 };
 use serde_json::{Map, Value};

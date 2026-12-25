@@ -46,26 +46,26 @@
 - `crates/magpie_gateway/src/subscriptions.rs`：`TokenRefreshError::Http` 格式化改为调用 `format_reqwest_error_chain(.0)`（不改 enum 变体类型）。
 - `crates/magpie_gateway/src/gateway.rs`：上游请求失败改用 `format_reqwest_error_chain(&e)`。
 - `crates/openbot_runtime/src/providers.rs`：传输和读 body 失败改用 `format_reqwest_error_chain(&e)`。
-- `crates/gpui_telegram_desktop/src/app/updater.rs`：`configure_http_builder` 挂载 `magpie_gateway::ipv4_preferred_dns_resolver()`。
+- `crates/fabushi_desktop/src/app/updater.rs`：`configure_http_builder` 挂载 `magpie_gateway::ipv4_preferred_dns_resolver()`。
 
-### 3.3 `crates/gpui_telegram_agent/src/hermes/providers.rs`
+### 3.3 `crates/fabushi_agent/src/hermes/providers.rs`
 - 所有 `reqwest::Error`（ChatCompletions / CodexResponses / Anthropic / Gemini / Vertex 的请求与读 body 错误）改用 `magpie_gateway::format_reqwest_error_chain(&e)`，去除重复拼接的 URL。
 - 在 `ProviderRouter::execute_single_provider` 中，引入带自定义 `reqwest::Client` 的辅助执行方法；当首次尝试返回可恢复的传输层错误（`ProviderError::Transport` 或 OAuth 刷新网络不可达错误）且未向调用方流式输出任何内容时，执行最多 1 次自愈重试：
   1. `self.refresh_http_client()` 刷新 OS 代理缓存与连接池；
   2. 若刷新后仍无系统/环境变量/应用内代理（直连模式），使用 `IpPreference::Ipv6First` 客户端重试一次（覆盖反向网络）；否则使用刚刷新的代理客户端重试一次（覆盖代理刚切换/连接池失效）。
 - 完善 `classify_provider_auth_error_code` 和 `format_provider_unavailable_reason` 对底层网络/TLS 关键词的识别。
 
-### 3.4 `crates/gpui_telegram_desktop/src/views/app_shell/shell_bot_browser.rs`
+### 3.4 `crates/fabushi_desktop/src/views/app_shell/shell_bot_browser.rs`
 - `build_local_fabushi_error_card` 将详情截断上限由 `240` 放宽至 `1000` 字符，保证展开详情时完整展示底层根因与多候选失败链。
 
 ## 4. 验收标准与验证计划
 
 1. **单元测试覆盖（由 GitHub Actions CI 自动执行）**：
    - `magpie_gateway::http_proxy::tests`：验证 `order_socket_addrs` 在双栈 / 纯 IPv4 / 纯 IPv6 / 空列表下的保序重排、`IpPreference` 解析、`redact_url_query_secrets` 脱敏及 `format_reqwest_error_chain` 底层错误链展开。
-   - `gpui_telegram_agent::hermes::providers`：验证底层网络/TLS 关键词（`connection reset by peer`、`broken pipe`、`unexpected eof`、`certificate`、`no route to host`）均分类为 `unreachable`。
-   - `gpui_telegram_desktop`：验证长 provider transport 错误在 240~1000 字符间保留完整底层原因且不破坏既有 Toast/CTA 断言。
+   - `fabushi_agent::hermes::providers`：验证底层网络/TLS 关键词（`connection reset by peer`、`broken pipe`、`unexpected eof`、`certificate`、`no route to host`）均分类为 `unreachable`。
+   - `fabushi_desktop`：验证长 provider transport 错误在 240~1000 字符间保留完整底层原因且不破坏既有 Toast/CTA 断言。
 2. **CI 与 Release 验证**：
-   - 推送 `main` 与 `v2.2.6` 到 `bhrumom`，跟踪 GitHub Actions（`GPUI Telegram Turbo CI` 与 `GPUI Telegram Release Packaging`）全部通过。
+   - 推送 `main` 与 `v2.2.6` 到 `bhrumom`，跟踪 GitHub Actions（`Fabushi Turbo CI` 与 `Fabushi Release Packaging`）全部通过。
 3. **完成后文档更新**：
    - 在本 PRD 中补充实施与 CI 验证过程中遇到的问题、解决过程及最终发布记录。
 
@@ -103,9 +103,9 @@
   - `8efe023e`：`fix(transport,proxy): add macOS native CFNetwork PAC/proxy, login-shell proxy, native roots, multi-route failover & Codex token disk reload for v2.2.6`
   - `3aa4cd0d`：`fix(browser-engine): pass missing TabLifeSpanHandler::new arguments in extensions.rs`（`tag: v2.2.6`）
 - **自动化测试与部署**：
-  - Linux Nextest 核心测试套件全部通过（`460/460`、`51/51`、`6/6`、`70/70`，覆盖 `magpie_gateway`、`gpui_telegram_agent`、`bot-browser`、`openbot_runtime` 等，零新增失败；仅存 1 条 `v2.2.5` 基线已有旧测试 `hermes_desktop_bugfix_tests:1757`）。
+  - Linux Nextest 核心测试套件全部通过（`460/460`、`51/51`、`6/6`、`70/70`，覆盖 `magpie_gateway`、`fabushi_agent`、`bot-browser`、`openbot_runtime` 等，零新增失败；仅存 1 条 `v2.2.5` 基线已有旧测试 `hermes_desktop_bugfix_tests:1757`）。
   - `Deploy Backend Server to Cloud VM`（run `47315914561`）：**成功**。
 - **正式发布 (`v2.2.6`)**：
-  - 流水线 `GPUI Telegram Release Packaging`（run `47317825799`）：**9/9 任务全部成功**（macOS arm64 签名公证 + DMG 校验、Windows x86_64 安装包与便携版、Linux x86_64 归档、三端 OpenCode CEF 156 Browser Engine 与 `browser-engine-index.json`、`Verify Assets & Publish GitHub Release`）。
-  - Release 链接：`https://github.com/bhrumom/gpui-telegram/releases/tag/v2.2.6`（`isDraft: false`，发布于 `2026-12-04T11:52:59Z`，共 21 个构建资产）。
+  - 流水线 `Fabushi Release Packaging`（run `47317825799`）：**9/9 任务全部成功**（macOS arm64 签名公证 + DMG 校验、Windows x86_64 安装包与便携版、Linux x86_64 归档、三端 OpenCode CEF 156 Browser Engine 与 `browser-engine-index.json`、`Verify Assets & Publish GitHub Release`）。
+  - Release 链接：`https://github.com/bhrumom/gpui-fabushi/releases/tag/v2.2.6`（`isDraft: false`，发布于 `2026-12-04T11:52:59Z`，共 21 个构建资产）。
 

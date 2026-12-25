@@ -38,11 +38,11 @@ use fabushi_remote_engine::RemoteEngineError;
 use fabushi_remote_engine::capture::window_stream::WindowStreamHub;
 use fabushi_remote_engine::cua_runtime::{TargetedActionRequest, WindowStateRequest};
 use fabushi_remote_engine::verify_state::VerifyStateRequest;
-use gpui_telegram_proto::computer_contracts::{
+use fabushi_proto::computer_contracts::{
     ActionTarget, AgentCursorPresenceDto, CuaTrajectoryDto, InputDeliveryMode, RichCuaAction,
     StatePredicateDto, TeleportTransferResultDto, TeleportTransferStatus, WindowCaptureMode,
 };
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     ClipboardPayloadDto, OpenWindowStreamRequest, RemoteControlMode, RemoteControllerKind,
     RemoteSessionDto,
 };

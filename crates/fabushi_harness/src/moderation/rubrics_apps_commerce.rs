@@ -8,7 +8,7 @@
 //! - MarketplaceApp (`插件与连接器专用 AI 审核员`)
 //! - AutomationApp (`自动化脚本专用 AI 审核员`)
 
-use gpui_telegram_proto::ModerationContentDomain;
+use fabushi_proto::ModerationContentDomain;
 
 use super::rubrics_core::DomainRubricSpec;
 

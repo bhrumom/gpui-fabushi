@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use gpui_telegram_proto::{
+use fabushi_proto::{
     FABUSHI_MODERATION_BOT_DISPLAY_NAME, FABUSHI_MODERATION_BOT_USER_ID,
     FABUSHI_MODERATION_BOT_USERNAME, MODERATION_RUBRIC_VERSION_V1, ModerationContentDomain,
     OfficialModerationDomainPolicyDto, OfficialModerationModelDescriptorDto,

@@ -71,8 +71,8 @@ pub struct PlatformAppRecord {
 }
 
 impl PlatformAppRecord {
-    pub fn to_dto(&self) -> gpui_telegram_proto::AppInfoDto {
-        gpui_telegram_proto::AppInfoDto {
+    pub fn to_dto(&self) -> fabushi_proto::AppInfoDto {
+        fabushi_proto::AppInfoDto {
             pid: self.pid,
             name: self.name.clone(),
             bundle_id: self.bundle_id.clone(),
@@ -98,8 +98,8 @@ pub struct PlatformWindowRecord {
 }
 
 impl PlatformWindowRecord {
-    pub fn to_dto(&self) -> gpui_telegram_proto::WindowInfoDto {
-        gpui_telegram_proto::WindowInfoDto {
+    pub fn to_dto(&self) -> fabushi_proto::WindowInfoDto {
+        fabushi_proto::WindowInfoDto {
             pid: self.pid,
             window_id: self.window_id,
             title: self.title.clone(),

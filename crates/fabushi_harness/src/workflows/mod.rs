@@ -12,7 +12,7 @@
 //! - SQLite-backed workflow catalog (`WorkflowRegistry`), cross-run KV state, and indexed
 //!   `workflow_runs` checkpoints (`FabushiStateDb`) with startup crash recovery
 //! - Cross-device browser automation routing (`DesktopLocal`, `RemoteDesktop`, `MobileWebView`,
-//!   `HttpDistilled`) with interactive Desktop/Mobile/Telegram `HumanCheckpoint` takeover
+//!   `HttpDistilled`) with interactive Desktop/Mobile/Fabushi `HumanCheckpoint` takeover
 //! - Unified high-level [`FabushiWorkflowService`] facade with reactive [`crate::scheduler::FabushiScheduler`].
 
 pub mod backends;

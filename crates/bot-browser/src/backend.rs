@@ -10475,7 +10475,7 @@ mod native_viewport_tests {
     async fn cef_engine_transport_and_backend_expose_shared_host_and_resize() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let host = Arc::new(CefEngineHost::new(tmp.path()));
-        let tab_id = host.open_tab("https://github.com/bhrumom/gpui-telegram", false, false);
+        let tab_id = host.open_tab("https://github.com/bhrumom/gpui-fabushi", false, false);
 
         let transport = Arc::new(CefEngineCdpTransport::new(Arc::clone(&host), tab_id));
         let (target_host, target_tid) = transport

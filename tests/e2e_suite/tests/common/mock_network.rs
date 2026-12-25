@@ -2,8 +2,8 @@
 
 use chacha20poly1305::aead::Aead;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
-use gpui_telegram_server::db::SqlitePool;
-use gpui_telegram_test_harness::tier4_e2e::E2eSystemDriver;
+use fabushi_server::db::SqlitePool;
+use fabushi_test_harness::tier4_e2e::E2eSystemDriver;
 use hkdf::Hkdf;
 use parking_lot::Mutex;
 use reqwest::Method;
@@ -70,8 +70,8 @@ pub struct OutboxSimulator {
     nonce_counter: AtomicU64,
 }
 
-fn sql_err(e: rusqlite::Error) -> gpui_telegram_core::error::TelegramError {
-    gpui_telegram_core::error::TelegramError::Database(e.to_string())
+fn sql_err(e: rusqlite::Error) -> fabushi_core::error::TelegramError {
+    fabushi_core::error::TelegramError::Database(e.to_string())
 }
 
 impl OutboxSimulator {

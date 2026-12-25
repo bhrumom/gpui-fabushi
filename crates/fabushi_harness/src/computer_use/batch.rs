@@ -11,10 +11,10 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use gpui_telegram_proto::computer_contracts::{
+use fabushi_proto::computer_contracts::{
     ActionTarget, InputDeliveryMode, RichCuaAction, WindowCaptureMode, WindowInfoDto,
 };
-use gpui_telegram_proto::remote_control_contracts::AccessibilityNodeDto;
+use fabushi_proto::remote_control_contracts::AccessibilityNodeDto;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

@@ -12,7 +12,7 @@
 
 use crate::auth::{constant_time_eq_secret, random_bytes};
 use base64::Engine as _;
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     OpenWindowStreamRequest, StreamTargetKind, WindowStreamPolicyDto, WindowStreamTicketDto,
 };
 use hmac::{Hmac, Mac};

@@ -31,7 +31,7 @@ use crate::codec::{
 use crate::error::{EngineResult, RemoteEngineError};
 use crate::input::effective_logical_dimensions;
 use crate::is_headless_test_env;
-use gpui_telegram_proto::remote_control_contracts::{
+use fabushi_proto::remote_control_contracts::{
     DisplayInfoDto, RemoteCursorDto, RemoteSessionTelemetryDto, RemoteStreamFrameDto,
     RemoteStreamSettingsDto,
 };

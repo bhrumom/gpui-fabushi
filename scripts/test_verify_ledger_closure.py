@@ -70,7 +70,7 @@ class TestVerifyLedgerClosure(unittest.TestCase):
 
     def test_runtime_reachability_and_capability_coverage_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            src = os.path.join(tmp, "crates/gpui_telegram_desktop/src")
+            src = os.path.join(tmp, "crates/fabushi_desktop/src")
             os.makedirs(os.path.join(src, "views"), exist_ok=True)
             with open(os.path.join(src, "main.rs"), "w", encoding="utf-8") as f:
                 f.write("mod views;\nfn main() { let _ = views::shell::AppShell; }\n")
@@ -81,8 +81,8 @@ class TestVerifyLedgerClosure(unittest.TestCase):
             with open(os.path.join(src, "views/orphan.rs"), "w", encoding="utf-8") as f:
                 f.write("pub struct Orphan;\n")
 
-            self.assertTrue(vlc.is_target_referenced_in_runtime(tmp, "crates/gpui_telegram_desktop/src/views/shell.rs"))
-            self.assertFalse(vlc.is_target_referenced_in_runtime(tmp, "crates/gpui_telegram_desktop/src/views/orphan.rs"))
+            self.assertTrue(vlc.is_target_referenced_in_runtime(tmp, "crates/fabushi_desktop/src/views/shell.rs"))
+            self.assertFalse(vlc.is_target_referenced_in_runtime(tmp, "crates/fabushi_desktop/src/views/orphan.rs"))
 
             cov_dir = os.path.join(tmp, "docs/verification/fusion-20261108")
             os.makedirs(cov_dir, exist_ok=True)
@@ -99,7 +99,7 @@ class TestVerifyLedgerClosure(unittest.TestCase):
                     "capability_id": "CAP-01",
                     "evidence_stages": {
                         "file_mapped": {"status": "verified", "existing_shards": ["main.json"], "missing_shards": []},
-                        "entrypoint_reachable": {"status": "verified", "verified_entrypoints": ["crates/gpui_telegram_desktop/src/views/orphan.rs"]},
+                        "entrypoint_reachable": {"status": "verified", "verified_entrypoints": ["crates/fabushi_desktop/src/views/orphan.rs"]},
                         "behavior_tested": {"status": "unverified", "verified_runs": []},
                         "ui_evidence_captured": {"status": "unverified", "artifacts": []},
                         "packaged_accepted": {"status": "unverified", "artifacts": []},

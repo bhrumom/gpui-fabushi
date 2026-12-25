@@ -1,6 +1,6 @@
 # FUS-S001: durable authenticated chat create/list/get
 
-Status: implementation authorized; no acceptance claimed. Parent scope remains full Telegram/Fabushi migration.
+Status: implementation authorized; no acceptance claimed. Parent scope remains full Fabushi/Fabushi migration.
 
 ## Current and target behavior
 
@@ -10,7 +10,7 @@ This atomic slice makes creation durable and list/get membership-scoped. Other c
 
 ## Ownership
 
-Worker may edit ONLY `crates/gpui_telegram_server/src/db/mod.rs`, `crates/gpui_telegram_server/src/server.rs` (chat create/list/get handlers and their necessary imports), and new `crates/gpui_telegram_server/tests/fusion_durable_chat_routes.rs`. Preserve existing dirty edits. No changes to auth handlers, other fake routes, schemas, Cargo, shell, ledgers or unrelated tests. Coordinator will review and serialize builds.
+Worker may edit ONLY `crates/fabushi_server/src/db/mod.rs`, `crates/fabushi_server/src/server.rs` (chat create/list/get handlers and their necessary imports), and new `crates/fabushi_server/tests/fusion_durable_chat_routes.rs`. Preserve existing dirty edits. No changes to auth handlers, other fake routes, schemas, Cargo, shell, ledgers or unrelated tests. Coordinator will review and serialize builds.
 
 ## Contract
 

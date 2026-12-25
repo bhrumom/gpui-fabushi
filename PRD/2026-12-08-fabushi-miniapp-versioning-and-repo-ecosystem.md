@@ -2,7 +2,7 @@
 
 - **文档日期**：2026-12-08
 - **目标发布基线**：
-  - 主仓库 `bhrumom/gpui-fabushi`：`v2.21.0` → **`v2.22.0`**（Layer-1 内核 `fabushi_harness::apps`、协议层 `gpui_telegram_proto`、服务端 DB Migration **v61** 与 `/api/v1/fabushi/apps/*` 路由、客户端、CLI、桌面端 Studio UI、移动端 UniFFI 与 Swift/Kotlin SDK）
+  - 主仓库 `bhrumom/gpui-fabushi`：`v2.21.0` → **`v2.22.0`**（Layer-1 内核 `fabushi_harness::apps`、协议层 `fabushi_proto`、服务端 DB Migration **v61** 与 `/api/v1/fabushi/apps/*` 路由、客户端、CLI、桌面端 Studio UI、移动端 UniFFI 与 Swift/Kotlin SDK）
   - 扩展仓库 `fabushi-extension/fabushi-Extension`：`v0.2.0` → **`v0.3.0`**（Chrome MV3 扩展 `MiniAppStudioPanel`、在线文件树/Diff/修订编辑、沙盒热预览、渠道回滚、GitHub 联动、Remix/Fork 与 E2EE 密钥同步）
 - **状态**：架构契约已锁定，与全仓 DTO / Layer-1 / UniFFI / Extension 1:1 对齐
 - **治理依据**：严格遵循根目录 [`AGENTS.md`](../AGENTS.md) 四层单一内核架构、品牌铁律（对外统一 `Fabushi`）与 6 条工程保护红线；承接 [`PRD/2026-12-06-fabushi-installable-miniapp-ecosystem.md`](2026-12-06-fabushi-installable-miniapp-ecosystem.md)、[`PRD/2026-12-06-fabushi-ai-native-miniapp-ecosystem.md`](2026-12-06-fabushi-ai-native-miniapp-ecosystem.md) 与 [`PRD/2026-12-07-fabushi-miniapp-auth-and-payments.md`](2026-12-07-fabushi-miniapp-auth-and-payments.md)
@@ -38,16 +38,16 @@
 ```mermaid
 flowchart TB
     subgraph L3["Layer 3 — 统一多端接入面"]
-        Desktop["gpui_telegram_desktop\n(Studio 版本时间轴 / Diff / 渠道回滚 / GitHub / Remix\n严守 R5 9 个布局常量不变)"]
-        Server["gpui_telegram_server\n(Migration v61: miniapp_repo_store.rs\nroutes/{fapp_repos,fapp_apps,user_vault}.rs)"]
-        CLI["gpui_telegram_cli\n(fabushi app repo|bump|channel|fork|key|publish\n严禁依赖 gpui_telegram_desktop)"]
+        Desktop["fabushi_desktop\n(Studio 版本时间轴 / Diff / 渠道回滚 / GitHub / Remix\n严守 R5 9 个布局常量不变)"]
+        Server["fabushi_server\n(Migration v61: miniapp_repo_store.rs\nroutes/{fapp_repos,fapp_apps,user_vault}.rs)"]
+        CLI["fabushi_cli\n(fabushi app repo|bump|channel|fork|key|publish\n严禁依赖 fabushi_desktop)"]
         Mobile["Mobile Native Host (iOS SwiftUI + Android Compose)\n(sdk/mobile/{uniffi,ios,android} — 零 git / 零 JIT)"]
         Ext["fabushi-Extension v0.3.0 (Chrome MV3)\n(MiniAppStudioPanel.tsx + MiniAppHost.tsx 沙盒热预览\n+ miniapp_preview_bundler.ts + server_api.ts)"]
     end
 
     subgraph L2["Layer 2 — 规范协议与客户端"]
-        Proto["gpui_telegram_proto\n(miniapp_repo_contracts.rs + miniapp_package_contracts.rs\nminiapp_submission_contracts.rs + user_vault.rs)"]
-        Client["gpui_telegram_client\n(MiniApp Repo / Channel / Fork REST 客户端)"]
+        Proto["fabushi_proto\n(miniapp_repo_contracts.rs + miniapp_package_contracts.rs\nminiapp_submission_contracts.rs + user_vault.rs)"]
+        Client["fabushi_client\n(MiniApp Repo / Channel / Fork REST 客户端)"]
     end
 
     subgraph L1["Layer 1 — 唯一内核: crates/fabushi_harness::apps (每文件 <= 800L)"]
@@ -89,8 +89,8 @@ flowchart TB
 |---|---|
 | **红线 1 (`inherited/`)** | 零修改 `inherited/` 下 194 条锁定路径；保留 6 个 workspace crate 依赖与 5 个 crate `use` 引用。 |
 | **红线 2 (3,441 Ledger)** | 严禁删除或改名任何既有导出 `pub` 符号；所有结构体新字段均带 `#[serde(default)]` 与 `skip_serializing_if` 向后兼容。 |
-| **红线 3 (Gate 6.7)** | 不触碰 `acp/tasks/mcp/computer/talk` 真实包装与 `gpui_telegram_desktop` / `dist/GPUI Telegram.app` 发布锚点。 |
-| **红线 4 (R1–R6 & H1–H7)** | `crates/fabushi_harness/src/apps/*.rs` 每文件严格 **≤ 800 行**（`mobile_ffi.rs` 逼近上限时通过 `#[path = "mobile_ffi_authoring.rs"] mod authoring;` 拆分）；全仓零 `#![allow(dead_code)]`/`#![allow(unused)]`；CLI 零依赖 `gpui_telegram_desktop`（H5）；严禁 `InMemoryKeyringProvider` 生产退化（H3）；保留 `server.rs` 支付鉴权（R3）与桌面 9 个布局 `pub const`（R5）；`user_vault.rs` 中的 `DEVICE_SYNC_CODE_DOMAIN_V1` 字节串严禁修改。 |
+| **红线 3 (Gate 6.7)** | 不触碰 `acp/tasks/mcp/computer/talk` 真实包装与 `fabushi_desktop` / `dist/Fabushi.app` 发布锚点。 |
+| **红线 4 (R1–R6 & H1–H7)** | `crates/fabushi_harness/src/apps/*.rs` 每文件严格 **≤ 800 行**（`mobile_ffi.rs` 逼近上限时通过 `#[path = "mobile_ffi_authoring.rs"] mod authoring;` 拆分）；全仓零 `#![allow(dead_code)]`/`#![allow(unused)]`；CLI 零依赖 `fabushi_desktop`（H5）；严禁 `InMemoryKeyringProvider` 生产退化（H3）；保留 `server.rs` 支付鉴权（R3）与桌面 9 个布局 `pub const`（R5）；`user_vault.rs` 中的 `DEVICE_SYNC_CODE_DOMAIN_V1` 字节串严禁修改。 |
 | **红线 5 (`TEST_*.md`)** | `TEST_INFRA.md` 与 `TEST_READY.md` 严格 append-only。 |
 | **红线 6 (`browser-policy`)** | 严禁修改 `crates/browser-policy/Cargo.toml` 或引入 `{ workspace = true }`。 |
 
@@ -118,7 +118,7 @@ flowchart TB
 
 ### 3.3 服务端数据库 Schema：Migration **v61**（`MIGRATION_V61_MINIAPP_REPOS_AND_CHANNELS`）
 
-当前最新迁移为 `v60`（`crates/gpui_telegram_server/src/db/migrations.rs`），本次新增增量迁移 **`v61`**（位于 `crates/gpui_telegram_server/src/db/miniapp_repo_store.rs`），全量使用 SQLite `STRICT` 表：
+当前最新迁移为 `v60`（`crates/fabushi_server/src/db/migrations.rs`），本次新增增量迁移 **`v61`**（位于 `crates/fabushi_server/src/db/miniapp_repo_store.rs`），全量使用 SQLite `STRICT` 表：
 
 ```sql
 -- 1. 小程序源码仓库元数据、GitHub 绑定与 Remix 血统表
@@ -194,7 +194,7 @@ CREATE INDEX IF NOT EXISTS idx_miniapp_channel_pointers_app
 
 ## 4. 锁定 Wire API 契约（`/api/v1/fabushi/apps/*`）
 
-所有新增 DTO 统一定义于 `crates/gpui_telegram_proto/src/miniapp_repo_contracts.rs`（以及对 `miniapp_package_contracts.rs`、`miniapp_submission_contracts.rs` 的严格向后兼容增量字段），全部使用 `#[serde(rename_all = "camelCase")]`。写接口与私有源码读取强制 `AuthBearer` 鉴权（严禁 `UserId(10001)` 回退）且校验 `owner_user_id == auth.user_id || is_admin`。
+所有新增 DTO 统一定义于 `crates/fabushi_proto/src/miniapp_repo_contracts.rs`（以及对 `miniapp_package_contracts.rs`、`miniapp_submission_contracts.rs` 的严格向后兼容增量字段），全部使用 `#[serde(rename_all = "camelCase")]`。写接口与私有源码读取强制 `AuthBearer` 鉴权（严禁 `UserId(10001)` 回退）且校验 `owner_user_id == auth.user_id || is_admin`。
 
 ### 4.1 Repo、修订树、渠道、GitHub 与 Remix 端点表
 
@@ -263,7 +263,7 @@ CREATE INDEX IF NOT EXISTS idx_miniapp_channel_pointers_app
 ### 5.4 E2EE 开发者 Ed25519 签名密钥同步（复用 `UserVault`，零服务端明文，Fail-Closed）
 
 1. **零新造加密协议，复用既有 `UserVault`**：
-   - 在 `crates/fabushi_harness/src/apps/repo_vault.rs` 与 `crates/gpui_telegram_proto/src/user_vault.rs` 锁定统一 Vault 分类与键名：
+   - 在 `crates/fabushi_harness/src/apps/repo_vault.rs` 与 `crates/fabushi_proto/src/user_vault.rs` 锁定统一 Vault 分类与键名：
      - `USER_VAULT_DEVELOPER_KEY_CATEGORY = "developer_keys"`（在服务端 `routes/user_vault.rs::validate_category` 白名单放行）
      - `USER_VAULT_DEVELOPER_KEY_NAME = "fabushi_miniapp_ed25519_v1"`
    - 严禁修改 `DEVICE_SYNC_CODE_DOMAIN_V1` 与既有 Split-Key V2 / Device Trust Ring X25519 协议。
@@ -303,7 +303,7 @@ CREATE INDEX IF NOT EXISTS idx_miniapp_channel_pointers_app
 
 ### 6.2 GitHub Actions 自动发布（`fabushi app publish`）
 
-- **CLI 扩展子命令（`crates/gpui_telegram_cli`，严守 H5 零 Desktop 依赖）**：
+- **CLI 扩展子命令（`crates/fabushi_cli`，严守 H5 零 Desktop 依赖）**：
   - `fabushi app repo <init|status|log|diff|commit|push|pull|revert>`
   - `fabushi app bump <patch|minor|major> [--notes "..."]`
   - `fabushi app channel <list|set|rollback> <app_id> --channel stable|beta --version <semver>`
@@ -366,7 +366,7 @@ CREATE INDEX IF NOT EXISTS idx_miniapp_channel_pointers_app
 
 | 验证域 | 必过用例 |
 |---|---|
-| **Proto 与序列化** | `gpui_telegram_proto` 全部新增 DTO `camelCase` 双向往返测试，以及旧版 `AppStoreListingSpec` / `AppCatalogItemDto` / `SubmitStoreAppRequest` JSON 缺省新字段 100% 兼容反序列化。 |
+| **Proto 与序列化** | `fabushi_proto` 全部新增 DTO `camelCase` 双向往返测试，以及旧版 `AppStoreListingSpec` / `AppCatalogItemDto` / `SubmitStoreAppRequest` JSON 缺省新字段 100% 兼容反序列化。 |
 | **打包排除与安全阻断** | 含 `.git/config`、`.DS_Store`、`node_modules/`、`target/`、`__pycache__/` 的目录经 `FappPackageBuilder::add_directory` 自动剥离；手工塞入 `.git/` 或敏感密钥的恶意 `.fapp` 在验证与预检阶段必被 Fail-Closed 拦截。 |
 | **云端修订树与并发锁** | Migration **v61** 幂等执行 → 创建仓库与连续提交（Blob 去重命中）→ 过期 `expectedParentRevId` 必返 `409 Conflict` → `/repo/diff` 输出精准 Unified Diff 与 `requiresPermissionApproval` → `/repo/revert` 非破坏性生成新 `head` → `/repo/preview.fapp` 返回可验证 `localDev` 包。 |
 | **本地真 Git 联动** | `init_miniapp_git_repo` → `create_git_checkpoint` → `revert_git_to_checkpoint`（保留历史）→ `tag_git_release` → `unpack_tree_to_workspace` 路径越界被 `verify_within_root` 阻断；无 `git` 环境优雅降级。 |

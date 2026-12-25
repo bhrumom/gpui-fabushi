@@ -48,7 +48,7 @@ def resolve_server_binary() -> Path:
     target_bin = REPO_ROOT / "target" / "debug" / "gpui_telegram_server"
     if not target_bin.exists():
         subprocess.run(
-            ["cargo", "build", "-p", "gpui_telegram_server", "--bin", "gpui_telegram_server"],
+            ["cargo", "build", "-p", "fabushi_server", "--bin", "gpui_telegram_server"],
             cwd=str(REPO_ROOT),
             check=True,
         )

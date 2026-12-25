@@ -8,19 +8,19 @@ members = [
     "crates/bsky_appview",
     "crates/bsky_feedgen",
     "crates/bsky_ozone",
-    "crates/gpui_telegram_core",
-    "crates/gpui_telegram_proto",
-    "crates/gpui_telegram_community",
-    "crates/gpui_telegram_media",
-    "crates/gpui_telegram_webrtc",
-    "crates/gpui_telegram_agent",
-    "crates/gpui_telegram_server",
-    "crates/gpui_telegram_client",
-    "crates/gpui_telegram_desktop",
-    "crates/gpui_telegram_cli",
+    "crates/fabushi_core",
+    "crates/fabushi_proto",
+    "crates/fabushi_community",
+    "crates/fabushi_media",
+    "crates/fabushi_webrtc",
+    "crates/fabushi_agent",
+    "crates/fabushi_server",
+    "crates/fabushi_client",
+    "crates/fabushi_desktop",
+    "crates/fabushi_cli",
     "crates/fabushi_app",
     "crates/fabushi_cli_shim",
-    "crates/gpui_telegram_test_harness",
+    "crates/fabushi_test_harness",
     "crates/fabushi_remote_engine",
     "crates/fabushi_remote_daemon",
     "crates/fabushi_miniapp",
@@ -52,7 +52,7 @@ exclude = [
 version = "3.0.0-beta.4"
 edition = "2024"
 license = "Apache-2.0"
-authors = ["Teamwork GPUI Telegram Contributors"]
+authors = ["Fabushi Contributors"]
 rust-version = "1.85"
 
 [workspace.dependencies]
@@ -63,17 +63,17 @@ atproto_relay = { path = "crates/atproto_relay" }
 bsky_appview = { path = "crates/bsky_appview" }
 bsky_feedgen = { path = "crates/bsky_feedgen" }
 bsky_ozone = { path = "crates/bsky_ozone" }
-gpui_telegram_core = { path = "crates/gpui_telegram_core" }
-gpui_telegram_proto = { path = "crates/gpui_telegram_proto" }
-gpui_telegram_community = { path = "crates/gpui_telegram_community" }
-gpui_telegram_media = { path = "crates/gpui_telegram_media" }
-gpui_telegram_webrtc = { path = "crates/gpui_telegram_webrtc" }
-gpui_telegram_agent = { path = "crates/gpui_telegram_agent" }
-gpui_telegram_server = { path = "crates/gpui_telegram_server" }
-gpui_telegram_client = { path = "crates/gpui_telegram_client" }
-gpui_telegram_desktop = { path = "crates/gpui_telegram_desktop" }
-gpui_telegram_cli = { path = "crates/gpui_telegram_cli" }
-gpui_telegram_test_harness = { path = "crates/gpui_telegram_test_harness" }
+fabushi_core = { path = "crates/fabushi_core" }
+fabushi_proto = { path = "crates/fabushi_proto" }
+fabushi_community = { path = "crates/fabushi_community" }
+fabushi_media = { path = "crates/fabushi_media" }
+fabushi_webrtc = { path = "crates/fabushi_webrtc" }
+fabushi_agent = { path = "crates/fabushi_agent" }
+fabushi_server = { path = "crates/fabushi_server" }
+fabushi_client = { path = "crates/fabushi_client" }
+fabushi_desktop = { path = "crates/fabushi_desktop" }
+fabushi_cli = { path = "crates/fabushi_cli" }
+fabushi_test_harness = { path = "crates/fabushi_test_harness" }
 fabushi_remote_engine = { path = "crates/fabushi_remote_engine" }
 fabushi_remote_daemon = { path = "crates/fabushi_remote_daemon" }
 fabushi_miniapp = { path = "crates/fabushi_miniapp" }
@@ -186,7 +186,7 @@ incremental = false
 opt-level = 2
 codegen-units = 16
 
-[profile.release.package.gpui_telegram_desktop]
+[profile.release.package.fabushi_desktop]
 opt-level = 1
 codegen-units = 64
 

@@ -1,4 +1,4 @@
-use gpui_telegram_proto::{GoAllowanceWindow, GoAllowanceWindows};
+use fabushi_proto::{GoAllowanceWindow, GoAllowanceWindows};
 
 use crate::budgets::month_window_bounds_utc;
 use crate::std_codec::{format_rfc3339_utc_ms, iso_week_bounds_ms};

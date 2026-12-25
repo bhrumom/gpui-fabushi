@@ -5,10 +5,10 @@
 - **Scope**:
   - Offline Scene-Graph Compiler & Compiled 14-World Fleet: `scripts/compile_fworld.mjs`, `scripts/compile_fworld_fleet.py`, `assets/market_worlds/{*.fworld,manifest.json}`
   - Layer-1 Canonical Runtime (`#![forbid(unsafe_code)]`): `crates/fabushi_harness/{Cargo.toml,src/lib.rs,src/fworld/{mod,format,pod,codec,encoder,camera_spline,rig,light_grid,store,tests}.rs}`
-  - Layer-3 Native Metal 3 + Cross-Platform Stage Engine: `crates/gpui_telegram_desktop/{build.rs,native/macos_fworld_engine.m,src/views/{mod.rs,fworld_stage/{mod,ffi,camera,cpu_raster,stage_engine}.rs},tests/fworld_engine_tests.rs}`
-  - Layer-3 Swipe Feed Routing, Streaming & Cache Hardening: `crates/gpui_telegram_desktop/src/views/{scenes/{state,workspace,render_stage}.rs,app_shell/shell_scenes.rs}`, `crates/gpui_telegram_desktop/tests/fabushi_scenes_desktop_tests.rs`
-  - Layer-3 Cloud Delivery & Deployment: `crates/gpui_telegram_server/src/{routes/fabushi_scenes.rs,server.rs}`, `.github/workflows/deploy-backend.yml`
-  - Release Packaging & Metadata: `Cargo.toml`, `Cargo.lock`, `scripts/macos/{FabushiInstaller.swift,generate_dmg_background.py}`, `scripts/windows/FabushiSetup.iss`, `crates/gpui_telegram_desktop/assets/whats_new_releases.json`
+  - Layer-3 Native Metal 3 + Cross-Platform Stage Engine: `crates/fabushi_desktop/{build.rs,native/macos_fworld_engine.m,src/views/{mod.rs,fworld_stage/{mod,ffi,camera,cpu_raster,stage_engine}.rs},tests/fworld_engine_tests.rs}`
+  - Layer-3 Swipe Feed Routing, Streaming & Cache Hardening: `crates/fabushi_desktop/src/views/{scenes/{state,workspace,render_stage}.rs,app_shell/shell_scenes.rs}`, `crates/fabushi_desktop/tests/fabushi_scenes_desktop_tests.rs`
+  - Layer-3 Cloud Delivery & Deployment: `crates/fabushi_server/src/{routes/fabushi_scenes.rs,server.rs}`, `.github/workflows/deploy-backend.yml`
+  - Release Packaging & Metadata: `Cargo.toml`, `Cargo.lock`, `scripts/macos/{FabushiInstaller.swift,generate_dmg_background.py}`, `scripts/windows/FabushiSetup.iss`, `crates/fabushi_desktop/assets/whats_new_releases.json`
 
 ---
 
@@ -64,5 +64,5 @@
 - **`.fworld` v2 Fleet Verification**: `python3 scripts/compile_fworld_fleet.py --verify-only` (`14/14` real compiled bundles PASS zstd + `FBWLD002` header + outer/inner SHA-256 + 64B alignment + visual richness checks; `59.86 MiB` total).
 - **Visual Render Verification**: `960x540` real-world PNG snapshots verified across `world-slices-xxl.fworld` (`t=0s` Shinkansen + viaduct + marine whale, train-ride chase cam, `t=12s` 8-continent vista with zero neon stripes) and `world-slices-xl-gemini.fworld` (`t=0s` crisp sunlit sky over Mt. Fuji, Giza pyramids, Red Rock Canyon, Uluru, Sydney Harbour Bridge, Alps).
 - **macOS arm64 ObjC ARC / Metal 3 / C-ABI Audit**: `clang -x c -DFABUSHI_FWORLD_C_ABI_ONLY -fsyntax-only -std=c11 -Wall -Wextra -Werror` PASS (`0` warnings, `0` ARC `alloc*`/`new*`/`copy*`/`mutableCopy*` collisions across all `native/*.m`, `0` `MetalFX` hard-links, `4/4` universal `dispatchThreadgroups:`).
-- **Cargo Test Suites**: `fabushi_harness --lib fworld` (`8/8` PASS), `gpui_telegram_desktop --test fabushi_scenes_desktop_tests` (`24/24` PASS), `--test fworld_engine_tests` (`5/5` PASS), `--test openbot_ui_fusion_tests` (`5/5` PASS), `gpui_telegram_server --test fabushi_scenes_routes_tests` (`1/1` PASS), `cargo check --offline --locked -p gpui_telegram_desktop --all-targets` PASS.
+- **Cargo Test Suites**: `fabushi_harness --lib fworld` (`8/8` PASS), `fabushi_desktop --test fabushi_scenes_desktop_tests` (`24/24` PASS), `--test fworld_engine_tests` (`5/5` PASS), `--test openbot_ui_fusion_tests` (`5/5` PASS), `fabushi_server --test fabushi_scenes_routes_tests` (`1/1` PASS), `cargo check --offline --locked -p fabushi_desktop --all-targets` PASS.
 - **Mandatory Guardrails**: `clean_build_garbage.py` CLEAN; `check_opencode_guardrails.py` (`6/6` PASS); `check_fabushi_harness_guardrails.py` (`7/7` PASS); `verify_ledger_closure.py --ci-without-upstream --skip-cargo` (Gates `1–6.6` + `CAP-01..05` PASS); `TEST_INFRA.md` & `TEST_READY.md` strictly append-only (`0` deletions).

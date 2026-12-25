@@ -23,7 +23,7 @@ use fabushi_subscription::payments::wechat::{
     wechat_decrypt_aead_aes_256_gcm, wechat_encrypt_aead_aes_256_gcm, wechat_sign_rsa_sha256,
     wechat_verify_rsa_sha256,
 };
-use gpui_telegram_proto::{
+use fabushi_proto::{
     BillingPlanId, BillingSource, GoAllowanceWindow, OpenCodeTokenBreakdown, OpenCodeUsageDetail,
     UsageCostEnvelope, UsageWorkspaceInfo,
 };

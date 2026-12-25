@@ -4,15 +4,15 @@
 - **Slice ID**: `FUS-S003`
 - **Status**: In Progress (Implementation & Route Integration Tests)
 - **Depends On**: `FUS-S001` (Durable Chat Routes), `FUS-S002` (Atomic Message/PTS/Dedup Commit in `MessagePipeline`), `FUS-R002` (Durable Storage Startup & Auth Persistence)
-- **Upstream Reference**: Telegram Desktop (`f985723b552b30fe1c17d377d57f44e61a15a8c4`)
-  - *Conceptual Upstream Surfaces*: `Telegram/SourceFiles/api/api_sending.cpp`, `Telegram/SourceFiles/data/data_histories.cpp`, `Telegram/SourceFiles/data/data_session.cpp`, `Telegram/SourceFiles/history/history.cpp`
-  - *Parity Evidence Status*: Direct file read of external path `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Telegram/SourceFiles/api/api_sending.cpp` was denied by the workspace tool permission boundary and was not retried per governance rules. Direct upstream C++ parity verification for this slice therefore remains pending coordinator review; this specification and implementation derive all invariants from permitted repository sources (`FUS-S001`, `FUS-S002`, `MessagePipeline`, `PtsEngine`, `ServerDatabase`, and `gpui_telegram_proto`).
+- **Upstream Reference**: Fabushi Desktop (`f985723b552b30fe1c17d377d57f44e61a15a8c4`)
+  - *Conceptual Upstream Surfaces*: `Fabushi/SourceFiles/api/api_sending.cpp`, `Fabushi/SourceFiles/data/data_histories.cpp`, `Fabushi/SourceFiles/data/data_session.cpp`, `Fabushi/SourceFiles/history/history.cpp`
+  - *Parity Evidence Status*: Direct file read of external path `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Fabushi/SourceFiles/api/api_sending.cpp` was denied by the workspace tool permission boundary and was not retried per governance rules. Direct upstream C++ parity verification for this slice therefore remains pending coordinator review; this specification and implementation derive all invariants from permitted repository sources (`FUS-S001`, `FUS-S002`, `MessagePipeline`, `PtsEngine`, `ServerDatabase`, and `fabushi_proto`).
 
 ---
 
 ## 1. Problem Statement & Current Fabricated Behavior
 
-In `crates/gpui_telegram_server/src/server.rs` (`lines 1483-1510`):
+In `crates/fabushi_server/src/server.rs` (`lines 1483-1510`):
 
 1. `POST /api/v1/messages/send` (`messages_send`):
    - Allocates a process-local volatile counter via `state.gateway_hub.next_pts()` and fabricates `"message_id": Utc::now().timestamp_millis()`.
@@ -30,9 +30,9 @@ In `crates/gpui_telegram_server/src/server.rs` (`lines 1483-1510`):
 Per `docs/verification/fusion-20261108/tasks.md` (`FUS-S003`), edits in this slice are strictly restricted to:
 
 1. `docs/specs/fusion-http-durable-messaging-20261108.md` (this specification)
-2. `crates/gpui_telegram_server/src/db/mod.rs` (only new read/history helper on `ServerDatabase`)
-3. `crates/gpui_telegram_server/src/server.rs` (only `messages_send`, `messages_history`, and narrowly necessary request/response/pipeline helpers; preserving `FUS-S001` chat route changes and `FUS-R002` startup changes)
-4. `crates/gpui_telegram_server/tests/fusion_http_durable_messaging.rs` (focused route-level integration tests)
+2. `crates/fabushi_server/src/db/mod.rs` (only new read/history helper on `ServerDatabase`)
+3. `crates/fabushi_server/src/server.rs` (only `messages_send`, `messages_history`, and narrowly necessary request/response/pipeline helpers; preserving `FUS-S001` chat route changes and `FUS-R002` startup changes)
+4. `crates/fabushi_server/tests/fusion_http_durable_messaging.rs` (focused route-level integration tests)
 
 Out of scope (untouched): `pipeline.rs`, `pts_engine.rs`, other HTTP handlers (`messages_edit`, `messages_delete`, `messages_reaction`, `sync_get_state`, `sync_get_difference`), WebSocket gateway fanout (`FUS-S004`), client networking (`FUS-S005`), and desktop UI views (`FUS-S006`).
 
@@ -42,7 +42,7 @@ Out of scope (untouched): `pipeline.rs`, `pts_engine.rs`, other HTTP handlers (`
 
 ### 3.1 Single Commit Owner (`MessagePipeline`)
 
-- `MessagePipeline::process_incoming_message` (`crates/gpui_telegram_server/src/messaging/pipeline.rs`) is the **sole commit owner** for message ID allocation, per-chat PTS allocation, `pts_updates` journal append, `messages` insertion, `chats` summary metadata update (`pts`, `last_message_id`, `last_message_date_ms`, `updated_at_ms`), `forum_topics` summary update, and `(sender_id, client_nonce)` deduplication (`message_dedup` + Tier-1 LRU cache).
+- `MessagePipeline::process_incoming_message` (`crates/fabushi_server/src/messaging/pipeline.rs`) is the **sole commit owner** for message ID allocation, per-chat PTS allocation, `pts_updates` journal append, `messages` insertion, `chats` summary metadata update (`pts`, `last_message_id`, `last_message_date_ms`, `updated_at_ms`), `forum_topics` summary update, and `(sender_id, client_nonce)` deduplication (`message_dedup` + Tier-1 LRU cache).
 - `messages_send` MUST NOT call `state.gateway_hub.next_pts()`, `state.db.save_message()`, or `Utc::now().timestamp_millis()` to fabricate message IDs or PTS values.
 - To preserve `AppState` struct layout and constructors from `FUS-R002`, `server.rs` maintains a narrow helper `pipeline_for_state(state: &AppState) -> crate::messaging::MessagePipeline` keyed by the `Arc<ServerDatabase>` pointer (`Weak<ServerDatabase>` verification). This guarantees that all HTTP requests against the same `AppState`/`ServerDatabase` instance share the same `MessagePipeline` (preserving Tier-1 `MessageNonceDedup` and `PtsEngine` striped locks), while a server restart that opens a new `ServerDatabase` instance gets a fresh `MessagePipeline` backed by durable SQLite state.
 
@@ -82,7 +82,7 @@ Before committing a message or reading history for `chat_id`:
 - Calls `pipeline.process_incoming_message(item)`:
   - **Fresh commit (`pts_count == 1`)**: returns `200 OK` with committed `message_id`, `pts`, `pts_count: 1`, `duplicate: false`, `sender_id: auth.user_id.raw()`, `chat_id`, `date` / `date_ms`, `text`, `content`, `reply_to`, `topic_id`, `client_nonce`, and `"status": "sent"`.
   - **Idempotent retry (`pts_count == 0`, same `(sender_id, client_nonce)` and identical semantic intent)**: returns `200 OK` with the original committed `message_id`, `pts`, `pts_count: 0`, `duplicate: true`, original `date` / `date_ms`, and `"status": "sent"`, without allocating a new message ID or advancing PTS.
-  - **Conflicting nonce reuse (same `(sender_id, client_nonce)` with different `chat_id`, `topic_id`, `content`, `reply_to`, or `forward_info`)**: `MessagePipeline` returns `TelegramError::Validation("Conflicting ...")`, which `messages_send` maps to `409 Conflict` (`{"error": "nonce_conflict", ...}`).
+  - **Conflicting nonce reuse (same `(sender_id, client_nonce)` with different `chat_id`, `topic_id`, `content`, `reply_to`, or `forward_info`)**: `MessagePipeline` returns `FabushiError::Validation("Conflicting ...")`, which `messages_send` maps to `409 Conflict` (`{"error": "nonce_conflict", ...}`).
   - **Storage failure**: logs internally and returns `500 Internal Server Error` with a sanitized JSON error body (`{"error": "database_error", "message": "Internal database error"}`), never leaking SQL or trigger details.
 
 ### 3.4 `GET /api/v1/messages/history` Contract
@@ -113,7 +113,7 @@ Before committing a message or reading history for `chat_id`:
 
 ---
 
-## 4. Verification Plan (`crates/gpui_telegram_server/tests/fusion_http_durable_messaging.rs`)
+## 4. Verification Plan (`crates/fabushi_server/tests/fusion_http_durable_messaging.rs`)
 
 1. `test_auth_bearer_required_for_messaging_routes`: missing/invalid token rejected with `401 Unauthorized` on both `/api/v1/messages/send` and `/api/v1/messages/history`.
 2. `test_member_send_and_history_roundtrip_with_chat_metadata_update`: creator and added member send messages; verify monotonic `message_id` and `pts`, exact history payloads, per-caller `is_outgoing`, and updated `last_message_id` / `last_message_date_ms` on `/api/v1/chats` and `/api/v1/chats/{id}`.

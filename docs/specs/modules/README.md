@@ -1,17 +1,17 @@
 # Module Specification & Design Documents
 
-This directory contains the detailed C++ upstream reading, state machine mapping, and GPUI/Rust design documents for each of the 13 sequential Telegram reconstruction modules per **Mandate #15 (Module-by-Module Closed Loop)**.
+This directory contains the detailed C++ upstream reading, state machine mapping, and GPUI/Rust design documents for each of the 13 sequential Fabushi reconstruction modules per **Mandate #15 (Module-by-Module Closed Loop)**.
 
 ## 4-Step Mandatory Module Lifecycle
 
 For each module $k$:
 1. **Step A — Deep C++ Source Reading & Design Doc (`源码对照阅读与理解落地`)**:
-   - Read the real upstream C++ `.h`/`.cpp`/`.style` files in `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Telegram/SourceFiles/<subsystem>/`.
+   - Read the real upstream C++ `.h`/`.cpp`/`.style` files in `/Users/bhrum/.gemini/antigravity/scratch/tdesktop/Fabushi/SourceFiles/<subsystem>/`.
    - Author `module_<nn>_<name>.md` recording upstream class/struct definitions, state transitions, algorithms, `.style` metrics, and ledger mappings.
 2. **Step B — Genuine Rust + GPUI Implementation (`真实代码实现`)**:
    - Replace all script-generated boilerplate `{ id, label, value }` patterns with genuine Rust domain and GPUI view implementations faithful to upstream C++.
 3. **Step C — Test Build Packaging (`编译发布测试版`)**:
-   - Compile binaries (`cargo build --bin gpui_telegram_desktop --bin gpui_telegram_server`), clean build garbage (`clean_build_garbage.py`), and run unit/integration tests.
+   - Compile binaries (`cargo build --bin fabushi_desktop --bin fabushi_server`), clean build garbage (`clean_build_garbage.py`), and run unit/integration tests.
 4. **Step D — Module Acceptance Gate (`单模块独立验收`)**:
    - Enforce 0 boilerplate files matching Patterns A/B/C/D in module. Pass Gate 6.2 before marking module `ACCEPTED` in `MODULE_BY_MODULE_ROADMAP.md`.
 

@@ -12,9 +12,9 @@ gpui_telegram_media = { workspace = true }
 bot-browser = { workspace = true }
 browser-policy = { workspace = true }
 fabushi_harness = { workspace = true }
-mahayana-host-runtime = { path = "../../inherited/host" }
-mahayana-node-agent-coordinator = { path = "../../inherited/node-agent-coordinator" }
-fabushi-messaging-core = { path = "../../inherited/mahayana-messaging" }
+mahayana-host-runtime = { path = "../../crates/fabushi_host_runtime" }
+mahayana-node-agent-coordinator = { path = "../../crates/fabushi_node_coordinator" }
+fabushi-messaging-core = { path = "../../crates/fabushi_messaging_core" }
 mahayana-host-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

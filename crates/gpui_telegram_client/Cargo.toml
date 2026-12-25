@@ -41,8 +41,8 @@ aes = "0.8"
 pbkdf2 = "0.12"
 libc = "0.2"
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
-fabushi-messaging-core = { path = "../../inherited/mahayana-messaging" }
-mahayana-node-agent-coordinator = { path = "../../inherited/node-agent-coordinator" }
+fabushi-messaging-core = { path = "../../crates/fabushi_messaging_core" }
+mahayana-node-agent-coordinator = { path = "../../crates/fabushi_node_coordinator" }
 
 [dev-dependencies]
 axum = { workspace = true }

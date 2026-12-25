@@ -12,3 +12,4 @@ pub mod point_and_chat;
 pub(crate) mod std_util;
 pub mod theme;
 pub mod ui_probe;
+pub mod simple_ux;

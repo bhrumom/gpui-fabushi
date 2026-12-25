@@ -203,29 +203,33 @@ pub fn openbot_provider_accounts_dir() -> Option<PathBuf> {
     if let Some(custom) = std::env::var_os("GPUI_OPENBOT_ACCOUNTS_DIR").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(custom));
     }
+    let is_beta = gpui_telegram_client::ClientConfig::is_prerelease_build();
     resolve_local_home_dir().map(|h| {
         #[cfg(target_os = "macos")]
         {
+            let dir_name = if is_beta { "gpui-telegram-beta" } else { "gpui-telegram" };
             h.join("Library")
                 .join("Application Support")
-                .join("gpui-telegram")
+                .join(dir_name)
                 .join("openbot")
                 .join("provider-accounts")
         }
         #[cfg(target_os = "windows")]
         {
+            let dir_name = if is_beta { "gpui-telegram-beta" } else { "gpui-telegram" };
             std::env::var_os("APPDATA")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| h.join("AppData").join("Roaming"))
-                .join("gpui-telegram")
+                .join(dir_name)
                 .join("openbot")
                 .join("provider-accounts")
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
+            let dir_name = if is_beta { "gpui_telegram_beta" } else { "gpui_telegram" };
             h.join(".config")
-                .join("gpui_telegram")
+                .join(dir_name)
                 .join("openbot")
                 .join("provider-accounts")
         }

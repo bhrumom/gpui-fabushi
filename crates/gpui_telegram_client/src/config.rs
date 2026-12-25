@@ -280,23 +280,52 @@ impl ClientConfig {
             })
     }
 
-    fn resolve_app_dir(config_dir: Option<&str>, home: Option<&str>) -> PathBuf {
+    /// Returns `true` when `version` carries a SemVer prerelease suffix (e.g. `3.0.0-beta.4`).
+    pub fn is_prerelease_version(version: &str) -> bool {
+        version.trim().contains('-')
+    }
+
+    /// Returns `true` when the compiled crate version is a prerelease/beta build.
+    pub fn is_prerelease_build() -> bool {
+        Self::is_prerelease_version(env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Resolves base application configuration directory for the specified release channel.
+    /// Stable uses `.config/gpui_telegram`; prerelease/beta uses `.config/gpui_telegram_beta`
+    /// so Stable and Beta desktop apps can run side-by-side without sharing or corrupting state.
+    pub fn resolve_app_dir_for_channel(
+        config_dir: Option<&str>,
+        home: Option<&str>,
+        is_prerelease: bool,
+    ) -> PathBuf {
         if let Some(dir) = config_dir.map(str::trim).filter(|s| !s.is_empty()) {
             return PathBuf::from(dir);
         }
+        let leaf = if is_prerelease {
+            "gpui_telegram_beta"
+        } else {
+            "gpui_telegram"
+        };
         if let Some(home_dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
-            return PathBuf::from(home_dir)
-                .join(".config")
-                .join("gpui_telegram");
+            return PathBuf::from(home_dir).join(".config").join(leaf);
         }
-        PathBuf::from(".config").join("gpui_telegram")
+        PathBuf::from(".config").join(leaf)
     }
 
-    /// Returns base application configuration directory (`GPUI_TELEGRAM_CONFIG_DIR`, `$HOME/.config/gpui_telegram`, or `%USERPROFILE%/.config/gpui_telegram`).
+    fn resolve_app_dir(config_dir: Option<&str>, home: Option<&str>) -> PathBuf {
+        Self::resolve_app_dir_for_channel(config_dir, home, false)
+    }
+
+    /// Returns base application configuration directory (`GPUI_TELEGRAM_CONFIG_DIR`,
+    /// `$HOME/.config/gpui_telegram` for Stable, or `$HOME/.config/gpui_telegram_beta` for Beta).
     pub fn get_app_dir() -> PathBuf {
         let config_dir = env::var("GPUI_TELEGRAM_CONFIG_DIR").ok();
         let home = Self::resolve_home_dir();
-        Self::resolve_app_dir(config_dir.as_deref(), home.as_deref())
+        Self::resolve_app_dir_for_channel(
+            config_dir.as_deref(),
+            home.as_deref(),
+            Self::is_prerelease_build(),
+        )
     }
 
     /// Returns path to user configuration file (~/.config/gpui_telegram/config.json).
@@ -701,5 +730,31 @@ mod tests {
         let cfg = ClientConfig::resolve_with_args(&["app".into()]);
         assert_eq!(cfg.server_url, "https://selfhosted.example.org");
         assert_eq!(cfg.config_source, ConfigSource::EnvironmentVariable);
+    }
+}
+
+#[cfg(test)]
+mod beta_channel_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn prerelease_version_detection_and_side_by_side_data_dir() {
+        assert!(!ClientConfig::is_prerelease_version("2.72.0"));
+        assert!(!ClientConfig::is_prerelease_version("3.0.0"));
+        assert!(ClientConfig::is_prerelease_version("3.0.0-beta.4"));
+        assert!(ClientConfig::is_prerelease_version("3.0.0-rc.1"));
+
+        let stable = ClientConfig::resolve_app_dir_for_channel(None, Some("/tmp/user"), false);
+        let beta = ClientConfig::resolve_app_dir_for_channel(None, Some("/tmp/user"), true);
+        assert_eq!(stable, PathBuf::from("/tmp/user/.config/gpui_telegram"));
+        assert_eq!(beta, PathBuf::from("/tmp/user/.config/gpui_telegram_beta"));
+        assert_ne!(stable, beta);
+
+        let custom = ClientConfig::resolve_app_dir_for_channel(
+            Some("/tmp/custom_dir"),
+            Some("/tmp/user"),
+            true,
+        );
+        assert_eq!(custom, PathBuf::from("/tmp/custom_dir"));
     }
 }

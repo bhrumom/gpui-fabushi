@@ -54,6 +54,27 @@ def log(msg: str):
     print(f"[package_release] {msg}", flush=True)
 
 
+def is_prerelease_version(version: str) -> bool:
+    return "-" in version.strip()
+
+
+def resolve_channel_identity(
+    version: str,
+    explicit_app_name: str | None = None,
+    explicit_bundle_id: str | None = None,
+) -> tuple[str, str, bool]:
+    is_beta = is_prerelease_version(version)
+    app_name = explicit_app_name or ("Fabushi Beta" if is_beta else "Fabushi")
+    bundle_id = explicit_bundle_id or ("com.ombhrum.fabushi.beta" if is_beta else "com.ombhrum.fabushi")
+    return app_name, bundle_id, is_beta
+
+
+def artifact_prefix_for_app(app_name: str) -> str:
+    if app_name in ("Fabushi", "Fabushi Beta"):
+        return "Fabushi"
+    return app_name.replace(" ", "-")
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Package Fabushi Desktop release.")
     parser.add_argument(
@@ -83,14 +104,14 @@ def parse_args():
     parser.add_argument(
         "--app-name",
         type=str,
-        default="Fabushi",
-        help="Name of primary macOS Application Bundle (defaults to 'Fabushi')",
+        default=None,
+        help="Name of primary macOS Application Bundle (defaults to 'Fabushi Beta' for prerelease, else 'Fabushi')",
     )
     parser.add_argument(
         "--bundle-id",
         type=str,
-        default="com.ombhrum.fabushi",
-        help="CFBundleIdentifier for macOS Application Bundle (defaults to 'com.ombhrum.fabushi')",
+        default=None,
+        help="CFBundleIdentifier for macOS Application Bundle (defaults to 'com.ombhrum.fabushi.beta' for prerelease, else 'com.ombhrum.fabushi')",
     )
     parser.add_argument(
         "--binary-name",
@@ -262,11 +283,13 @@ def run_clean_hygiene(repo_root: Path):
         log("scripts/clean_build_garbage.py not found, skipping hygiene clean.")
 
 
-def generate_icns(repo_root: Path, output_icns: Path) -> bool:
+def generate_icns(repo_root: Path, output_icns: Path, is_beta: bool = False) -> bool:
     """Installs prebuilt AppIcon.icns if present, else generates ICNS from PNG via sips/iconutil."""
-    prebuilt_candidates = [
-        repo_root / "crates" / "gpui_telegram_desktop" / "assets" / "AppIcon.icns",
-    ]
+    assets_root = repo_root / "crates" / "gpui_telegram_desktop" / "assets"
+    if is_beta:
+        prebuilt_candidates = [assets_root / "AppIcon-Beta.icns"]
+    else:
+        prebuilt_candidates = [assets_root / "AppIcon.icns"]
     for cand in prebuilt_candidates:
         if cand.is_file():
             output_icns.parent.mkdir(parents=True, exist_ok=True)
@@ -275,13 +298,20 @@ def generate_icns(repo_root: Path, output_icns: Path) -> bool:
             log(f"Copied prebuilt ICNS to {output_icns} ({output_icns.stat().st_size} bytes)")
             return True
 
-    src_candidates = [
-        repo_root / "crates" / "gpui_telegram_desktop" / "assets" / "AppIcon-512.png",
-        repo_root / "crates" / "gpui_telegram_desktop" / "assets" / "icons" / "AppIcon-512.png",
-        repo_root / "crates" / "gpui_telegram_desktop" / "assets" / "app_icon.png",
-        repo_root / "inherited" / "fabushi-backend" / "fabushi" / "web" / "icons" / "Icon-512.png",
-        repo_root / "inherited" / "fabushi-backend" / "fabushi" / "web" / "favicon.png",
-    ]
+    src_candidates = (
+        [
+            assets_root / "AppIcon-Beta-512.png",
+            assets_root / "AppIcon-512.png",
+        ]
+        if is_beta
+        else [
+            assets_root / "AppIcon-512.png",
+            assets_root / "icons" / "AppIcon-512.png",
+            assets_root / "app_icon.png",
+            repo_root / "inherited" / "fabushi-backend" / "fabushi" / "web" / "icons" / "Icon-512.png",
+            repo_root / "inherited" / "fabushi-backend" / "fabushi" / "web" / "favicon.png",
+        ]
+    )
     src_icon = next((c for c in src_candidates if c.exists()), None)
     if not src_icon:
         log("No source icon found, skipping AppIcon.icns generation.")
@@ -577,6 +607,13 @@ def build_macos_app_bundle(
             log(f"Bundled helper binary: {dest_helper} ({dest_helper.stat().st_size} bytes)")
 
     # 2. Write Info.plist
+    is_beta = is_prerelease_version(version) or bundle_id.endswith(".beta")
+    url_schemes = (
+        ["fabushi-beta", "com.ombhrum.fabushi.beta"]
+        if is_beta
+        else ["fabushi", "com.ombhrum.fabushi", "gpui-telegram"]
+    )
+    url_schemes_xml = "\n".join(f"                <string>{s}</string>" for s in url_schemes)
     info_plist = contents_dir / "Info.plist"
     plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -638,9 +675,7 @@ def build_macos_app_bundle(
             <string>{bundle_id}</string>
             <key>CFBundleURLSchemes</key>
             <array>
-                <string>fabushi</string>
-                <string>com.ombhrum.fabushi</string>
-                <string>gpui-telegram</string>
+{url_schemes_xml}
             </array>
         </dict>
     </array>
@@ -659,7 +694,7 @@ def build_macos_app_bundle(
 
     # 4. Install AppIcon.icns
     icns_path = resources_dir / "AppIcon.icns"
-    generate_icns(repo_root, icns_path)
+    generate_icns(repo_root, icns_path, is_beta=is_beta)
 
     # 4b. Bundle desktop assets/themes/icons/wallpapers/avatars into Contents/Resources/assets
     src_assets = repo_root / "crates" / "gpui_telegram_desktop" / "assets"
@@ -669,7 +704,7 @@ def build_macos_app_bundle(
             src_assets,
             dest_assets,
             dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns(".DS_Store", "._*", "AppIcon.icns", "AppIcon-512.png"),
+            ignore=shutil.ignore_patterns(".DS_Store", "._*", "AppIcon.icns", "AppIcon-512.png", "AppIcon-Beta.icns", "AppIcon-Beta-512.png", "AppIcon-Beta.ico"),
         )
         for avatar_subdir in ("openbot_plush", "shanhaijing_avatars"):
             src_sub = src_assets / avatar_subdir
@@ -828,8 +863,8 @@ def package_standalone_bin(dist_dir: Path, source_bin: Path, binary_name: str) -
 
 
 def create_app_zip(dist_dir: Path, app_dir: Path, app_name: str, version: str, arch: str) -> Path:
-    slug = app_name.lower().replace(" ", "-")
-    zip_name = f"{slug}-{version}-macos-{arch}.zip" if app_name != "Fabushi" else f"Fabushi-{version}-macos-{arch}.zip"
+    prefix = artifact_prefix_for_app(app_name)
+    zip_name = f"{prefix}-{version}-macos-{arch}.zip"
     zip_path = dist_dir / zip_name
     if zip_path.exists():
         zip_path.unlink()
@@ -950,7 +985,7 @@ def create_macos_dmg(
         return None
 
     resolved_repo_root = repo_root or Path(__file__).resolve().parent.parent
-    dmg_path = dist_dir / f"{app_name}-{version}-macos-{arch}.dmg"
+    dmg_path = dist_dir / f"{artifact_prefix_for_app(app_name)}-{version}-macos-{arch}.dmg"
     if dmg_path.exists():
         dmg_path.unlink()
 
@@ -1093,7 +1128,8 @@ def create_macos_pkg(
         )
         return None
 
-    pkg_path = dist_dir / f"{app_name}-{version}-macos-{arch}.pkg"
+    pkg_path = dist_dir / f"{artifact_prefix_for_app(app_name)}-{version}-macos-{arch}.pkg"
+    cli_link_name = "fabushi-beta" if is_prerelease_version(version) else "fabushi"
     if pkg_path.exists():
         pkg_path.unlink()
 
@@ -1144,9 +1180,9 @@ if [ -x "$LSREGISTER" ]; then
 fi
 
 if [ -x "$APP_PATH/Contents/Helpers/fabushi" ]; then
-  mkdir -p /usr/local/bin && ln -sf "/Applications/{app_name}.app/Contents/Helpers/fabushi" /usr/local/bin/fabushi
+  mkdir -p /usr/local/bin && ln -sf "/Applications/{app_name}.app/Contents/Helpers/fabushi" /usr/local/bin/{cli_link_name}
 elif [ -x "$APP_PATH/Contents/MacOS/{binary_name}" ]; then
-  mkdir -p /usr/local/bin && ln -sf "/Applications/{app_name}.app/Contents/MacOS/{binary_name}" /usr/local/bin/fabushi
+  mkdir -p /usr/local/bin && ln -sf "/Applications/{app_name}.app/Contents/MacOS/{binary_name}" /usr/local/bin/{cli_link_name}
 fi
 
 DAEMON_PLIST="/Library/LaunchDaemons/com.ombhrum.fabushi.daemon.plist"
@@ -1504,7 +1540,8 @@ def install_to_applications(
         bundled_cli = target_app / "Contents" / "MacOS" / binary_name
     if bundled_cli.is_file():
         linked = False
-        sys_cli = Path("/usr/local/bin/fabushi")
+        cli_name = "fabushi-beta" if "beta" in app_name.lower() else "fabushi"
+        sys_cli = Path("/usr/local/bin") / cli_name
         try:
             sys_cli.parent.mkdir(parents=True, exist_ok=True)
             if sys_cli.is_symlink() or sys_cli.exists():
@@ -1515,7 +1552,7 @@ def install_to_applications(
         except OSError as e:
             log(f"Could not symlink {sys_cli} ({e}); falling back to ~/.local/bin/fabushi")
         if not linked:
-            user_cli = Path.home() / ".local" / "bin" / "fabushi"
+            user_cli = Path.home() / ".local" / "bin" / cli_name
             user_cli.parent.mkdir(parents=True, exist_ok=True)
             if user_cli.is_symlink() or user_cli.exists():
                 user_cli.unlink()
@@ -1539,8 +1576,12 @@ def main():
         )
     git_commit = get_git_commit(repo_root)
     arch = platform.machine() or "arm64"
+    app_name, bundle_id, is_beta = resolve_channel_identity(version, args.app_name, args.bundle_id)
+    args.app_name = app_name
+    args.bundle_id = bundle_id
 
     log(f"Target repository: {repo_root}")
+    log(f"Release channel:   {'beta (side-by-side)' if is_beta else 'stable'}")
     log(f"App bundle name:   {args.app_name}.app ({args.bundle_id})")
     log(f"Release version:   v{version} (Commit: {git_commit})")
     log(f"Target platform:   {platform.system()} {arch}")

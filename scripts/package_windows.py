@@ -169,7 +169,7 @@ def main() -> int:
             src_assets,
             dest_assets,
             dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns(".DS_Store", "._*", "AppIcon.icns", "AppIcon-512.png"),
+            ignore=shutil.ignore_patterns(".DS_Store", "._*", "AppIcon.icns", "AppIcon-512.png", "AppIcon-Beta.icns", "AppIcon-Beta-512.png"),
         )
         for avatar_subdir in ("openbot_plush", "shanhaijing_avatars"):
             src_sub = src_assets / avatar_subdir
@@ -233,12 +233,24 @@ def main() -> int:
     setup_path = dist_dir / setup_name
     iscc = find_iscc()
     iss_script = repo_root / "scripts" / "windows" / "FabushiSetup.iss"
-    icon_path = repo_root / "crates" / "gpui_telegram_desktop" / "assets" / "AppIcon.ico"
+    is_beta = "-" in version
+    win_app_name = "Fabushi Beta" if is_beta else "Fabushi"
+    win_app_id = (
+        "{{B7E4A2C9-5D31-4E8B-9A16-3C8F7D2E6B40}"
+        if is_beta
+        else "{{8E92D6F1-7C4B-4F3A-9C35-2F7A61E9B4C2}"
+    )
+    beta_icon = repo_root / "crates" / "gpui_telegram_desktop" / "assets" / "AppIcon-Beta.ico"
+    stable_icon = repo_root / "crates" / "gpui_telegram_desktop" / "assets" / "AppIcon.ico"
+    icon_path = beta_icon if (is_beta and beta_icon.is_file()) else stable_icon
 
     if iscc and iss_script.is_file():
         cmd = [
             iscc,
             f"/DAppVersion={version}",
+            f"/DAppId={win_app_id}",
+            f"/DAppName={win_app_name}",
+            f"/DInstallDirName={win_app_name}",
             f"/DStageDir={stage_dir}",
             f"/DOutDir={dist_dir}",
             f"/DOutBaseFilename={setup_base}",

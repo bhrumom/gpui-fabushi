@@ -722,14 +722,24 @@ pub fn parse_github_release_json(json_str: &str) -> Result<AvailableUpdateInfo, 
     parse_github_release_dto(&dto)
 }
 
-/// Parses a GitHub Releases API `/releases` array payload and selects the newest non-draft,
-/// non-prerelease release that contains a matching Fabushi Desktop update archive.
-pub fn parse_github_releases_list_json(json_str: &str) -> Result<AvailableUpdateInfo, String> {
+/// Returns `true` when `version` is a prerelease/beta build (contains `-` after normalization).
+pub fn is_prerelease_version(version: &str) -> bool {
+    normalize_version_string(version).contains('-')
+}
+
+/// Parses a GitHub Releases API `/releases` array payload and selects the newest non-draft
+/// release that contains a matching Fabushi Desktop update archive.
+/// When `include_prereleases` is `false` (Stable channel), prerelease entries are skipped;
+/// when `true` (Beta channel), prereleases and newer stable releases are both eligible.
+pub fn parse_github_releases_list_json_for_channel(
+    json_str: &str,
+    include_prereleases: bool,
+) -> Result<AvailableUpdateInfo, String> {
     let dtos: Vec<GitHubReleaseDto> = serde_json::from_str(json_str)
         .map_err(|e| format!("Invalid GitHub releases list JSON: {e}"))?;
     let mut best: Option<AvailableUpdateInfo> = None;
     for dto in &dtos {
-        if dto.draft || dto.prerelease {
+        if dto.draft || (!include_prereleases && dto.prerelease) {
             continue;
         }
         let Ok(candidate) = parse_github_release_dto(dto) else {
@@ -748,6 +758,12 @@ pub fn parse_github_releases_list_json(json_str: &str) -> Result<AvailableUpdate
     best.ok_or_else(|| {
         "No matching Fabushi Desktop archive asset found in recent GitHub releases".to_string()
     })
+}
+
+/// Parses a GitHub Releases API `/releases` array payload and selects the newest non-draft,
+/// non-prerelease release that contains a matching Fabushi Desktop update archive.
+pub fn parse_github_releases_list_json(json_str: &str) -> Result<AvailableUpdateInfo, String> {
+    parse_github_releases_list_json_for_channel(json_str, false)
 }
 
 pub(crate) fn file_url_to_path(url: &str) -> Option<PathBuf> {
@@ -1441,6 +1457,28 @@ impl DesktopUpdater {
                     .map_err(|e| format!("Failed reading update feed response: {e}"))?;
                 parse_any_release_payload(&body)?
             }
+        } else if is_prerelease_version(current_version) {
+            // Beta channel: query GitHub Releases list (including prereleases) so Beta builds
+            // stay on the Beta channel without requiring Stable's `/releases/latest` to point to Beta.
+            let resp = send_metadata_get(
+                DEFAULT_GITHUB_RELEASES_LIST_API_URL,
+                Some("application/vnd.github+json"),
+                opts,
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(|e| format!("GitHub beta release check failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "GitHub releases API returned HTTP {}",
+                    resp.status()
+                ));
+            }
+            let list_body = resp
+                .text()
+                .await
+                .map_err(|e| format!("Failed reading GitHub releases list response: {e}"))?;
+            parse_github_releases_list_json_for_channel(&list_body, true)?
         } else {
             let manifest_attempt = async {
                 let resp =
@@ -1967,7 +2005,12 @@ impl DesktopUpdater {
                 return anc.to_path_buf();
             }
         }
-        let sys_apps = PathBuf::from("/Applications/Fabushi.app");
+        let default_bundle_name = if is_prerelease_version(CURRENT_APP_VERSION) {
+            "Fabushi Beta.app"
+        } else {
+            "Fabushi.app"
+        };
+        let sys_apps = PathBuf::from("/Applications").join(default_bundle_name);
         let sys_writable = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -1981,7 +2024,7 @@ impl DesktopUpdater {
                 if let Ok(home) = std::env::var("HOME") {
                     let user_apps = PathBuf::from(home).join("Applications");
                     let _ = fs::create_dir_all(&user_apps);
-                    user_apps.join("Fabushi.app")
+                    user_apps.join(default_bundle_name)
                 } else {
                     sys_apps
                 }
@@ -2155,5 +2198,94 @@ rm -rf "$STAGE_DIR" >/dev/null 2>&1 || true
             .map_err(|e| format!("Failed spawning updater helper process: {e}"))?;
 
         Ok(script_path)
+    }
+}
+
+#[cfg(test)]
+mod beta_updater_channel_tests {
+    use super::*;
+
+    #[test]
+    fn stable_skips_prereleases_while_beta_accepts_newer_prereleases() {
+        let payload = r#"[
+            {
+                "tag_name": "v3.0.0-beta.4",
+                "draft": false,
+                "prerelease": true,
+                "body": "Beta 4",
+                "assets": [
+                    {
+                        "name": "Fabushi-3.0.0-beta.4-macos-arm64.zip",
+                        "browser_download_url": "https://example.com/Fabushi-3.0.0-beta.4-macos-arm64.zip",
+                        "size": 1024
+                    },
+                    {
+                        "name": "Fabushi-3.0.0-beta.4-macos-x86_64.zip",
+                        "browser_download_url": "https://example.com/Fabushi-3.0.0-beta.4-macos-x86_64.zip",
+                        "size": 1024
+                    },
+                    {
+                        "name": "Fabushi-3.0.0-beta.4-windows-x86_64.zip",
+                        "browser_download_url": "https://example.com/Fabushi-3.0.0-beta.4-windows-x86_64.zip",
+                        "size": 1024
+                    },
+                    {
+                        "name": "gpui_telegram-v3.0.0-beta.4-linux-x86_64.tar.gz",
+                        "browser_download_url": "https://example.com/gpui_telegram-v3.0.0-beta.4-linux-x86_64.tar.gz",
+                        "size": 1024
+                    }
+                ]
+            },
+            {
+                "tag_name": "v2.71.0",
+                "draft": false,
+                "prerelease": false,
+                "body": "Stable",
+                "assets": [
+                    {
+                        "name": "Fabushi-2.71.0-macos-arm64.zip",
+                        "browser_download_url": "https://example.com/Fabushi-2.71.0-macos-arm64.zip",
+                        "size": 1024
+                    },
+                    {
+                        "name": "Fabushi-2.71.0-macos-x86_64.zip",
+                        "browser_download_url": "https://example.com/Fabushi-2.71.0-macos-x86_64.zip",
+                        "size": 1024
+                    },
+                    {
+                        "name": "Fabushi-2.71.0-windows-x86_64.zip",
+                        "browser_download_url": "https://example.com/Fabushi-2.71.0-windows-x86_64.zip",
+                        "size": 1024
+                    },
+                    {
+                        "name": "gpui_telegram-v2.71.0-linux-x86_64.tar.gz",
+                        "browser_download_url": "https://example.com/gpui_telegram-v2.71.0-linux-x86_64.tar.gz",
+                        "size": 1024
+                    }
+                ]
+            }
+        ]"#;
+
+        let stable_pick = parse_github_releases_list_json_for_channel(payload, false).unwrap();
+        assert_eq!(stable_pick.version, "2.71.0");
+
+        let beta_pick = parse_github_releases_list_json_for_channel(payload, true).unwrap();
+        assert_eq!(beta_pick.version, "3.0.0-beta.4");
+        assert!(is_newer_version("3.0.0-beta.3", &beta_pick.version));
+    }
+
+    #[test]
+    fn resolve_target_app_bundle_preserves_beta_bundle_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let beta_exe = tmp
+            .path()
+            .join("Fabushi Beta.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("gpui_telegram_desktop");
+        std::fs::create_dir_all(beta_exe.parent().unwrap()).unwrap();
+        std::fs::write(&beta_exe, b"bin").unwrap();
+        let resolved = DesktopUpdater::resolve_target_app_bundle(&beta_exe);
+        assert_eq!(resolved, tmp.path().join("Fabushi Beta.app"));
     }
 }

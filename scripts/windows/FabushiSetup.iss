@@ -4,6 +4,15 @@
 #ifndef AppVersion
   #define AppVersion "2.72.0"
 #endif
+#ifndef AppId
+  #define AppId "{{8E92D6F1-7C4B-4F3A-9C35-2F7A61E9B4C2}"
+#endif
+#ifndef AppName
+  #define AppName "Fabushi"
+#endif
+#ifndef InstallDirName
+  #define InstallDirName "Fabushi"
+#endif
 #ifndef StageDir
   #define StageDir "..\..\dist\windows-stage"
 #endif
@@ -18,16 +27,16 @@
 #endif
 
 [Setup]
-AppId={{8E92D6F1-7C4B-4F3A-9C35-2F7A61E9B4C2}
-AppName=Fabushi
+AppId={#AppId}
+AppName={#AppName}
 AppVersion={#AppVersion}
-AppVerName=Fabushi {#AppVersion}
+AppVerName={#AppName} {#AppVersion}
 AppPublisher=Fabushi Contributors
 AppPublisherURL=https://github.com/bhrumom/gpui-telegram
 AppSupportURL=https://github.com/bhrumom/gpui-telegram/releases
 AppUpdatesURL=https://github.com/bhrumom/gpui-telegram/releases
-DefaultDirName={autopf}\Fabushi
-DefaultGroupName=Fabushi
+DefaultDirName={autopf}\{#InstallDirName}
+DefaultGroupName={#AppName}
 AllowNoIcons=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
@@ -37,7 +46,7 @@ OutputDir={#OutDir}
 OutputBaseFilename={#OutBaseFilename}
 SetupIconFile={#IconPath}
 UninstallDisplayIcon={app}\Fabushi.exe
-UninstallDisplayName=Fabushi
+UninstallDisplayName={#AppName}
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
@@ -60,12 +69,12 @@ Source: "{#StageDir}\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion re
 Source: "{#StageDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
-Name: "{group}\Fabushi"; Filename: "{app}\Fabushi.exe"
-Name: "{group}\{cm:UninstallProgram,Fabushi}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Fabushi"; Filename: "{app}\Fabushi.exe"; Tasks: desktopicon
+Name: "{group}\{#AppName}"; Filename: "{app}\Fabushi.exe"
+Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\Fabushi.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Fabushi.exe"; Description: "{cm:LaunchProgram,Fabushi}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Fabushi.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 procedure GetEnvRegLocation(var RootKey: Integer; var SubKey: String);

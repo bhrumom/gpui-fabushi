@@ -58,6 +58,24 @@ pub fn run_desktop_gui() {
         std::process::exit(0);
     }
 
+    // Side-by-side Beta isolation: keep `~/.fabushi-beta` completely separate from Stable's
+    // `~/.fabushi` (SQLite harness DB, installed `.fapp`s, cache) before spawning any threads.
+    if ClientConfig::is_prerelease_build()
+        && std::env::var_os("FABUSHI_CONFIG_DIR").is_none()
+        && std::env::var_os("FABUSHI_HOME").is_none()
+    {
+        if let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+        {
+            let beta_dir = std::path::PathBuf::from(home).join(".fabushi-beta");
+            // SAFETY: Called once on the main thread before Tokio/GPUI worker threads start.
+            unsafe {
+                std::env::set_var("FABUSHI_CONFIG_DIR", &beta_dir);
+            }
+        }
+    }
+
     ensure_rustls_crypto_provider();
     // Pre-warm the user's login-shell PATH & CLI env cache asynchronously (zero UI startup delay)
     // so Finder/Dock-launched macOS/Linux/Windows desktop sessions immediately find `gcloud`,
@@ -111,7 +129,11 @@ pub fn run_desktop_gui() {
             } else {
                 Some(TitlebarOptions {
                     title: Some(SharedString::from(if cfg!(target_os = "windows") {
-                        "Fabushi"
+                        if ClientConfig::is_prerelease_build() {
+                            "Fabushi Beta"
+                        } else {
+                            "Fabushi"
+                        }
                     } else {
                         ""
                     })),

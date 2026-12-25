@@ -36,6 +36,9 @@ jobs:
       tag_name: ${{ steps.resolve.outputs.tag_name }}
       version: ${{ steps.resolve.outputs.version }}
       is_release: ${{ steps.resolve.outputs.is_release }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      app_name: ${{ steps.resolve.outputs.app_name }}
+      bundle_id: ${{ steps.resolve.outputs.bundle_id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,7 +82,19 @@ jobs:
             TAG_NAME="v${CARGO_VERSION}"
           fi
 
+          if [[ "$CARGO_VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+            APP_NAME="Fabushi Beta"
+            BUNDLE_ID="com.ombhrum.fabushi.beta"
+          else
+            IS_PRERELEASE="false"
+            APP_NAME="Fabushi"
+            BUNDLE_ID="com.ombhrum.fabushi"
+          fi
           echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "app_name=${APP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "bundle_id=${BUNDLE_ID}" >> "$GITHUB_OUTPUT"
           if [ -z "$TAG_NAME" ]; then
             echo "tag_name=${REF_NAME}" >> "$GITHUB_OUTPUT"
             echo "is_release=false" >> "$GITHUB_OUTPUT"
@@ -117,7 +132,11 @@ jobs:
           set -euo pipefail
           TAG_NAME="${{ steps.resolve.outputs.tag_name }}"
           if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes
+            PRERELEASE_FLAG=()
+            if [ "${{ steps.resolve.outputs.is_prerelease }}" = "true" ]; then
+              PRERELEASE_FLAG=(--prerelease)
+            fi
+            gh release create "$TAG_NAME" --draft "${PRERELEASE_FLAG[@]}" --title "${{ steps.resolve.outputs.app_name }} ${TAG_NAME}" --generate-notes
             for attempt in 1 2 3 4 5 6 7 8 9 10; do
               if gh release view "$TAG_NAME" >/dev/null 2>&1; then
                 break
@@ -310,11 +329,13 @@ jobs:
           }
 
           VERSION="${{ needs.prepare-release.outputs.version }}"
+          APP_NAME="${{ needs.prepare-release.outputs.app_name }}"
+          BUNDLE_ID="${{ needs.prepare-release.outputs.bundle_id }}"
           # Build desktop multi-call binary (serves GUI + fabushi CLI) and remote daemon only.
           # gpui_telegram_server is Linux-only (deploy-backend.yml + release-linux-x86_64).
           cargo build --release --bin gpui_telegram_desktop --bin fabushi-remote-daemon
           codesign_with_retry --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" target/release/fabushi-remote-daemon
-          python3 scripts/package_release.py --version "$VERSION" --skip-clean --notarize --require-styled-dmg --dmgbuild "$DMGBUILD_BIN"
+          python3 scripts/package_release.py --version "$VERSION" --app-name "$APP_NAME" --bundle-id "$BUNDLE_ID" --skip-clean --notarize --require-styled-dmg --dmgbuild "$DMGBUILD_BIN"
       - name: Verify Styled DMG Layout, Gatekeeper Assessment & /Applications Install Smoke Test
         shell: bash
         run: |
@@ -326,7 +347,10 @@ jobs:
           mkdir -p "$mount_point"
           hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount_point"
           trap 'hdiutil detach "$mount_point" -force || true' EXIT
-          test -d "$mount_point/Fabushi.app"
+          APP_NAME="${{ needs.prepare-release.outputs.app_name }}"
+          EXPECTED_BUNDLE_ID="${{ needs.prepare-release.outputs.bundle_id }}"
+          APP_BUNDLE="${APP_NAME}.app"
+          test -d "$mount_point/${APP_BUNDLE}"
           test ! -e "$mount_point/Install Fabushi.app"
           test -L "$mount_point/Applications"
           test "$(readlink "$mount_point/Applications")" = "/Applications"
@@ -334,12 +358,13 @@ jobs:
           test -f "$mount_point/.VolumeIcon.icns"
           test -f "$mount_point/.background.tiff" || test -f "$mount_point/.background.png"
 
-          "$DMGBUILD_VENV/bin/python" - "$mount_point/.DS_Store" <<'PY'
+          "$DMGBUILD_VENV/bin/python" - "$mount_point/.DS_Store" "$APP_BUNDLE" <<'PY'
           import sys
           from pathlib import Path
           from ds_store import DSStore
 
           ds_path = Path(sys.argv[1])
+          app_bundle = sys.argv[2]
           raw = ds_path.read_bytes()
           assert b"bybiplist" not in raw, "Found corrupt biplist signature in .DS_Store (breaks macOS 26 Finder)"
           assert b"pBBk" not in raw, "Found legacy pBBk bookmark in .DS_Store (breaks macOS 26.2+ background image)"
@@ -347,7 +372,7 @@ jobs:
           with DSStore.open(str(ds_path), "r") as d:
               bwsp = d["."]["bwsp"]
               icvp = d["."]["icvp"]
-              iloc_app = d["Fabushi.app"]["Iloc"]
+              iloc_app = d[app_bundle]["Iloc"]
               iloc_apps = d["Applications"]["Iloc"]
 
           assert bwsp["ShowToolbar"] is False, f"Expected ShowToolbar=False, got {bwsp}"
@@ -358,18 +383,18 @@ jobs:
           assert icvp["backgroundType"] == 2, f"Expected image backgroundType=2, got {icvp}"
           assert icvp.get("backgroundImageAlias"), "Missing backgroundImageAlias in .DS_Store icvp"
           assert icvp["gridSpacing"] < 100, f"gridSpacing must be < 100 for Finder, got {icvp['gridSpacing']}"
-          assert iloc_app == (168, 196), f"Unexpected Fabushi.app position: {iloc_app}"
+          assert iloc_app == (168, 196), f"Unexpected {app_bundle} position: {iloc_app}"
           assert iloc_apps == (432, 196), f"Unexpected Applications position: {iloc_apps}"
-          print("Verified styled drag-to-Applications .DS_Store:", bwsp["WindowBounds"], iloc_app, iloc_apps)
+          print(f"Verified styled drag-to-Applications .DS_Store ({app_bundle}):", bwsp["WindowBounds"], iloc_app, iloc_apps)
           PY
 
-          codesign --verify --deep --strict --verbose=2 "$mount_point/Fabushi.app"
-          xcrun stapler validate -v "$mount_point/Fabushi.app"
-          spctl --assess --type execute --verbose=4 "$mount_point/Fabushi.app"
+          codesign --verify --deep --strict --verbose=2 "$mount_point/${APP_BUNDLE}"
+          xcrun stapler validate -v "$mount_point/${APP_BUNDLE}"
+          spctl --assess --type execute --verbose=4 "$mount_point/${APP_BUNDLE}"
 
-          installed_app="/Applications/Fabushi.app"
+          installed_app="/Applications/${APP_BUNDLE}"
           rm -rf "$installed_app"
-          /usr/bin/ditto "$mount_point/Fabushi.app" "$installed_app"
+          /usr/bin/ditto "$mount_point/${APP_BUNDLE}" "$installed_app"
           test ! -e "$installed_app/Contents/Helpers/fabushi"
           codesign --verify --deep --strict --verbose=2 "$installed_app"
           xcrun stapler validate -v "$installed_app"
@@ -378,7 +403,9 @@ jobs:
           EXPECTED_VERSION="${{ needs.prepare-release.outputs.version }}"
           plist_short="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$installed_app/Contents/Info.plist")"
           plist_bundle="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$installed_app/Contents/Info.plist")"
-          echo "Verified Fabushi.app Info.plist versions: short=$plist_short bundle=$plist_bundle (expected $EXPECTED_VERSION)"
+          plist_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$installed_app/Contents/Info.plist")"
+          echo "Verified ${APP_BUNDLE} Info.plist: id=$plist_id short=$plist_short bundle=$plist_bundle (expected $EXPECTED_BUNDLE_ID / $EXPECTED_VERSION)"
+          test "$plist_id" = "$EXPECTED_BUNDLE_ID"
           test "$plist_short" = "$EXPECTED_VERSION"
           test "$plist_bundle" = "$EXPECTED_VERSION"
           manifest_ver="$(python3 -c 'import json; print(json.load(open("dist/latest-mac.json"))["version"])')"
@@ -1280,4 +1307,10 @@ jobs:
               exit 1
             fi
           done
-          gh release edit "$TAG_NAME" --draft=false --latest
+          if [ "${{ needs.prepare-release.outputs.is_prerelease }}" = "true" ]; then
+            echo "Publishing ${TAG_NAME} as a side-by-side Beta pre-release (leaving Stable /releases/latest untouched)..."
+            gh release edit "$TAG_NAME" --draft=false --prerelease --latest=false
+          else
+            echo "Publishing ${TAG_NAME} as the latest Stable release..."
+            gh release edit "$TAG_NAME" --draft=false --prerelease=false --latest
+          fi

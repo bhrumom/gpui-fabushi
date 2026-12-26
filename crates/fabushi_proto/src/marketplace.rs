@@ -255,6 +255,18 @@ pub struct ConnectMarketplaceAppRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub account_label: Option<String>,
+    /// Optional human-friendly alias for multi-account connectors (e.g. `"work"`, `"personal"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_alias: Option<String>,
+    /// When `Some(true)`, binds as an additional account (`<base_app_id>@<account_key>`) instead
+    /// of overwriting an existing connection for the same connector. When `Some(false)`, overwrites
+    /// the primary/default connection. When `None`, auto-detects: updates matching external account
+    /// in place, or allocates a new scoped account if a different external account is connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_account: Option<bool>,
+    /// When `Some(true)`, marks this connected account as the default account for its connector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_default: Option<bool>,
     #[serde(default)]
     pub credential: Option<String>,
     /// Optional OAuth refresh token (e.g. GitHub App `ghr_*` from Device Flow) persisted encrypted
@@ -309,13 +321,30 @@ pub struct ConnectMarketplaceAppResponse {
     pub local_access_token: Option<String>,
 }
 
+/// Request body for `PATCH /api/v1/marketplace/connections/{app_id}` to update multi-account
+/// metadata (alias, display label, or default account selection).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMarketplaceConnectionAccountRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_default: Option<bool>,
+}
+
 /// Request body for `POST /api/v1/marketplace/connections/{app_id}/call`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallMarketplaceToolRequest {
     pub tool_name: String,
     #[serde(default)]
     pub arguments: Value,
+    /// Optional account selector (scoped `app_id`, alias, `@handle`, or account key) when
+    /// multiple accounts are connected for the same connector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 /// Response body for `POST /api/v1/marketplace/connections/{app_id}/call`.
@@ -367,6 +396,13 @@ pub struct StartConnectorOAuthRequest {
     pub custom_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_client_secret: Option<String>,
+    /// Optional human-friendly alias for multi-account OAuth connections (e.g. `"work"`, `"personal"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_alias: Option<String>,
+    /// When `Some(true)`, binds the newly authorized account as an additional account even if
+    /// another account is already connected for this connector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_account: Option<bool>,
 }
 
 /// Response body for `POST /api/v1/marketplace/oauth/{connector}/start`.

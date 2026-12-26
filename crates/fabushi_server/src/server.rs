@@ -3206,7 +3206,12 @@ pub fn build_router_with_state(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/v1/marketplace/connections/{app_id}",
-            delete(routes::marketplace::marketplace_connection_disconnect),
+            delete(routes::marketplace::marketplace_connection_disconnect)
+                .patch(routes::marketplace::marketplace_connection_update_account),
+        )
+        .route(
+            "/api/v1/marketplace/connections/{app_id}/default",
+            post(routes::marketplace::marketplace_connection_set_default),
         )
         .route(
             "/api/v1/marketplace/agents/{slug}/install",

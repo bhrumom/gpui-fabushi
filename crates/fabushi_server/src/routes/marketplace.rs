@@ -40,6 +40,7 @@ use fabushi_proto::marketplace::{
     MarketplaceConnectionDto, MarketplaceEnvPairDto, MarketplaceInstallResponse,
     MarketplaceOAuthConfigResponse, MarketplaceToolSchemaDto, PublishMarketplaceAppRequest,
     StartConnectorOAuthRequest, StartConnectorOAuthResponse,
+    UpdateMarketplaceConnectionAccountRequest,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -89,15 +90,313 @@ fn should_skip_native_connector_http_ssrf(
             .is_empty()
 }
 
+pub const META_BASE_APP_ID: &str = "base_app_id";
+pub const META_ACCOUNT_ALIAS: &str = "account_alias";
+pub const META_EXTERNAL_ACCOUNT_ID: &str = "external_account_id";
+pub const META_IS_DEFAULT: &str = "is_default";
+
+/// Returns the canonical base `app_id` before any `@<account_key>` suffix
+/// (e.g. `"connector:github@work"` -> `"connector:github"`).
+pub fn base_app_id_for(app_id: &str) -> &str {
+    app_id
+        .split_once('@')
+        .map(|(base, _)| base)
+        .unwrap_or(app_id)
+}
+
+/// Returns the `<account_key>` suffix of a scoped connection `app_id`, if present
+/// (e.g. `"connector:github@work"` -> `Some("work")`).
+pub fn account_key_for(app_id: &str) -> Option<&str> {
+    app_id
+        .split_once('@')
+        .map(|(_, key)| key.trim())
+        .filter(|k| !k.is_empty())
+}
+
+pub fn is_default_account_connection(conn: &MarketplaceConnectionDto) -> bool {
+    conn.metadata.get(META_IS_DEFAULT).map(String::as_str) == Some("true")
+}
+
+pub fn account_alias_for(conn: &MarketplaceConnectionDto) -> Option<&str> {
+    conn.metadata
+        .get(META_ACCOUNT_ALIAS)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn normalize_account_identity(raw: &str) -> String {
+    raw.trim().trim_start_matches('@').to_ascii_lowercase()
+}
+
+pub fn sanitize_account_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('@');
+    let mut out = String::with_capacity(trimmed.len().min(32));
+    for ch in trimmed.chars() {
+        if out.len() >= 32 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let clean = out.trim_matches(|c| c == '_' || c == '-').to_string();
+    if clean.is_empty() {
+        "acct".to_string()
+    } else {
+        clean
+    }
+}
+
+pub fn connection_matches_account_selector(
+    conn: &MarketplaceConnectionDto,
+    selector: &str,
+) -> bool {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return false;
+    }
+    let sel_norm = normalize_account_identity(sel);
+    conn.app_id.eq_ignore_ascii_case(sel)
+        || account_alias_for(conn)
+            .is_some_and(|a| normalize_account_identity(a) == sel_norm)
+        || account_key_for(&conn.app_id)
+            .is_some_and(|k| normalize_account_identity(k) == sel_norm)
+        || conn
+            .account_label
+            .as_deref()
+            .is_some_and(|l| normalize_account_identity(l) == sel_norm)
+        || conn
+            .metadata
+            .get(META_EXTERNAL_ACCOUNT_ID)
+            .is_some_and(|e| normalize_account_identity(e) == sel_norm)
+}
+
+fn extract_external_account_id_from_meta(
+    meta: &BTreeMap<String, String>,
+    verified_account: &str,
+) -> Option<String> {
+    for key in [
+        META_EXTERNAL_ACCOUNT_ID,
+        "github_login",
+        "team_id",
+        "guild_id",
+        "chat_id",
+        "bot_user_id",
+    ] {
+        if let Some(v) = meta.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some(v.to_string());
+        }
+    }
+    let trimmed = verified_account.trim();
+    if !trimmed.is_empty() && !trimmed.contains("://") {
+        Some(normalize_account_identity(trimmed))
+    } else {
+        None
+    }
+}
+
+/// Resolves the target storage `app_id` and default flag for a newly connected or re-authorized
+/// account. Supports zero-downtime multi-account connectors (`<base_app_id>` + `<base_app_id>@<key>`):
+/// - First account keeps `<base_app_id>` and becomes default.
+/// - Re-authorizing the same external account / alias updates the existing connection in place.
+/// - Connecting a different account (or passing `add_account: Some(true)`) allocates a unique
+///   `<base_app_id>@<sanitized_key>` row without overwriting existing accounts.
+pub fn resolve_target_connection_app_id(
+    existing_user_conns: &[MarketplaceConnectionDto],
+    requested_app_id: &str,
+    account_alias: Option<&str>,
+    verified_account: Option<&str>,
+    external_account_id: Option<&str>,
+    add_account: Option<bool>,
+    set_default: Option<bool>,
+) -> (String, bool) {
+    let base_id = base_app_id_for(requested_app_id);
+    let siblings: Vec<&MarketplaceConnectionDto> = existing_user_conns
+        .iter()
+        .filter(|c| base_app_id_for(&c.app_id) == base_id)
+        .collect();
+    let alias_clean = account_alias.map(str::trim).filter(|s| !s.is_empty());
+    let verified_clean = verified_account
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("://"));
+    let ext_clean = external_account_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if requested_app_id.contains('@') {
+        let other_has_default = siblings
+            .iter()
+            .any(|c| c.app_id != requested_app_id && is_default_account_connection(c));
+        let is_def = set_default.unwrap_or(!other_has_default);
+        return (requested_app_id.to_string(), is_def);
+    }
+
+    if siblings.is_empty() {
+        return (base_id.to_string(), true);
+    }
+
+    // Idempotent in-place match by external account ID, alias, or verified handle.
+    let matched_existing = siblings.iter().copied().find(|c| {
+        if let Some(ext) = ext_clean {
+            if c.metadata
+                .get(META_EXTERNAL_ACCOUNT_ID)
+                .is_some_and(|e| normalize_account_identity(e) == normalize_account_identity(ext))
+            {
+                return true;
+            }
+        }
+        if let Some(alias) = alias_clean {
+            let alias_norm = normalize_account_identity(alias);
+            if account_alias_for(c)
+                .is_some_and(|a| normalize_account_identity(a) == alias_norm)
+                || account_key_for(&c.app_id)
+                    .is_some_and(|k| normalize_account_identity(k) == alias_norm)
+            {
+                return true;
+            }
+        }
+        if alias_clean.is_none() {
+            if let Some(ver) = verified_clean {
+                if c.account_label
+                    .as_deref()
+                    .is_some_and(|l| normalize_account_identity(l) == normalize_account_identity(ver))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    });
+
+    if let Some(matched) = matched_existing {
+        let any_default = siblings.iter().any(|c| is_default_account_connection(c));
+        let is_def = set_default
+            .unwrap_or_else(|| is_default_account_connection(matched) || !any_default);
+        return (matched.app_id.clone(), is_def);
+    }
+
+    // Explicit overwrite mode (`add_account: Some(false)`): update the default/primary sibling.
+    if add_account == Some(false) {
+        let target = siblings
+            .iter()
+            .copied()
+            .find(|c| is_default_account_connection(c))
+            .or_else(|| siblings.iter().copied().find(|c| c.app_id == base_id))
+            .unwrap_or(siblings[0]);
+        let is_def = set_default.unwrap_or(true);
+        return (target.app_id.clone(), is_def);
+    }
+
+    // Allocate a new unique scoped app_id (`<base_app_id>@<key>`).
+    let raw_key_source = alias_clean
+        .or(verified_clean)
+        .or(ext_clean)
+        .unwrap_or("acct");
+    let base_key = sanitize_account_key(raw_key_source);
+    let mut candidate = format!("{base_id}@{base_key}");
+    let mut suffix = 2usize;
+    while siblings
+        .iter()
+        .any(|c| c.app_id.eq_ignore_ascii_case(&candidate))
+    {
+        candidate = format!("{base_id}@{base_key}_{suffix}");
+        suffix += 1;
+    }
+    let any_default = siblings.iter().any(|c| is_default_account_connection(c));
+    let is_def = set_default.unwrap_or(!any_default);
+    (candidate, is_def)
+}
+
+fn stamp_multi_account_metadata(
+    meta: &mut BTreeMap<String, String>,
+    base_app_id: &str,
+    account_alias: Option<&str>,
+    external_account_id: Option<&str>,
+    is_default: bool,
+) {
+    meta.insert(META_BASE_APP_ID.to_string(), base_app_id.to_string());
+    if let Some(alias) = account_alias.map(str::trim).filter(|s| !s.is_empty()) {
+        meta.insert(META_ACCOUNT_ALIAS.to_string(), alias.to_string());
+    }
+    if let Some(ext) = external_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        meta.insert(META_EXTERNAL_ACCOUNT_ID.to_string(), ext.to_string());
+    }
+    if is_default {
+        meta.insert(META_IS_DEFAULT.to_string(), "true".to_string());
+    } else {
+        meta.remove(META_IS_DEFAULT);
+    }
+}
+
+fn clear_sibling_default_flags(
+    db: &ServerDatabase,
+    user_id: fabushi_core::types::UserId,
+    base_app_id: &str,
+    keep_app_id: &str,
+) {
+    let Ok(conns) = db.list_marketplace_user_connections(user_id) else {
+        return;
+    };
+    for c in conns {
+        if base_app_id_for(&c.app_id) == base_app_id
+            && c.app_id != keep_app_id
+            && is_default_account_connection(&c)
+        {
+            let _ = db.update_marketplace_user_connection_status_and_metadata(
+                user_id,
+                &c.app_id,
+                &c.status,
+                c.last_error.as_deref(),
+                &[],
+                &[META_IS_DEFAULT],
+            );
+        }
+    }
+}
+
+fn promote_next_default_account_if_needed(
+    db: &ServerDatabase,
+    user_id: fabushi_core::types::UserId,
+    base_app_id: &str,
+) {
+    let Ok(conns) = db.list_marketplace_user_connections(user_id) else {
+        return;
+    };
+    let mut siblings: Vec<MarketplaceConnectionDto> = conns
+        .into_iter()
+        .filter(|c| base_app_id_for(&c.app_id) == base_app_id)
+        .collect();
+    if siblings.is_empty() || siblings.iter().any(is_default_account_connection) {
+        return;
+    }
+    siblings.sort_by(|a, b| {
+        (b.app_id == base_app_id)
+            .cmp(&(a.app_id == base_app_id))
+            .then_with(|| a.connected_at_ms.cmp(&b.connected_at_ms))
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
+    if let Some(next) = siblings.first() {
+        let _ = db.update_marketplace_user_connection_status_and_metadata(
+            user_id,
+            &next.app_id,
+            &next.status,
+            next.last_error.as_deref(),
+            &[(META_IS_DEFAULT, "true")],
+            &[],
+        );
+    }
+}
+
 pub fn connector_id_for_connection(conn: &MarketplaceConnectionDto) -> String {
     conn.metadata
         .get("connector_id")
         .cloned()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
-            conn.app_id
-                .strip_prefix("connector:")
-                .unwrap_or(&conn.app_id)
+            let base = base_app_id_for(&conn.app_id);
+            base.strip_prefix("connector:")
+                .unwrap_or(base)
                 .to_string()
         })
         .trim()
@@ -645,53 +944,73 @@ async fn maybe_self_heal_user_github_connection_bounded(
     state: &Arc<AppState>,
     user_id: fabushi_core::types::UserId,
 ) {
-    let Ok(Some(mut hydrated)) = state
-        .db
-        .get_marketplace_user_connection_with_secret(user_id, "connector:github")
-    else {
+    let Ok(user_conns) = state.db.list_marketplace_user_connections(user_id) else {
         return;
     };
-    let now_ms = Utc::now().timestamp_millis();
-    if !github_token_needs_proactive_refresh(&hydrated, now_ms, GITHUB_PRE_CALL_REFRESH_LEAD_MS) {
+    let github_app_ids: Vec<String> = user_conns
+        .into_iter()
+        .filter(|c| connector_id_for_connection(c) == "github")
+        .map(|c| c.app_id)
+        .collect();
+    if github_app_ids.is_empty() {
         return;
     }
-    let was_unhealthy = !hydrated.dto.status.eq_ignore_ascii_case("connected");
-    let fut = refresh_github_connection_singleflight(
-        &state.db,
-        &state.mcp_registry,
-        user_id,
-        &mut hydrated,
-        None,
-        GITHUB_PRE_CALL_REFRESH_LEAD_MS,
-        state.config.ssrf_allow_private_nets,
-    );
-    match tokio::time::timeout(Duration::from_secs(6), fut).await {
-        Ok(GitHubRefreshOutcome::Refreshed) => {
-            if was_unhealthy {
-                state
-                    .mcp_sessions
-                    .notify_tools_list_changed_for_user(user_id.0);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut notify_changed = false;
+    for app_id in github_app_ids {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok(Some(mut hydrated)) = state
+            .db
+            .get_marketplace_user_connection_with_secret(user_id, &app_id)
+        else {
+            continue;
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        if !github_token_needs_proactive_refresh(&hydrated, now_ms, GITHUB_PRE_CALL_REFRESH_LEAD_MS) {
+            continue;
+        }
+        let was_unhealthy = !hydrated.dto.status.eq_ignore_ascii_case("connected");
+        let fut = refresh_github_connection_singleflight(
+            &state.db,
+            &state.mcp_registry,
+            user_id,
+            &mut hydrated,
+            None,
+            GITHUB_PRE_CALL_REFRESH_LEAD_MS,
+            state.config.ssrf_allow_private_nets,
+        );
+        match tokio::time::timeout(remaining, fut).await {
+            Ok(GitHubRefreshOutcome::Refreshed) => {
+                if was_unhealthy {
+                    notify_changed = true;
+                }
             }
+            Ok(GitHubRefreshOutcome::PermanentRevoked(detail)) => {
+                let msg = format!(
+                    "GitHub API HTTP 401: Bad credentials ({detail}). Reconnect GitHub in Marketplace > Apps > GitHub."
+                );
+                mark_github_connection_unhealthy_if_unchanged(
+                    &state.db,
+                    &state.mcp_registry,
+                    user_id,
+                    &app_id,
+                    Some(hydrated.secret.credential.as_str()),
+                    true,
+                    &msg,
+                )
+                .await;
+                notify_changed = true;
+            }
+            _ => {}
         }
-        Ok(GitHubRefreshOutcome::PermanentRevoked(detail)) => {
-            let msg = format!(
-                "GitHub API HTTP 401: Bad credentials ({detail}). Reconnect GitHub in Marketplace > Apps > GitHub."
-            );
-            mark_github_connection_unhealthy_if_unchanged(
-                &state.db,
-                &state.mcp_registry,
-                user_id,
-                "connector:github",
-                Some(hydrated.secret.credential.as_str()),
-                true,
-                &msg,
-            )
-            .await;
-            state
-                .mcp_sessions
-                .notify_tools_list_changed_for_user(user_id.0);
-        }
-        _ => {}
+    }
+    if notify_changed {
+        state
+            .mcp_sessions
+            .notify_tools_list_changed_for_user(user_id.0);
     }
 }
 
@@ -1038,18 +1357,7 @@ pub fn register_live_connection_in_mcp_registry_with_policy(
     }
 
     let is_native = conn.dto.kind == "connector";
-    let connector_id = conn
-        .dto
-        .metadata
-        .get("connector_id")
-        .cloned()
-        .unwrap_or_else(|| {
-            conn.dto
-                .app_id
-                .strip_prefix("connector:")
-                .unwrap_or(&conn.dto.app_id)
-                .to_string()
-        });
+    let connector_id = connector_id_for_connection(&conn.dto);
     let (health_state, requires_reauth) = ConnectedIntegrationSummary::derive_health(
         &conn.dto.status,
         conn.dto.last_error.as_deref(),
@@ -1794,10 +2102,11 @@ pub async fn marketplace_connections_connect(
         );
     }
 
+    let base_app_id = base_app_id_for(app_id);
     let viewer_uid = Some(auth.user_id.0 as i64);
     let listing = state
         .db
-        .get_marketplace_app_for_viewer(app_id, viewer_uid)
+        .get_marketplace_app_for_viewer(base_app_id, viewer_uid)
         .ok()
         .flatten()
         .or_else(|| {
@@ -1812,9 +2121,9 @@ pub async fn marketplace_connections_connect(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| listing.as_ref().map(|l| l.kind.as_str()))
-        .unwrap_or(if app_id.starts_with("connector:") {
+        .unwrap_or(if base_app_id.starts_with("connector:") {
             "connector"
-        } else if app_id.starts_with("custom:") {
+        } else if base_app_id.starts_with("custom:") {
             "custom"
         } else {
             "plugin"
@@ -1827,18 +2136,21 @@ pub async fn marketplace_connections_connect(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| listing.as_ref().map(|l| l.name.as_str()))
-        .unwrap_or(app_id)
+        .unwrap_or(base_app_id)
         .to_string();
 
-    let server_id = mcp_server_id_for_user_app(auth.user_id.0, app_id);
+    let existing_user_conns = state
+        .db
+        .list_marketplace_user_connections(auth.user_id)
+        .unwrap_or_default();
     let now_ms = Utc::now().timestamp_millis();
 
     // Branch A: Native OpenBot Connector (`Slack`, `Discord`, `Telegram`, `WhatsApp`, `GitHub`, `X`, Vault CLIs)
     if effective_kind == "connector" {
-        let connector_id = app_id
+        let connector_id = base_app_id
             .strip_prefix("connector:")
             .or(req.slug.as_deref())
-            .unwrap_or(app_id)
+            .unwrap_or(base_app_id)
             .to_ascii_lowercase();
         let is_local_vault_cli = matches!(
             connector_id.as_str(),
@@ -1906,13 +2218,37 @@ pub async fn marketplace_connections_connect(
                 }
             };
 
+        let external_acct_id =
+            extract_external_account_id_from_meta(&out_meta, &verified_account);
+        let req_alias = req
+            .account_alias
+            .as_deref()
+            .or_else(|| req.metadata.get(META_ACCOUNT_ALIAS).map(String::as_str));
+        let (target_app_id, is_default) = resolve_target_connection_app_id(
+            &existing_user_conns,
+            app_id,
+            req_alias,
+            Some(&verified_account),
+            external_acct_id.as_deref(),
+            req.add_account,
+            req.set_default,
+        );
+        stamp_multi_account_metadata(
+            &mut out_meta,
+            base_app_id,
+            req_alias,
+            external_acct_id.as_deref(),
+            is_default,
+        );
+        let server_id = mcp_server_id_for_user_app(auth.user_id.0, &target_app_id);
+
         let incoming_cred = req.credential.clone().unwrap_or_default();
         let is_github_pat = connector_id == "github"
             && (incoming_cred.trim().starts_with("ghp_")
                 || incoming_cred.trim().starts_with("github_pat_"));
         let prev_secret = state
             .db
-            .get_marketplace_user_connection_with_secret(auth.user_id, app_id)
+            .get_marketplace_user_connection_with_secret(auth.user_id, &target_app_id)
             .ok()
             .flatten()
             .map(|prev| prev.secret);
@@ -1978,7 +2314,7 @@ pub async fn marketplace_connections_connect(
         let transport = if is_local_vault_cli { "stdio" } else { "http" };
         let dto = match state.db.upsert_marketplace_user_connection(
             auth.user_id,
-            app_id,
+            &target_app_id,
             "connector",
             &effective_name,
             &status,
@@ -1995,11 +2331,14 @@ pub async fn marketplace_connections_connect(
             Ok(d) => d,
             Err(err) => return map_telegram_err(err),
         };
+        if is_default {
+            clear_sibling_default_flags(&state.db, auth.user_id, base_app_id, &target_app_id);
+        }
         let synced_local_token = (connector_id == "github" && !incoming_cred.trim().is_empty())
             .then_some(incoming_cred);
         let install_count = state
             .db
-            .increment_marketplace_app_installs(app_id)
+            .increment_marketplace_app_installs(base_app_id)
             .unwrap_or(0);
         sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
         register_live_connection_in_mcp_registry_with_policy(
@@ -2180,9 +2519,10 @@ pub async fn marketplace_connections_connect(
                     value: h.value.clone(),
                 })
                 .collect();
+            let probe_server_id = mcp_server_id_for_user_app(auth.user_id.0, app_id);
             let probe = probe_http_mcp_endpoint(
                 &client,
-                &server_id,
+                &probe_server_id,
                 &effective_name,
                 target_url,
                 &kv_headers,
@@ -2233,9 +2573,33 @@ pub async fn marketplace_connections_connect(
         }
     }
 
+    let req_alias = req
+        .account_alias
+        .as_deref()
+        .or_else(|| out_metadata.get(META_ACCOUNT_ALIAS).map(String::as_str))
+        .map(str::to_string);
+    let ext_acct_id = out_metadata.get(META_EXTERNAL_ACCOUNT_ID).cloned();
+    let (target_app_id, is_default) = resolve_target_connection_app_id(
+        &existing_user_conns,
+        app_id,
+        req_alias.as_deref(),
+        req.account_label.as_deref(),
+        ext_acct_id.as_deref(),
+        req.add_account,
+        req.set_default,
+    );
+    stamp_multi_account_metadata(
+        &mut out_metadata,
+        base_app_id,
+        req_alias.as_deref(),
+        ext_acct_id.as_deref(),
+        is_default,
+    );
+    let server_id = mcp_server_id_for_user_app(auth.user_id.0, &target_app_id);
+
     let existing_mcp_refresh = state
         .db
-        .get_marketplace_user_connection_with_secret(auth.user_id, app_id)
+        .get_marketplace_user_connection_with_secret(auth.user_id, &target_app_id)
         .ok()
         .flatten()
         .and_then(|prev| prev.secret.refresh_token)
@@ -2272,12 +2636,13 @@ pub async fn marketplace_connections_connect(
     let account_label = req
         .account_label
         .clone()
+        .or_else(|| req_alias.clone())
         .or_else(|| endpoint.clone())
         .or_else(|| Some(effective_name.clone()));
 
     let dto = match state.db.upsert_marketplace_user_connection(
         auth.user_id,
-        app_id,
+        &target_app_id,
         &effective_kind,
         &effective_name,
         &status,
@@ -2294,6 +2659,9 @@ pub async fn marketplace_connections_connect(
         Ok(d) => d,
         Err(err) => return map_telegram_err(err),
     };
+    if is_default {
+        clear_sibling_default_flags(&state.db, auth.user_id, base_app_id, &target_app_id);
+    }
 
     let install_count = if status == "connected" {
         sync_mcp_servers_db_row(&state.db, auth.user_id.0, &dto, &server_id);
@@ -2312,7 +2680,7 @@ pub async fn marketplace_connections_connect(
             .notify_tools_list_changed_for_user(auth.user_id.0);
         state
             .db
-            .increment_marketplace_app_installs(app_id)
+            .increment_marketplace_app_installs(base_app_id)
             .unwrap_or(0)
     } else {
         listing.map(|l| l.install_count).unwrap_or(0)
@@ -2355,17 +2723,7 @@ pub async fn marketplace_connection_probe(
         .unwrap_or_else(|| mcp_server_id_for_user_app(auth.user_id.0, &app_id));
 
     if hydrated.dto.kind == "connector" {
-        let connector_id = hydrated
-            .dto
-            .metadata
-            .get("connector_id")
-            .cloned()
-            .unwrap_or_else(|| {
-                app_id
-                    .strip_prefix("connector:")
-                    .unwrap_or(&app_id)
-                    .to_string()
-            });
+        let connector_id = connector_id_for_connection(&hydrated.dto);
         if connector_id == "github" {
             let _ = maybe_proactively_refresh_github_connection(
                 &state.db,
@@ -2493,6 +2851,18 @@ pub async fn marketplace_connection_probe(
                         hydrated.secret.clone()
                     })
                     .unwrap_or_else(|| hydrated.secret.clone());
+                for preserve_key in [
+                    META_BASE_APP_ID,
+                    META_ACCOUNT_ALIAS,
+                    META_EXTERNAL_ACCOUNT_ID,
+                    META_IS_DEFAULT,
+                ] {
+                    if let Some(val) = hydrated.dto.metadata.get(preserve_key) {
+                        v.metadata
+                            .entry(preserve_key.to_string())
+                            .or_insert_with(|| val.clone());
+                    }
+                }
                 if connector_id == "github" {
                     v.metadata.remove(META_REFRESH_TOKEN_REVOKED);
                 }
@@ -2539,7 +2909,7 @@ pub async fn marketplace_connection_probe(
                         connection: dto,
                         install_count: state
                             .db
-                            .get_marketplace_app_for_viewer(&app_id, Some(auth.user_id.0 as i64))
+                            .get_marketplace_app_for_viewer(base_app_id_for(&app_id), Some(auth.user_id.0 as i64))
                             .ok()
                             .flatten()
                             .map(|a| a.install_count)
@@ -2717,7 +3087,7 @@ pub async fn marketplace_connection_probe(
             connection: dto,
             install_count: state
                 .db
-                .get_marketplace_app_for_viewer(&app_id, Some(auth.user_id.0 as i64))
+                .get_marketplace_app_for_viewer(base_app_id_for(&app_id), Some(auth.user_id.0 as i64))
                 .ok()
                 .flatten()
                 .map(|a| a.install_count)
@@ -3059,21 +3429,62 @@ pub async fn marketplace_connection_call(
             );
         }
     };
-    let exists = match state
-        .db
-        .get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
-    {
-        Ok(v) => v.is_some(),
-        Err(err) => return map_telegram_err(err),
+    let account_sel = req
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_app_id = if let Some(sel) = account_sel {
+        let base_id = base_app_id_for(&app_id);
+        let conns = match state.db.list_marketplace_user_connections(auth.user_id) {
+            Ok(list) => list,
+            Err(err) => return map_telegram_err(err),
+        };
+        let Some(matched) = conns
+            .into_iter()
+            .find(|c| base_app_id_for(&c.app_id) == base_id && connection_matches_account_selector(c, sel))
+        else {
+            return err_resp(
+                StatusCode::NOT_FOUND,
+                "account_not_found",
+                &format!("Account `{sel}` not found for `{base_id}`."),
+            );
+        };
+        matched.app_id
+    } else {
+        match state
+            .db
+            .get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
+        {
+            Ok(Some(_)) => app_id.clone(),
+            Ok(None) => {
+                let base_id = base_app_id_for(&app_id);
+                let mut siblings: Vec<MarketplaceConnectionDto> = state
+                    .db
+                    .list_marketplace_user_connections(auth.user_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| base_app_id_for(&c.app_id) == base_id)
+                    .collect();
+                siblings.sort_by(|a, b| {
+                    is_default_account_connection(b)
+                        .cmp(&is_default_account_connection(a))
+                        .then_with(|| a.connected_at_ms.cmp(&b.connected_at_ms))
+                        .then_with(|| a.app_id.cmp(&b.app_id))
+                });
+                let Some(first) = siblings.first() else {
+                    return err_resp(StatusCode::NOT_FOUND, "not_found", "Connection not found.");
+                };
+                first.app_id.clone()
+            }
+            Err(err) => return map_telegram_err(err),
+        }
     };
-    if !exists {
-        return err_resp(StatusCode::NOT_FOUND, "not_found", "Connection not found.");
-    }
 
     let res = execute_user_marketplace_connection_tool(
         &state,
         auth.user_id,
-        &app_id,
+        &target_app_id,
         &req.tool_name,
         &req.arguments,
         false,
@@ -3084,7 +3495,7 @@ pub async fn marketplace_connection_call(
         Ok(val) => (
             StatusCode::OK,
             Json(CallMarketplaceToolResponse {
-                app_id,
+                app_id: target_app_id,
                 tool_name: req.tool_name,
                 is_error: false,
                 result: val,
@@ -3098,7 +3509,7 @@ pub async fn marketplace_connection_call(
             (
                 StatusCode::OK,
                 Json(CallMarketplaceToolResponse {
-                    app_id,
+                    app_id: target_app_id,
                     tool_name: req.tool_name,
                     is_error: true,
                     result: json!({ "error": err_msg }),
@@ -3131,6 +3542,11 @@ pub async fn marketplace_connection_disconnect(
             } else if let Ok(mut reg) = state.mcp_registry.write() {
                 reg.remove_integration(&app_id);
             }
+            promote_next_default_account_if_needed(
+                &state.db,
+                auth.user_id,
+                base_app_id_for(&app_id),
+            );
             state
                 .mcp_sessions
                 .notify_tools_list_changed_for_user(auth.user_id.0);
@@ -3147,6 +3563,135 @@ pub async fn marketplace_connection_disconnect(
             .into_response(),
         Err(err) => map_telegram_err(err),
     }
+}
+
+/// `PATCH /api/v1/marketplace/connections/{app_id}` — updates multi-account metadata
+/// (`accountAlias`, `accountLabel`, `setDefault`) on an existing user connection.
+pub async fn marketplace_connection_update_account(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(app_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let req: UpdateMarketplaceConnectionAccountRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                &format!("Malformed account update payload: {e}"),
+            );
+        }
+    };
+    let Some(mut hydrated) = (match state
+        .db
+        .get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
+    {
+        Ok(v) => v,
+        Err(err) => return map_telegram_err(err),
+    }) else {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "Connection not found.");
+    };
+
+    let base_id = base_app_id_for(&app_id).to_string();
+    hydrated
+        .dto
+        .metadata
+        .insert(META_BASE_APP_ID.to_string(), base_id.clone());
+    if let Some(ref alias) = req.account_alias {
+        let trimmed = alias.trim();
+        if trimmed.is_empty() {
+            hydrated.dto.metadata.remove(META_ACCOUNT_ALIAS);
+        } else {
+            hydrated
+                .dto
+                .metadata
+                .insert(META_ACCOUNT_ALIAS.to_string(), trimmed.to_string());
+        }
+    }
+    if let Some(ref label) = req.account_label {
+        let trimmed = label.trim();
+        hydrated.dto.account_label = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let set_default = req.set_default == Some(true);
+    if set_default {
+        hydrated
+            .dto
+            .metadata
+            .insert(META_IS_DEFAULT.to_string(), "true".to_string());
+    }
+
+    let dto = match state.db.upsert_marketplace_user_connection(
+        auth.user_id,
+        &app_id,
+        &hydrated.dto.kind,
+        &hydrated.dto.name,
+        &hydrated.dto.status,
+        hydrated.dto.account_label.as_deref(),
+        hydrated.dto.endpoint.as_deref(),
+        &hydrated.dto.transport,
+        hydrated.dto.mcp_server_id.as_deref(),
+        &hydrated.secret,
+        &hydrated.dto.metadata,
+        &hydrated.dto.discovered_tools,
+        hydrated.dto.last_error.as_deref(),
+        hydrated.dto.verified_at_ms,
+    ) {
+        Ok(d) => d,
+        Err(err) => return map_telegram_err(err),
+    };
+    if set_default {
+        clear_sibling_default_flags(&state.db, auth.user_id, &base_id, &app_id);
+    }
+    state
+        .mcp_sessions
+        .notify_tools_list_changed_for_user(auth.user_id.0);
+    (StatusCode::OK, Json(json!({ "connection": dto }))).into_response()
+}
+
+/// `POST /api/v1/marketplace/connections/{app_id}/default` — sets a connected account as the
+/// default account for its connector family (`base_app_id`).
+pub async fn marketplace_connection_set_default(
+    auth: AuthBearer,
+    State(state): State<Arc<AppState>>,
+    Path(app_id): Path<String>,
+) -> Response {
+    let Some(hydrated) = (match state
+        .db
+        .get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
+    {
+        Ok(v) => v,
+        Err(err) => return map_telegram_err(err),
+    }) else {
+        return err_resp(StatusCode::NOT_FOUND, "not_found", "Connection not found.");
+    };
+    let base_id = base_app_id_for(&app_id).to_string();
+    let _ = state
+        .db
+        .update_marketplace_user_connection_status_and_metadata(
+            auth.user_id,
+            &app_id,
+            &hydrated.dto.status,
+            hydrated.dto.last_error.as_deref(),
+            &[(META_BASE_APP_ID, &base_id), (META_IS_DEFAULT, "true")],
+            &[],
+        );
+    clear_sibling_default_flags(&state.db, auth.user_id, &base_id, &app_id);
+    state
+        .mcp_sessions
+        .notify_tools_list_changed_for_user(auth.user_id.0);
+    let updated = state
+        .db
+        .get_marketplace_user_connection_with_secret(auth.user_id, &app_id)
+        .ok()
+        .flatten()
+        .map(|h| h.dto)
+        .unwrap_or(hydrated.dto);
+    (
+        StatusCode::OK,
+        Json(json!({ "connection": updated, "defaultAppId": app_id })),
+    )
+        .into_response()
 }
 
 /// `POST /api/v1/marketplace/agents/{slug}/install` — records a real agent install count increment.
@@ -3202,6 +3747,8 @@ pub struct PendingConnectorOAuthAttempt {
     pub client_secret: String,
     pub redirect_uri: String,
     pub return_url: Option<String>,
+    pub account_alias: Option<String>,
+    pub add_account: Option<bool>,
     pub pkce_verifier: Option<String>,
     pub app_slug: Option<String>,
     pub pair_code: Option<String>,
@@ -3480,6 +4027,13 @@ pub async fn marketplace_connector_oauth_start(
         "https://connect.ombhrum.com".to_string()
     };
     let return_url = sanitize_loopback_return_url(req.return_url.as_deref());
+    let req_account_alias = req
+        .account_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let req_add_account = req.add_account;
     let attempt_id = uuid::Uuid::new_v4().simple().to_string();
     let expires_at_ms = Utc::now().timestamp_millis() + OAUTH_ATTEMPT_TTL_MS;
     let expires_in_secs = (OAUTH_ATTEMPT_TTL_MS / 1000) as u64;
@@ -3544,6 +4098,8 @@ pub async fn marketplace_connector_oauth_start(
                     client_secret,
                     redirect_uri,
                     return_url,
+                    account_alias: req_account_alias.clone(),
+                    add_account: req_add_account,
                     pkce_verifier: Some(pkce.code_verifier),
                     app_slug: Some(app_slug),
                     pair_code: None,
@@ -3608,6 +4164,8 @@ pub async fn marketplace_connector_oauth_start(
                     client_secret,
                     redirect_uri,
                     return_url,
+                    account_alias: req_account_alias.clone(),
+                    add_account: req_add_account,
                     pkce_verifier: None,
                     app_slug: None,
                     pair_code: None,
@@ -3672,6 +4230,8 @@ pub async fn marketplace_connector_oauth_start(
                     client_secret,
                     redirect_uri,
                     return_url,
+                    account_alias: req_account_alias.clone(),
+                    add_account: req_add_account,
                     pkce_verifier: None,
                     app_slug: None,
                     pair_code: None,
@@ -3735,6 +4295,8 @@ pub async fn marketplace_connector_oauth_start(
                     client_secret: String::new(),
                     redirect_uri: String::new(),
                     return_url,
+                    account_alias: req_account_alias.clone(),
+                    add_account: req_add_account,
                     pkce_verifier: None,
                     app_slug: None,
                     pair_code: Some(pair_code.clone()),
@@ -3834,9 +4396,31 @@ pub async fn marketplace_connector_oauth_start(
                                             tg_base.to_string(),
                                         ),
                                     };
+                                    let mut out_meta = out_meta;
+                                    let existing_tg = bg_state
+                                        .db
+                                        .list_marketplace_user_connections(bg_user_id)
+                                        .unwrap_or_default();
+                                    let ext_tg = (!chat_id.is_empty()).then_some(chat_id.as_str());
+                                    let (tg_app_id, tg_is_def) = resolve_target_connection_app_id(
+                                        &existing_tg,
+                                        "connector:telegram",
+                                        req_account_alias.as_deref(),
+                                        Some(&label),
+                                        ext_tg,
+                                        req_add_account,
+                                        None,
+                                    );
+                                    stamp_multi_account_metadata(
+                                        &mut out_meta,
+                                        "connector:telegram",
+                                        req_account_alias.as_deref(),
+                                        ext_tg,
+                                        tg_is_def,
+                                    );
                                     let server_id = mcp_server_id_for_user_app(
                                         bg_user_id.0,
-                                        "connector:telegram",
+                                        &tg_app_id,
                                     );
                                     let secret = StoredConnectorSecret {
                                         credential: bot_token.clone(),
@@ -3845,7 +4429,7 @@ pub async fn marketplace_connector_oauth_start(
                                     let now_ms = Utc::now().timestamp_millis();
                                     if let Ok(dto) = bg_state.db.upsert_marketplace_user_connection(
                                         bg_user_id,
-                                        "connector:telegram",
+                                        &tg_app_id,
                                         "connector",
                                         "Telegram",
                                         "connected",
@@ -3859,6 +4443,14 @@ pub async fn marketplace_connector_oauth_start(
                                         None,
                                         Some(now_ms),
                                     ) {
+                                        if tg_is_def {
+                                            clear_sibling_default_flags(
+                                                &bg_state.db,
+                                                bg_user_id,
+                                                "connector:telegram",
+                                                &tg_app_id,
+                                            );
+                                        }
                                         let cnt = bg_state
                                             .db
                                             .increment_marketplace_app_installs(
@@ -4068,8 +4660,29 @@ pub async fn marketplace_github_oauth_callback(
         .then(|| attempt.client_secret.clone());
 
     let tools_proto = to_proto_tools(&verified.tools);
-    let app_id = "connector:github";
-    let server_id = mcp_server_id_for_user_app(attempt.user_id.0, app_id);
+    let base_app_id = "connector:github";
+    let existing_conns = state
+        .db
+        .list_marketplace_user_connections(attempt.user_id)
+        .unwrap_or_default();
+    let ext_gh_id = extract_external_account_id_from_meta(&verified_meta, &verified.verified_account);
+    let (target_app_id, is_default) = resolve_target_connection_app_id(
+        &existing_conns,
+        base_app_id,
+        attempt.account_alias.as_deref(),
+        Some(&verified.verified_account),
+        ext_gh_id.as_deref(),
+        attempt.add_account,
+        None,
+    );
+    stamp_multi_account_metadata(
+        &mut verified_meta,
+        base_app_id,
+        attempt.account_alias.as_deref(),
+        ext_gh_id.as_deref(),
+        is_default,
+    );
+    let server_id = mcp_server_id_for_user_app(attempt.user_id.0, &target_app_id);
     let secret = StoredConnectorSecret {
         credential: token_set.access_token.clone(),
         headers: Vec::new(),
@@ -4092,7 +4705,7 @@ pub async fn marketplace_github_oauth_callback(
     };
     let dto = match state.db.upsert_marketplace_user_connection(
         attempt.user_id,
-        app_id,
+        &target_app_id,
         "connector",
         "GitHub",
         &verified.status,
@@ -4119,9 +4732,12 @@ pub async fn marketplace_github_oauth_callback(
                 .into_response();
         }
     };
+    if is_default {
+        clear_sibling_default_flags(&state.db, attempt.user_id, base_app_id, &target_app_id);
+    }
     let install_count = state
         .db
-        .increment_marketplace_app_installs(app_id)
+        .increment_marketplace_app_installs(base_app_id)
         .unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
     register_live_connection_in_mcp_registry_with_policy(
@@ -4354,8 +4970,30 @@ pub async fn marketplace_slack_oauth_callback(
             ),
         };
 
-    let app_id = "connector:slack";
-    let server_id = mcp_server_id_for_user_app(attempt.user_id.0, app_id);
+    let mut out_meta = out_meta;
+    let base_app_id = "connector:slack";
+    let existing_conns = state
+        .db
+        .list_marketplace_user_connections(attempt.user_id)
+        .unwrap_or_default();
+    let ext_slack_id = extract_external_account_id_from_meta(&out_meta, &verified_account);
+    let (target_app_id, is_default) = resolve_target_connection_app_id(
+        &existing_conns,
+        base_app_id,
+        attempt.account_alias.as_deref(),
+        Some(&verified_account),
+        ext_slack_id.as_deref(),
+        attempt.add_account,
+        None,
+    );
+    stamp_multi_account_metadata(
+        &mut out_meta,
+        base_app_id,
+        attempt.account_alias.as_deref(),
+        ext_slack_id.as_deref(),
+        is_default,
+    );
+    let server_id = mcp_server_id_for_user_app(attempt.user_id.0, &target_app_id);
     let secret = StoredConnectorSecret {
         credential: access_token,
         ..Default::default()
@@ -4363,7 +5001,7 @@ pub async fn marketplace_slack_oauth_callback(
     let now_ms = Utc::now().timestamp_millis();
     let dto = match state.db.upsert_marketplace_user_connection(
         attempt.user_id,
-        app_id,
+        &target_app_id,
         "connector",
         "Slack",
         "connected",
@@ -4390,9 +5028,12 @@ pub async fn marketplace_slack_oauth_callback(
                 .into_response();
         }
     };
+    if is_default {
+        clear_sibling_default_flags(&state.db, attempt.user_id, base_app_id, &target_app_id);
+    }
     let install_count = state
         .db
-        .increment_marketplace_app_installs(app_id)
+        .increment_marketplace_app_installs(base_app_id)
         .unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
     register_live_connection_in_mcp_registry_with_policy(
@@ -4612,8 +5253,30 @@ pub async fn marketplace_discord_oauth_callback(
             )
         };
 
-    let app_id = "connector:discord";
-    let server_id = mcp_server_id_for_user_app(attempt.user_id.0, app_id);
+    let mut out_meta = out_meta;
+    let base_app_id = "connector:discord";
+    let existing_conns = state
+        .db
+        .list_marketplace_user_connections(attempt.user_id)
+        .unwrap_or_default();
+    let ext_discord_id = extract_external_account_id_from_meta(&out_meta, &verified_account);
+    let (target_app_id, is_default) = resolve_target_connection_app_id(
+        &existing_conns,
+        base_app_id,
+        attempt.account_alias.as_deref(),
+        Some(&verified_account),
+        ext_discord_id.as_deref(),
+        attempt.add_account,
+        None,
+    );
+    stamp_multi_account_metadata(
+        &mut out_meta,
+        base_app_id,
+        attempt.account_alias.as_deref(),
+        ext_discord_id.as_deref(),
+        is_default,
+    );
+    let server_id = mcp_server_id_for_user_app(attempt.user_id.0, &target_app_id);
     let secret = StoredConnectorSecret {
         credential: if conn_status == "connected" {
             effective_cred
@@ -4624,7 +5287,7 @@ pub async fn marketplace_discord_oauth_callback(
     };
     let dto = match state.db.upsert_marketplace_user_connection(
         attempt.user_id,
-        app_id,
+        &target_app_id,
         "connector",
         "Discord",
         conn_status,
@@ -4651,6 +5314,9 @@ pub async fn marketplace_discord_oauth_callback(
                 .into_response();
         }
     };
+    if is_default {
+        clear_sibling_default_flags(&state.db, attempt.user_id, base_app_id, &target_app_id);
+    }
     if conn_status != "connected" {
         let msg = conn_error.unwrap_or_else(|| {
             "Discord Bot Token is required to finish connecting.".to_string()
@@ -4666,7 +5332,7 @@ pub async fn marketplace_discord_oauth_callback(
     }
     let install_count = state
         .db
-        .increment_marketplace_app_installs(app_id)
+        .increment_marketplace_app_installs(base_app_id)
         .unwrap_or(0);
     sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
     register_live_connection_in_mcp_registry_with_policy(
@@ -4745,4 +5411,138 @@ pub async fn marketplace_oauth_attempt_status(
         }),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod multi_account_tests {
+    use super::*;
+
+    fn mk_conn(
+        app_id: &str,
+        label: &str,
+        alias: Option<&str>,
+        ext_id: Option<&str>,
+        is_default: bool,
+    ) -> MarketplaceConnectionDto {
+        let mut meta = BTreeMap::new();
+        meta.insert(META_BASE_APP_ID.into(), base_app_id_for(app_id).into());
+        if let Some(a) = alias {
+            meta.insert(META_ACCOUNT_ALIAS.into(), a.into());
+        }
+        if let Some(e) = ext_id {
+            meta.insert(META_EXTERNAL_ACCOUNT_ID.into(), e.into());
+        }
+        if is_default {
+            meta.insert(META_IS_DEFAULT.into(), "true".into());
+        }
+        MarketplaceConnectionDto {
+            app_id: app_id.into(),
+            kind: "connector".into(),
+            name: "GitHub".into(),
+            status: "connected".into(),
+            account_label: Some(label.into()),
+            endpoint: Some("https://api.github.com".into()),
+            transport: "http".into(),
+            mcp_server_id: None,
+            discovered_tools: vec![],
+            last_error: None,
+            metadata: meta,
+            connected_at_ms: 1,
+            verified_at_ms: Some(1),
+        }
+    }
+
+    #[test]
+    fn resolves_first_idempotent_additional_and_overwrite_accounts() {
+        // 1. First account keeps base_app_id and becomes default.
+        let (id1, def1) = resolve_target_connection_app_id(
+            &[],
+            "connector:github",
+            Some("personal"),
+            Some("@alice"),
+            Some("alice"),
+            None,
+            None,
+        );
+        assert_eq!(id1, "connector:github");
+        assert!(def1);
+
+        let existing = vec![mk_conn(
+            "connector:github",
+            "@alice",
+            Some("personal"),
+            Some("alice"),
+            true,
+        )];
+
+        // 2. Re-authorizing same external account updates in place (idempotent).
+        let (id_reauth, def_reauth) = resolve_target_connection_app_id(
+            &existing,
+            "connector:github",
+            None,
+            Some("@alice"),
+            Some("alice"),
+            Some(true),
+            None,
+        );
+        assert_eq!(id_reauth, "connector:github");
+        assert!(def_reauth);
+
+        // 3. Connecting a second different account allocates `<base>@<alias>`.
+        let (id2, def2) = resolve_target_connection_app_id(
+            &existing,
+            "connector:github",
+            Some("work"),
+            Some("@alice-corp"),
+            Some("alice-corp"),
+            Some(true),
+            None,
+        );
+        assert_eq!(id2, "connector:github@work");
+        assert!(!def2);
+
+        // 4. Collision deduplicates with `_2`.
+        let existing2 = vec![
+            existing[0].clone(),
+            mk_conn(
+                "connector:github@work",
+                "@alice-corp",
+                Some("work"),
+                Some("alice-corp"),
+                false,
+            ),
+        ];
+        let (id3, def3) = resolve_target_connection_app_id(
+            &existing2,
+            "connector:github",
+            None,
+            Some("@work"),
+            Some("work-org-2"),
+            Some(true),
+            Some(true),
+        );
+        assert_eq!(id3, "connector:github@work_2");
+        assert!(def3);
+
+        // 5. Explicit overwrite (`add_account: Some(false)`) targets default account.
+        let (id_ow, def_ow) = resolve_target_connection_app_id(
+            &existing2,
+            "connector:github",
+            None,
+            Some("@charlie"),
+            Some("charlie"),
+            Some(false),
+            None,
+        );
+        assert_eq!(id_ow, "connector:github");
+        assert!(def_ow);
+    }
+
+    #[test]
+    fn connector_id_strips_scoped_account_suffix() {
+        let conn = mk_conn("connector:github@work", "@corp", Some("work"), None, false);
+        assert_eq!(connector_id_for_connection(&conn), "github");
+        assert_eq!(base_app_id_for(&conn.app_id), "connector:github");
+        assert_eq!(account_key_for(&conn.app_id), Some("work"));
+    }
 }

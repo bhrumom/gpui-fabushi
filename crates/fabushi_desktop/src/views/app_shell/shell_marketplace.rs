@@ -1243,6 +1243,7 @@ impl AppShell {
                                 metadata: meta,
                                 verify_live: false,
                                 local_discovered_tools: proto_tools,
+                                ..Default::default()
                             };
                             if let Ok(resp) =
                                 client.http_client.connect_marketplace_app(&token, &req).await
@@ -1356,6 +1357,7 @@ impl AppShell {
                                 metadata: meta,
                                 verify_live: false,
                                 local_discovered_tools: proto_tools,
+                                ..Default::default()
                             };
                             if let Ok(resp) =
                                 client.http_client.connect_marketplace_app(&token, &req).await
@@ -1406,6 +1408,7 @@ impl AppShell {
             metadata: BTreeMap::new(),
             verify_live: true,
             local_discovered_tools: Vec::new(),
+            ..Default::default()
         };
         self.execute_live_server_connect(req, Some(slug), override_url, cx);
     }
@@ -1457,6 +1460,7 @@ impl AppShell {
             metadata: BTreeMap::new(),
             verify_live: true,
             local_discovered_tools: Vec::new(),
+            ..Default::default()
         };
         self.execute_live_server_connect(req, None, override_url, cx);
     }
@@ -1637,6 +1641,7 @@ impl AppShell {
                         metadata,
                         verify_live: true,
                         local_discovered_tools: Vec::new(),
+                        ..Default::default()
                     };
                     shell.execute_live_server_connect(req, None, None, scx);
                 }
@@ -1661,6 +1666,7 @@ impl AppShell {
                         metadata: BTreeMap::new(),
                         verify_live: true,
                         local_discovered_tools: Vec::new(),
+                        ..Default::default()
                     };
                     shell.execute_live_server_connect(req, None, None, scx);
                 }
@@ -1778,6 +1784,7 @@ impl AppShell {
                                 metadata,
                                 verify_live: false,
                                 local_discovered_tools: tools,
+                                ..Default::default()
                             };
                             if let Ok(resp) =
                                 client.http_client.connect_marketplace_app(&token, &req).await
@@ -1851,6 +1858,7 @@ impl AppShell {
             metadata,
             verify_live: true,
             local_discovered_tools: Vec::new(),
+            ..Default::default()
         };
         self.execute_live_server_connect(req, None, None, cx);
     }
@@ -3089,6 +3097,7 @@ impl AppShell {
                         metadata: meta,
                         verify_live: true,
                         local_discovered_tools: Vec::new(),
+                        ..Default::default()
                     };
                     shell.execute_live_server_connect(req, None, None, scx);
                 }
@@ -3148,6 +3157,7 @@ impl AppShell {
             place,
             custom_client_id,
             custom_client_secret,
+            ..Default::default()
         };
         let (url_tx, mut url_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let cid_url = cid.clone();

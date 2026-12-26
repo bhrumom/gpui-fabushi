@@ -7,8 +7,9 @@ use crate::routes::mcp_oauth::{resolve_public_base_url, validate_target_resource
 use crate::routes::official_mcp_connectors::{
     ExposedConnectorTool, build_connectors_inventory_json, build_initialize_instructions,
     build_user_connector_tool_catalog, format_connector_call_error, format_connector_call_result,
-    is_connector_allowed, list_user_exposed_mcp_tools, resolve_connector_for_meta_call,
-    resolve_direct_connector_tool, resolve_upstream_tool_name_for_connector,
+    is_connector_allowed, list_user_exposed_mcp_tools, resolve_account_for_exposed_tool,
+    resolve_connector_for_meta_call, resolve_direct_connector_tool,
+    resolve_upstream_tool_name_for_connector,
 };
 use crate::routes::remote_assist::RemoteSessionCreate;
 use crate::search::SearchQueryParams;
@@ -1256,19 +1257,30 @@ async fn handle_tools_call(
         }
         res = async {
             if let Some(ref exposed) = direct_connector_tool {
+                let (target_app_id, forwarded_args) =
+                    match resolve_account_for_exposed_tool(exposed, &args) {
+                        Ok(resolved) => resolved,
+                        Err(err_msg) => {
+                            return Ok(format_connector_call_error(
+                                &exposed.app_id,
+                                &exposed.upstream_name,
+                                &err_msg,
+                            ));
+                        }
+                    };
                 match execute_user_marketplace_connection_tool(
                     state,
                     UserId(verified.user_id),
-                    &exposed.app_id,
+                    &target_app_id,
                     &exposed.upstream_name,
-                    &args,
+                    &forwarded_args,
                     true,
                 )
                 .await
                 {
                     Ok(val) => Ok(format_connector_call_result(val)),
                     Err(err_msg) => Ok(format_connector_call_error(
-                        &exposed.app_id,
+                        &target_app_id,
                         &exposed.upstream_name,
                         &err_msg,
                     )),
@@ -2466,6 +2478,11 @@ async fn execute_mcp_tool(
         "call_connector_tool" => {
             let connector_query = extract_arg_str(args, "connector")?;
             let requested_tool = extract_arg_str(args, "tool_name")?;
+            let account_selector = args
+                .get("account")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let tool_args = args
                 .get("arguments")
                 .cloned()
@@ -2489,12 +2506,17 @@ async fn execute_mcp_tool(
                         "db_error",
                     )
                 })?;
-            let Some(conn) = resolve_connector_for_meta_call(&conns, &connector_query) else {
+            let Some(conn) =
+                resolve_connector_for_meta_call(&conns, &connector_query, account_selector)
+            else {
+                let acct_hint = account_selector
+                    .map(|a| format!(" (account `{a}`)"))
+                    .unwrap_or_default();
                 return Err((
                     StatusCode::NOT_FOUND,
                     -32002,
                     format!(
-                        "Connected MCP connector `{connector_query}` was not found on this account"
+                        "Connected MCP connector `{connector_query}`{acct_hint} was not found on this account"
                     ),
                     "connector_not_found",
                 ));
@@ -2977,7 +2999,11 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "connector": {
                         "type": "string",
-                        "description": "Connector app_id, slug, or display name (e.g. `connector:github`, `github`, `plugin:linear`, or `GitHub`)."
+                        "description": "Connector app_id, slug, or display name (e.g. `connector:github`, `connector:github@work`, `github`, `plugin:linear`, or `GitHub`)."
+                    },
+                    "account": {
+                        "type": "string",
+                        "description": "Optional target account (alias, @handle, account key, or scoped app_id) when multiple accounts are connected for the same connector."
                     },
                     "tool_name": {
                         "type": "string",

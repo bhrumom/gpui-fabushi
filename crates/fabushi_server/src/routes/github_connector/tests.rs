@@ -343,7 +343,7 @@ async fn mock_http_covers_pr_merge_automerge_push_files_actions_and_collab() {
     .await
     .expect("enable auto-merge should succeed");
     assert_eq!(
-        auto_merge["enablePullRequestAutoMerge"]["pullRequest"]["autoMergeRequest"]["mergeMethod"],
+        auto_merge["data"]["enablePullRequestAutoMerge"]["pullRequest"]["autoMergeRequest"]["mergeMethod"],
         "SQUASH"
     );
 
@@ -379,7 +379,7 @@ async fn mock_http_covers_pr_merge_automerge_push_files_actions_and_collab() {
     )
     .await
     .expect("pr read files");
-    assert_eq!(files["count"], 1);
+    assert_eq!(files["returned"], 1);
 
     let rev = execute_github_connector_tool(
         &http,
@@ -431,11 +431,11 @@ async fn mock_http_covers_pr_merge_automerge_push_files_actions_and_collab() {
         "ghp_test_token",
         &meta,
         "github_delete_file",
-        &json!({ "owner": "o", "repo": "r", "path": "old.txt", "message": "rm old", "sha": "abc" }),
+        &json!({ "owner": "o", "repo": "r", "path": "old.txt", "message": "rm old", "branch": "main", "sha": "abc" }),
     )
     .await
     .expect("delete file");
-    assert_eq!(del["commit"]["sha"], "del_sha_99");
+    assert_eq!(del["commit_sha"], "del_sha_99");
 
     // 6. GitHub Actions workflow dispatch & tailed job logs
     let dispatched = execute_github_connector_tool(

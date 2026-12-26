@@ -517,6 +517,7 @@ pub fn sync_marketplace_into_mcp_registry_mut(
                         let req = CallMarketplaceToolRequest {
                             tool_name: tname.clone(),
                             arguments: args,
+                            account: None,
                         };
                         let app_id = app_id.clone();
                         let client = Arc::clone(&ctx.client);

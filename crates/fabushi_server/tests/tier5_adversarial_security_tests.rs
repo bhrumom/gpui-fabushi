@@ -1084,6 +1084,7 @@ async fn test_t5_p0_2_vector3_marketplace_publish_connect_probe_call_block_ssrf(
     let call_req = CallMarketplaceToolRequest {
         tool_name: "ping".into(),
         arguments: json!({}),
+        account: None,
     };
     let (st_ca, v_ca) = http_json(
         &app,

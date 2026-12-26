@@ -1285,6 +1285,9 @@ pub async fn oauth_authorize_login(
                     crate::routes::marketplace::is_remote_executable_connector(&c);
                 json!({
                     "app_id": c.app_id,
+                    "base_app_id": crate::routes::marketplace::base_app_id_for(&c.app_id),
+                    "account_alias": crate::routes::marketplace::account_alias_for(&c),
+                    "is_default": crate::routes::marketplace::is_default_account_connection(&c),
                     "name": c.name,
                     "kind": c.kind,
                     "status": c.status,
@@ -2474,6 +2477,14 @@ fn render_consent_html(
         } else {
             format!("🟠 {}", html_escape(&c.status))
         };
+        let alias_prefix = crate::routes::marketplace::account_alias_for(c)
+            .map(|a| format!(" [{}]", html_escape(a)))
+            .unwrap_or_default();
+        let default_badge = if crate::routes::marketplace::is_default_account_connection(c) {
+            " · 默认 Default"
+        } else {
+            ""
+        };
         let acct_suffix = c
             .account_label
             .as_deref()
@@ -2482,7 +2493,7 @@ fn render_consent_html(
             .map(|s| format!(" · {}", html_escape(s)))
             .unwrap_or_default();
         connector_items.push_str(&format!(
-            r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="allowed_connector_ids" value="{cid}" /><div><div>{cname}{acct_suffix} <span style="font-size:12px;color:var(--muted);">({status_dot})</span></div><div class="mono">{cid}</div></div></label>"#
+            r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="allowed_connector_ids" value="{cid}" /><div><div>{cname}{alias_prefix}{acct_suffix}{default_badge} <span style="font-size:12px;color:var(--muted);">({status_dot})</span></div><div class="mono">{cid}</div></div></label>"#
         ));
     }
     let connector_empty_hint = if connectors.is_empty() {

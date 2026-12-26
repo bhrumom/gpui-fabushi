@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use crate::db::ServerDatabase;
 use crate::db::marketplace_store::{HydratedMarketplaceConnection, StoredConnectorSecret};
 use crate::routes::mcp_oauth::resolve_public_base_url;
-use crate::routes::{err_resp, map_telegram_err};
+use crate::routes::{err_resp, map_client_err as map_telegram_err};
 use crate::server::{AppState, AuthBearer};
 
 fn build_http_client() -> reqwest::Client {

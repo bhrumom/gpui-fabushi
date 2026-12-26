@@ -35,6 +35,7 @@ pub mod fabushi_workflows;
 pub mod fapp_apps;
 pub mod fapp_moderation;
 pub mod fapp_repo;
+pub mod github_connector;
 pub mod hermes;
 pub mod hermes_opencode;
 pub mod im_parity;

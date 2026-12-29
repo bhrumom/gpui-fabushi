@@ -1,0 +1,66 @@
+# Fly.io Staging / Managed Persistent-Disk Origin Configuration
+#
+# Pairs a single managed microVM + Persistent Volume (/data) + Litestream->R2 continuous
+# backup with Cloudflare Workers (staging.ombhrum.com), R2 static offload, and Realtime TURN.
+# Estimated cost: ~$5–$7/mo with zero OS patching, zero cold start, and instant R2 failover.
+#
+# First-time setup:
+#   fly apps create fabushi-staging-origin
+#   fly volumes create fabushi_data --app fabushi-staging-origin --region sjc --size 10
+#   fly secrets set --app fabushi-staging-origin \
+#     FABUSHI_BILLING_SECRET_KEY=... \
+#     LITESTREAM_R2_ACCOUNT_ID=... \
+#     LITESTREAM_ACCESS_KEY_ID=... \
+#     LITESTREAM_SECRET_ACCESS_KEY=... \
+#     CLOUDFLARE_TURN_KEY_ID=... \
+#     CLOUDFLARE_TURN_API_TOKEN=...
+#   fly deploy --config deploy/cloud/fly.toml --image ghcr.io/bhrumom/gpui-fabushi-server:staging
+
+app = "fabushi-staging-origin"
+primary_region = "sjc"
+kill_signal = "SIGTERM"
+kill_timeout = "30s"
+
+[env]
+  HOST = "0.0.0.0"
+  PORT = "8080"
+  DATABASE_URL = "sqlite:///data/gpui_telegram.db"
+  MEDIA_STORAGE_PATH = "/data/media"
+  PUBLIC_BASE_URL = "https://staging.ombhrum.com"
+  WEBAUTHN_RP_ID = "staging.ombhrum.com"
+  WEBAUTHN_ORIGIN = "https://staging.ombhrum.com"
+  PDS_PUBLIC_URL = "https://staging.ombhrum.com"
+  PDS_HOSTNAME = "staging.ombhrum.com"
+  MCP_PUBLIC_BASE_URL = "https://staging.ombhrum.com"
+  MCP_CLIENT_METADATA_URL = "https://staging.ombhrum.com/oauth/mcp-client.json"
+  FABUSHI_TRUST_PROXY_HEADERS = "true"
+  FABUSHI_TANTIVY_WRITER_MB = "20"
+  GPUI_EXPOSE_DEBUG_OTP = "false"
+  SSRF_ALLOW_PRIVATE_NETS = "false"
+  LOG_FORMAT = "json"
+  RUST_LOG = "info"
+  LITESTREAM_ENABLED = "auto"
+  LITESTREAM_R2_BUCKET = "fabushi-staging-db-replica"
+  LITESTREAM_R2_PREFIX = "staging"
+
+[mounts]
+  source = "fabushi_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "25s"
+    interval = "15s"
+    method = "GET"
+    timeout = "5s"
+    path = "/ready"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "1gb"

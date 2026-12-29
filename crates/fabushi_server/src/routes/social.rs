@@ -1186,23 +1186,218 @@ pub async fn calls_rate(
     }
 }
 
+const CLOUDFLARE_TURN_API_ORIGIN: &str = "https://rtc.live.cloudflare.com";
+
+fn cloudflare_turn_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_secs(6))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build cloudflare realtime turn reqwest client")
+    })
+}
+
+fn is_valid_cloudflare_turn_key_id(key_id: &str) -> bool {
+    !key_id.is_empty()
+        && key_id.len() <= 128
+        && key_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NormalizedCloudflareTurnCredentials {
+    urls: Vec<String>,
+    username: String,
+    credential: String,
+    ice_servers: Vec<Value>,
+}
+
+fn parse_cloudflare_turn_response(
+    payload: &Value,
+) -> Result<NormalizedCloudflareTurnCredentials, String> {
+    let raw_servers = payload
+        .get("iceServers")
+        .ok_or_else(|| "Cloudflare TURN response missing `iceServers`".to_string())?;
+    let server_entries: Vec<Value> = match raw_servers {
+        Value::Array(arr) => arr.clone(),
+        Value::Object(_) => vec![raw_servers.clone()],
+        _ => return Err("Cloudflare TURN `iceServers` has unexpected JSON type".into()),
+    };
+    if server_entries.is_empty() {
+        return Err("Cloudflare TURN returned an empty `iceServers` list".into());
+    }
+
+    let mut urls = Vec::new();
+    let mut username = String::new();
+    let mut credential = String::new();
+    for entry in &server_entries {
+        if let Some(raw_urls) = entry.get("urls") {
+            match raw_urls {
+                Value::String(s) if !s.trim().is_empty() => urls.push(s.trim().to_string()),
+                Value::Array(arr) => {
+                    for u in arr {
+                        if let Some(s) = u.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            urls.push(s.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if username.is_empty() {
+            if let Some(u) = entry
+                .get("username")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                username = u.to_string();
+            }
+        }
+        if credential.is_empty() {
+            if let Some(c) = entry
+                .get("credential")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                credential = c.to_string();
+            }
+        }
+    }
+
+    if urls.is_empty() || username.is_empty() || credential.is_empty() {
+        return Err("Cloudflare TURN response missing urls, username, or credential".into());
+    }
+
+    Ok(NormalizedCloudflareTurnCredentials {
+        urls,
+        username,
+        credential,
+        ice_servers: server_entries,
+    })
+}
+
+async fn fetch_cloudflare_realtime_turn_credentials(
+    key_id: &str,
+    api_token: &str,
+    ttl_secs: u64,
+    user_id: UserId,
+) -> Result<NormalizedCloudflareTurnCredentials, String> {
+    if !is_valid_cloudflare_turn_key_id(key_id) {
+        return Err("Invalid CLOUDFLARE_TURN_KEY_ID format".into());
+    }
+    let clamped_ttl = ttl_secs.clamp(60, 172_800);
+    let endpoint = format!(
+        "{CLOUDFLARE_TURN_API_ORIGIN}/v1/turn/keys/{key_id}/credentials/generate-ice-servers"
+    );
+    let custom_identifier = format!("fabushi_u_{}", user_id.0);
+    let resp = cloudflare_turn_http_client()
+        .post(&endpoint)
+        .bearer_auth(api_token)
+        .json(&json!({
+            "ttl": clamped_ttl,
+            "customIdentifier": custom_identifier,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Cloudflare TURN request failed: {e}"))?;
+
+    let status = resp.status();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading Cloudflare TURN response body: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("Cloudflare TURN API returned HTTP {}", status.as_u16()));
+    }
+    let payload: Value = serde_json::from_slice(&body)
+        .map_err(|e| format!("Invalid Cloudflare TURN JSON payload: {e}"))?;
+    parse_cloudflare_turn_response(&payload)
+}
+
 pub async fn webrtc_turn_credentials_clean(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    if state.config.turn_enabled() {
+    if state.config.cloudflare_turn_enabled() {
+        let key_id = state
+            .config
+            .cloudflare_turn_key_id
+            .as_deref()
+            .unwrap_or("")
+            .trim();
+        let api_token = state
+            .config
+            .cloudflare_turn_api_token
+            .as_deref()
+            .unwrap_or("")
+            .trim();
+        let ttl_secs = state.config.cloudflare_turn_ttl_secs.clamp(60, 172_800);
+        match fetch_cloudflare_realtime_turn_credentials(key_id, api_token, ttl_secs, auth.user_id)
+            .await
+        {
+            Ok(creds) => {
+                let expires_at = Utc::now() + chrono::Duration::seconds(ttl_secs as i64);
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "turn_enabled": true,
+                        "provider": "cloudflare_realtime",
+                        "urls": creds.urls,
+                        "uris": creds.urls,
+                        "username": creds.username,
+                        "credential": creds.credential,
+                        "iceServers": creds.ice_servers,
+                        "ttl_seconds": ttl_secs,
+                        "expires_at": expires_at.to_rfc3339(),
+                    })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    phase = "webrtc_turn_credentials",
+                    provider = "cloudflare_realtime",
+                    error = %err,
+                    "Cloudflare Realtime TURN credential generation failed"
+                );
+                if !state.config.static_turn_enabled() {
+                    return err_resp(
+                        StatusCode::BAD_GATEWAY,
+                        "turn_provider_unavailable",
+                        "Cloudflare Realtime TURN credential service is temporarily unavailable",
+                    );
+                }
+            }
+        }
+    }
+
+    if state.config.static_turn_enabled() {
         let mut uris = state.config.stun_urls.clone();
         uris.extend(state.config.turn_urls.iter().cloned());
         let secret = state.config.turn_secret.as_deref().unwrap_or("");
         let token = generate_turn_token(auth.user_id, secret, uris, 12);
+        let ice_servers = vec![json!({
+            "urls": token.uris,
+            "username": token.username,
+            "credential": token.credential,
+        })];
         (
             StatusCode::OK,
             Json(json!({
                 "turn_enabled": true,
+                "provider": "coturn",
                 "urls": token.uris,
                 "uris": token.uris,
                 "username": token.username,
                 "credential": token.credential,
+                "iceServers": ice_servers,
                 "ttl_seconds": 43200,
                 "expires_at": token.expires_at.to_rfc3339(),
             })),
@@ -1214,14 +1409,60 @@ pub async fn webrtc_turn_credentials_clean(
             StatusCode::OK,
             Json(json!({
                 "turn_enabled": false,
+                "provider": "disabled",
                 "urls": uris,
                 "uris": uris,
                 "username": "",
                 "credential": "",
+                "iceServers": [],
                 "ttl_seconds": 0,
                 "expires_at": Value::Null,
             })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn validates_cloudflare_turn_key_ids_against_path_injection() {
+        assert!(is_valid_cloudflare_turn_key_id("a1b2c3d4-ef56_7890"));
+        assert!(!is_valid_cloudflare_turn_key_id(""));
+        assert!(!is_valid_cloudflare_turn_key_id("../other/path"));
+        assert!(!is_valid_cloudflare_turn_key_id("key?foo=bar"));
+    }
+
+    #[test]
+    fn parses_cloudflare_turn_array_and_object_responses() {
+        let array_payload = json!({
+            "iceServers": [{
+                "urls": [
+                    "stun:stun.cloudflare.com:3478",
+                    "turn:turn.cloudflare.com:3478?transport=udp",
+                    "turns:turn.cloudflare.com:5349?transport=tcp"
+                ],
+                "username": "u_opaque_123",
+                "credential": "c_secret_456"
+            }]
+        });
+        let parsed = parse_cloudflare_turn_response(&array_payload).expect("array payload");
+        assert_eq!(parsed.urls.len(), 3);
+        assert_eq!(parsed.username, "u_opaque_123");
+        assert_eq!(parsed.credential, "c_secret_456");
+        assert_eq!(parsed.ice_servers.len(), 1);
+
+        let obj_payload = json!({
+            "iceServers": {
+                "urls": "turns:turn.cloudflare.com:5349?transport=tcp",
+                "username": "u_legacy",
+                "credential": "c_legacy"
+            }
+        });
+        let parsed_obj = parse_cloudflare_turn_response(&obj_payload).expect("object payload");
+        assert_eq!(parsed_obj.urls, vec!["turns:turn.cloudflare.com:5349?transport=tcp"]);
+        assert_eq!(parsed_obj.username, "u_legacy");
     }
 }

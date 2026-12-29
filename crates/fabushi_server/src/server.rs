@@ -602,23 +602,29 @@ impl AppState {
             ))
         };
 
+        let tantivy_heap_bytes = config.tantivy_writer_heap_bytes();
         let search_indexer = if config.is_in_memory() {
             Arc::new(
-                crate::search::tantivy_indexer::TantivyIndexer::in_ram()
-                    .expect("Failed to initialize in-memory Tantivy index"),
+                crate::search::tantivy_indexer::TantivyIndexer::in_ram_with_heap_bytes(
+                    tantivy_heap_bytes,
+                )
+                .expect("Failed to initialize in-memory Tantivy index"),
             )
         } else {
             let idx_path =
                 std::path::PathBuf::from(config.resolve_db_path()).with_extension("tantivy");
             Arc::new(
-                crate::search::tantivy_indexer::TantivyIndexer::open_or_create(&idx_path)
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "Failed to open Tantivy search index at '{}': {}",
-                            idx_path.display(),
-                            e
-                        )
-                    }),
+                crate::search::tantivy_indexer::TantivyIndexer::open_or_create_with_heap_bytes(
+                    &idx_path,
+                    tantivy_heap_bytes,
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "Failed to open Tantivy search index at '{}': {}",
+                        idx_path.display(),
+                        e
+                    )
+                }),
             )
         };
         if search_indexer.doc_count() == 0 {
@@ -3623,6 +3629,7 @@ async fn server_status(State(state): State<Arc<AppState>>) -> Json<Value> {
         "public_base_url": base,
         "bot_api_base": format!("{base}/bot"),
         "turn_enabled": state.config.turn_enabled(),
+        "turn_provider": state.config.turn_provider_name(),
         "auth_methods": [
             "password", "split_key_v2", "phone_otp", "email_otp",
             "2fa", "qr_pair", "passkey", "alipay"

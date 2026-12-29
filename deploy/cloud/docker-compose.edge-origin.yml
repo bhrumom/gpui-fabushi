@@ -1,0 +1,101 @@
+# Portable Edge-First Origin Stack (Zero GCP, Zero Public Firewall Ports)
+#
+# Runs identically on Hetzner Cloud, Oracle Cloud ARM64, or any Linux host:
+#   - `gpui-telegram-server`: Multi-arch Rust backend + built-in Litestream WAL replication to Cloudflare R2
+#   - `cloudflared`: Outbound-only Cloudflare Tunnel connecting to `staging-origin.ombhrum.com`
+#     (Cloudflare Workers Gateway terminates TLS, WAF, OAuth 2.1, R2 static offload, and Realtime TURN)
+#
+# Usage:
+#   cp deploy/cloud/.env.staging.example .env.staging
+#   chmod 600 .env.staging
+#   docker compose -f deploy/cloud/docker-compose.edge-origin.yml --env-file .env.staging up -d
+
+services:
+  gpui-telegram-server:
+    image: ${FABUSHI_SERVER_IMAGE:-ghcr.io/bhrumom/gpui-fabushi-server:staging}
+    restart: unless-stopped
+    volumes:
+      - fabushi_data:/data
+    networks:
+      - fabushi_internal
+    expose:
+      - "8080"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      DATABASE_URL: "sqlite:///data/gpui_telegram.db"
+      MEDIA_STORAGE_PATH: "/data/media"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-https://staging.ombhrum.com}"
+      WEBAUTHN_RP_ID: "${WEBAUTHN_RP_ID:-staging.ombhrum.com}"
+      WEBAUTHN_ORIGIN: "${WEBAUTHN_ORIGIN:-https://staging.ombhrum.com}"
+      PDS_PUBLIC_URL: "${PDS_PUBLIC_URL:-https://staging.ombhrum.com}"
+      PDS_HOSTNAME: "${PDS_HOSTNAME:-staging.ombhrum.com}"
+      MCP_PUBLIC_BASE_URL: "${MCP_PUBLIC_BASE_URL:-https://staging.ombhrum.com}"
+      MCP_CLIENT_METADATA_URL: "${MCP_CLIENT_METADATA_URL:-https://staging.ombhrum.com/oauth/mcp-client.json}"
+      FABUSHI_TRUST_PROXY_HEADERS: "true"
+      FABUSHI_TANTIVY_WRITER_MB: "${FABUSHI_TANTIVY_WRITER_MB:-20}"
+      GPUI_EXPOSE_DEBUG_OTP: "${GPUI_EXPOSE_DEBUG_OTP:-false}"
+      SSRF_ALLOW_PRIVATE_NETS: "false"
+      LOG_FORMAT: "json"
+      RUST_LOG: "${RUST_LOG:-info}"
+      MAX_UPLOAD_BYTES: "${MAX_UPLOAD_BYTES:-52428800}"
+      # --- Litestream Continuous WAL Replication to Cloudflare R2 ---
+      LITESTREAM_ENABLED: "${LITESTREAM_ENABLED:-auto}"
+      LITESTREAM_R2_ACCOUNT_ID: "${LITESTREAM_R2_ACCOUNT_ID:-}"
+      LITESTREAM_R2_BUCKET: "${LITESTREAM_R2_BUCKET:-fabushi-staging-db-replica}"
+      LITESTREAM_R2_PREFIX: "${LITESTREAM_R2_PREFIX:-staging}"
+      LITESTREAM_ACCESS_KEY_ID: "${LITESTREAM_ACCESS_KEY_ID:-}"
+      LITESTREAM_SECRET_ACCESS_KEY: "${LITESTREAM_SECRET_ACCESS_KEY:-}"
+      # --- Cloudflare Realtime TURN (1,000 GB/month free; replaces self-hosted coturn) ---
+      CLOUDFLARE_TURN_KEY_ID: "${CLOUDFLARE_TURN_KEY_ID:-}"
+      CLOUDFLARE_TURN_API_TOKEN: "${CLOUDFLARE_TURN_API_TOKEN:-}"
+      CLOUDFLARE_TURN_TTL_SECS: "${CLOUDFLARE_TURN_TTL_SECS:-43200}"
+      # --- OAuth, Hosted AI & Multi-Rail Billing Secrets ---
+      FABUSHI_GITHUB_CLIENT_ID: "${FABUSHI_GITHUB_CLIENT_ID:-Iv23liL2h8S0YhSRlDgh}"
+      FABUSHI_GITHUB_APP_SLUG: "${FABUSHI_GITHUB_APP_SLUG:-fabushi-ai}"
+      FABUSHI_GITHUB_CLIENT_SECRET: "${FABUSHI_GITHUB_CLIENT_SECRET:-}"
+      FABUSHI_BILLING_SECRET_KEY: "${FABUSHI_BILLING_SECRET_KEY:-}"
+      FABUSHI_CNY_PER_USD_FEN: "${FABUSHI_CNY_PER_USD_FEN:-720}"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      FABUSHI_HOSTED_UPSTREAMS_JSON: "${FABUSHI_HOSTED_UPSTREAMS_JSON:-}"
+      STRIPE_SECRET_KEY: "${STRIPE_SECRET_KEY:-}"
+      STRIPE_WEBHOOK_SECRET: "${STRIPE_WEBHOOK_SECRET:-}"
+      ALIPAY_APP_ID: "${ALIPAY_APP_ID:-}"
+      ALIPAY_PRIVATE_KEY: "${ALIPAY_PRIVATE_KEY:-}"
+      ALIPAY_PUBLIC_KEY: "${ALIPAY_PUBLIC_KEY:-}"
+      WECHAT_MCH_ID: "${WECHAT_MCH_ID:-}"
+      WECHAT_APP_ID: "${WECHAT_APP_ID:-}"
+      WECHAT_SERIAL_NO: "${WECHAT_SERIAL_NO:-}"
+      WECHAT_PRIVATE_KEY: "${WECHAT_PRIVATE_KEY:-}"
+      WECHAT_API_V3_KEY: "${WECHAT_API_V3_KEY:-}"
+      WECHAT_PLATFORM_PUBLIC_KEY: "${WECHAT_PLATFORM_PUBLIC_KEY:-}"
+      WECHAT_USE_LIVE_API: "${WECHAT_USE_LIVE_API:-false}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/ready >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.2.0
+    restart: unless-stopped
+    depends_on:
+      gpui-telegram-server:
+        condition: service_healthy
+    networks:
+      - fabushi_internal
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN from Cloudflare Zero Trust}"
+
+volumes:
+  fabushi_data:
+
+networks:
+  fabushi_internal:
+    driver: bridge

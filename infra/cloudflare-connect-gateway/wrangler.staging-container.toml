@@ -1,0 +1,62 @@
+# Zero-Server Cloudflare Containers Staging Configuration (Workers Paid + Containers + R2)
+#
+# Runs `gpui_telegram_server` inside a Durable Object-scheduled Cloudflare Container
+# (`basic`: 1/4 vCPU, 1 GiB RAM, 4 GB ephemeral disk) with Litestream continuous WAL
+# replication to R2 (`fabushi-staging-db-replica`) and zero-egress R2 static delivery
+# (`fabushi-staging-assets`). Automatically scales to zero after 10 min of inactivity.
+#
+# Deploy:
+#   cd infra/cloudflare-connect-gateway
+#   npx --yes wrangler@4 deploy -c wrangler.staging-container.toml
+
+name = "fabushi-connect-gateway-staging"
+main = "container_worker.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[observability]
+enabled = true
+
+routes = [
+  { pattern = "staging.ombhrum.com", custom_domain = true },
+  { pattern = "staging-mcp.ombhrum.com", custom_domain = true }
+]
+
+[vars]
+DEPLOY_ENV = "staging"
+DEFAULT_PUBLIC_HOST = "staging.ombhrum.com"
+ALLOWED_PUBLIC_HOSTS = "staging.ombhrum.com,staging-mcp.ombhrum.com"
+BACKEND_MODE = "container"
+BACKEND_INSTANCE_NAME = "staging-primary"
+CONTAINER_INSTANCE_TYPE = "basic"
+CONTAINER_INACTIVITY_TIMEOUT_MS = "600000"
+PUBLIC_BASE_URL = "https://staging.ombhrum.com"
+WEBAUTHN_RP_ID = "staging.ombhrum.com"
+WEBAUTHN_ORIGIN = "https://staging.ombhrum.com"
+PDS_PUBLIC_URL = "https://staging.ombhrum.com"
+PDS_HOSTNAME = "staging.ombhrum.com"
+MCP_PUBLIC_BASE_URL = "https://staging.ombhrum.com"
+MCP_CLIENT_METADATA_URL = "https://staging.ombhrum.com/oauth/mcp-client.json"
+FABUSHI_TANTIVY_WRITER_MB = "15"
+LITESTREAM_ENABLED = "auto"
+LITESTREAM_R2_BUCKET = "fabushi-staging-db-replica"
+LITESTREAM_R2_PREFIX = "staging"
+
+[[r2_buckets]]
+binding = "ASSETS_R2"
+bucket_name = "fabushi-staging-assets"
+
+[[containers]]
+class_name = "FabushiBackendContainer"
+scheduling_policy = "durable_object"
+
+[containers.images.base]
+dockerfile = "../../Dockerfile"
+
+[[durable_objects.bindings]]
+name = "FABUSHI_BACKEND"
+class_name = "FabushiBackendContainer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["FabushiBackendContainer"]

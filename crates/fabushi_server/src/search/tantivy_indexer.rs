@@ -63,16 +63,35 @@ impl std::fmt::Debug for TantivyIndexer {
     }
 }
 
+/// Minimum and maximum Tantivy writer heap budget (Tantivy requires >= 15 MB).
+pub const MIN_TANTIVY_WRITER_HEAP_BYTES: usize = 15_000_000;
+pub const DEFAULT_TANTIVY_WRITER_HEAP_BYTES: usize = 50_000_000;
+pub const MAX_TANTIVY_WRITER_HEAP_BYTES: usize = 256_000_000;
+
 impl TantivyIndexer {
     /// Initializes an ephemeral in-memory Tantivy index (ideal for unit tests).
     pub fn in_ram() -> Result<Self> {
+        Self::in_ram_with_heap_bytes(DEFAULT_TANTIVY_WRITER_HEAP_BYTES)
+    }
+
+    /// Initializes an ephemeral in-memory Tantivy index with a bounded writer heap budget.
+    pub fn in_ram_with_heap_bytes(writer_heap_bytes: usize) -> Result<Self> {
         let fields = MessageSearchFields::new();
         let index = Index::create_in_ram(fields.schema.clone());
-        Self::init_with_index(fields, index)
+        Self::init_with_index(fields, index, writer_heap_bytes)
     }
 
     /// Initializes or opens a persistent Tantivy index at the given directory path.
     pub fn open_or_create(dir_path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_or_create_with_heap_bytes(dir_path, DEFAULT_TANTIVY_WRITER_HEAP_BYTES)
+    }
+
+    /// Initializes or opens a persistent Tantivy index with a bounded writer heap budget
+    /// (useful for 1 GiB–2 GiB edge/container deployments).
+    pub fn open_or_create_with_heap_bytes(
+        dir_path: impl AsRef<Path>,
+        writer_heap_bytes: usize,
+    ) -> Result<Self> {
         let fields = MessageSearchFields::new();
         let path = dir_path.as_ref();
         if !path.exists() {
@@ -87,11 +106,15 @@ impl TantivyIndexer {
             })?,
         };
 
-        Self::init_with_index(fields, index)
+        Self::init_with_index(fields, index, writer_heap_bytes)
     }
 
     /// Common initialization helper that starts the reader and writer actor.
-    fn init_with_index(fields: MessageSearchFields, index: Index) -> Result<Self> {
+    fn init_with_index(
+        fields: MessageSearchFields,
+        index: Index,
+        writer_heap_bytes: usize,
+    ) -> Result<Self> {
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::OnCommitWithDelay)
@@ -100,11 +123,15 @@ impl TantivyIndexer {
                 TelegramError::Internal(format!("Failed to create Tantivy reader: {e}"))
             })?;
 
-        // Allocate 50MB for writer buffer; yield briefly if a closing writer handle is releasing its dir lock.
+        let clamped_heap = writer_heap_bytes.clamp(
+            MIN_TANTIVY_WRITER_HEAP_BYTES,
+            MAX_TANTIVY_WRITER_HEAP_BYTES,
+        );
+        // Yield briefly if a closing writer handle is releasing its dir lock.
         let mut last_err = None;
         let mut writer_opt = None;
         for attempt in 0..25 {
-            match index.writer(50_000_000) {
+            match index.writer(clamped_heap) {
                 Ok(w) => {
                     writer_opt = Some(w);
                     break;
@@ -670,5 +697,17 @@ impl TantivyIndexer {
 impl Default for TantivyIndexer {
     fn default() -> Self {
         Self::in_ram().expect("Default in-memory Tantivy indexer must initialize")
+    }
+}
+
+#[cfg(test)]
+mod heap_budget_tests {
+    use super::*;
+
+    #[test]
+    fn in_ram_with_small_heap_clamps_to_minimum_and_initializes_cleanly() {
+        let idx = TantivyIndexer::in_ram_with_heap_bytes(1_000_000)
+            .expect("clamped low-RAM Tantivy writer must succeed");
+        assert_eq!(idx.doc_count(), 0);
     }
 }

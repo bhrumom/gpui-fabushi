@@ -1,9 +1,34 @@
 name = "fabushi-connect-gateway"
 main = "worker.mjs"
-compatibility_date = "2025-02-01"
+compatibility_date = "2026-12-01"
 workers_dev = false
 
 routes = [
   { pattern = "connect.ombhrum.com", custom_domain = true },
   { pattern = "mcp.ombhrum.com", custom_domain = true }
 ]
+
+[vars]
+DEPLOY_ENV = "production"
+DEFAULT_PUBLIC_HOST = "connect.ombhrum.com"
+ALLOWED_PUBLIC_HOSTS = "connect.ombhrum.com,mcp.ombhrum.com"
+BACKEND_MODE = "origin"
+
+[env.staging]
+name = "fabushi-connect-gateway-staging"
+workers_dev = true
+routes = [
+  { pattern = "staging.ombhrum.com", custom_domain = true },
+  { pattern = "staging-mcp.ombhrum.com", custom_domain = true }
+]
+
+[env.staging.vars]
+DEPLOY_ENV = "staging"
+DEFAULT_PUBLIC_HOST = "staging.ombhrum.com"
+ALLOWED_PUBLIC_HOSTS = "staging.ombhrum.com,staging-mcp.ombhrum.com"
+BACKEND_MODE = "origin"
+ORIGIN_BASE = "https://staging-origin.ombhrum.com"
+
+[[env.staging.r2_buckets]]
+binding = "ASSETS_R2"
+bucket_name = "fabushi-staging-assets"

@@ -1,0 +1,258 @@
+name: Deploy Fabushi Staging (Zero-GCP Edge-First Stack)
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/deploy-staging.yml"
+      - "Dockerfile"
+      - "deploy/cloud/**"
+      - "infra/cloudflare-connect-gateway/**"
+  workflow_dispatch:
+    inputs:
+      compute_target:
+        description: "Staging compute backend target (auto detects Fly.io / SSH / Cloudflare Containers / Edge-only)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - fly
+          - ssh
+          - cloudflare-containers
+          - edge-only
+      sync_r2_assets:
+        description: "Sync assets/market_worlds to Cloudflare R2 (fabushi-staging-assets)"
+        required: false
+        default: true
+        type: boolean
+      verify_live:
+        description: "Verify live staging endpoints after deployment (https://staging.ombhrum.com)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: fabushi-deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  validate-staging-stack:
+    name: Validate Edge Gateway, R2 Sync, Scripts & Compose
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Cloudflare Gateway Unit Tests
+        run: node --test infra/cloudflare-connect-gateway/worker.test.mjs
+
+      - name: Validate Shell Scripts, JS Syntax & R2 Asset Sync Dry-Run
+        run: |
+          bash -n deploy/cloud/entrypoint.sh
+          bash -n deploy/cloud/migrate-from-gcp.sh
+          node --check infra/cloudflare-connect-gateway/worker.mjs
+          node --check infra/cloudflare-connect-gateway/container_worker.mjs
+          node --check deploy/cloud/sync-assets-r2.mjs
+          node --check deploy/cloud/smoke-test-staging.mjs
+          node deploy/cloud/sync-assets-r2.mjs --bucket fabushi-staging-assets --dry-run
+
+      - name: Validate Portable Edge-Origin Docker Compose
+        run: |
+          CLOUDFLARE_TUNNEL_TOKEN=dummy-ci-token \
+            docker compose -f deploy/cloud/docker-compose.edge-origin.yml config --quiet
+
+  build-publish-image:
+    name: Build & Publish Multi-Arch Server Image (GHCR)
+    if: github.event_name == 'workflow_dispatch' && inputs.compute_target != 'edge-only' && inputs.compute_target != 'cloudflare-containers'
+    needs: [validate-staging-stack]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU & Docker Buildx
+        uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & Push Multi-Arch Image (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/gpui-fabushi-server:staging
+            ghcr.io/${{ github.repository_owner }}/gpui-fabushi-server:staging-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-staging:
+    name: Deploy Staging Edge (Cloudflare Workers + R2) & Compute
+    needs: [validate-staging-stack, build-publish-image]
+    if: always() && github.event_name == 'workflow_dispatch' && needs.validate-staging-stack.result == 'success' && (needs.build-publish-image.result == 'success' || needs.build-publish-image.result == 'skipped')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve Staging Compute Mode & Cloudflare Account
+        id: resolve
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          STAGING_SSH_HOST: ${{ secrets.STAGING_SSH_HOST }}
+          STAGING_SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+          REQUESTED_TARGET: ${{ inputs.compute_target }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN is required to deploy staging edge and R2."
+            exit 1
+          fi
+
+          zone_resp="$(curl -sS "https://api.cloudflare.com/client/v4/zones?name=ombhrum.com&status=active" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json")"
+          if [ "$(jq -r '.success // false' <<< "${zone_resp}")" != "true" ]; then
+            echo "::error::Failed to resolve ombhrum.com zone via Cloudflare API"
+            jq '{success,errors,messages}' <<< "${zone_resp}" >&2
+            exit 1
+          fi
+          account_id="$(jq -r '.result[0].account.id // empty' <<< "${zone_resp}")"
+          test -n "${account_id}"
+          echo "cf_account_id=${account_id}" >> "$GITHUB_OUTPUT"
+
+          target="${REQUESTED_TARGET}"
+          if [ "$target" = "auto" ]; then
+            if [ -n "${FLY_API_TOKEN:-}" ]; then
+              target="fly"
+            elif [ -n "${STAGING_SSH_HOST:-}" ] && [ -n "${STAGING_SSH_PRIVATE_KEY:-}" ]; then
+              target="ssh"
+            else
+              target="edge-only"
+            fi
+          fi
+          echo "target=${target}" >> "$GITHUB_OUTPUT"
+          echo "Resolved staging compute target: ${target}"
+
+      - name: Ensure Cloudflare R2 Buckets & Sync Market Worlds
+        if: inputs.sync_r2_assets == true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ steps.resolve.outputs.cf_account_id }}
+        run: |
+          set -euo pipefail
+          npx --yes wrangler@4 r2 bucket create fabushi-staging-assets || true
+          npx --yes wrangler@4 r2 bucket create fabushi-staging-db-replica || true
+          node deploy/cloud/sync-assets-r2.mjs --bucket fabushi-staging-assets
+
+      - name: Deploy Staging Origin to Fly.io (Persistent Volume + Litestream R2)
+        if: steps.resolve.outputs.target == 'fly'
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Run flyctl deploy (staging)
+        if: steps.resolve.outputs.target == 'fly'
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          flyctl deploy \
+            --config deploy/cloud/fly.toml \
+            --image "ghcr.io/${{ github.repository_owner }}/gpui-fabushi-server:staging-${{ github.sha }}" \
+            --remote-only
+
+      - name: Deploy Staging Origin via SSH + Cloudflare Tunnel (Hetzner / Oracle ARM64)
+        if: steps.resolve.outputs.target == 'ssh'
+        env:
+          STAGING_SSH_HOST: ${{ secrets.STAGING_SSH_HOST }}
+          STAGING_SSH_USER: ${{ secrets.STAGING_SSH_USER || 'ubuntu' }}
+          STAGING_SSH_PORT: ${{ secrets.STAGING_SSH_PORT || '22' }}
+          STAGING_SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+          IMAGE_REF: ghcr.io/${{ github.repository_owner }}/gpui-fabushi-server:staging-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$STAGING_SSH_PRIVATE_KEY" > ~/.ssh/staging_key
+          chmod 600 ~/.ssh/staging_key
+          ssh-keyscan -p "$STAGING_SSH_PORT" -H "$STAGING_SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          scp -i ~/.ssh/staging_key -P "$STAGING_SSH_PORT" \
+            deploy/cloud/docker-compose.edge-origin.yml \
+            "${STAGING_SSH_USER}@${STAGING_SSH_HOST}:/opt/fabushi-staging/docker-compose.edge-origin.yml"
+
+          ssh -i ~/.ssh/staging_key -p "$STAGING_SSH_PORT" \
+            "${STAGING_SSH_USER}@${STAGING_SSH_HOST}" bash -s <<EOF
+          set -euo pipefail
+          cd /opt/fabushi-staging
+          export FABUSHI_SERVER_IMAGE="${IMAGE_REF}"
+          docker compose -f docker-compose.edge-origin.yml --env-file .env.staging pull
+          docker compose -f docker-compose.edge-origin.yml --env-file .env.staging up -d --remove-orphans
+          docker compose -f docker-compose.edge-origin.yml ps
+          EOF
+
+      - name: Deploy Staging Cloudflare Worker Gateway (staging.ombhrum.com & staging-mcp.ombhrum.com)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ steps.resolve.outputs.cf_account_id }}
+          TARGET: ${{ steps.resolve.outputs.target }}
+          STAGING_ORIGIN_URL: ${{ vars.FABUSHI_STAGING_ORIGIN_URL || '' }}
+        run: |
+          set -euo pipefail
+          cd infra/cloudflare-connect-gateway
+          if [ "$TARGET" = "cloudflare-containers" ]; then
+            npx --yes wrangler@4 deploy -c wrangler.staging-container.toml
+          else
+            origin_url="${STAGING_ORIGIN_URL}"
+            if [ -z "$origin_url" ]; then
+              if [ "$TARGET" = "fly" ]; then
+                origin_url="https://fabushi-staging-origin.fly.dev"
+              else
+                origin_url="https://staging-origin.ombhrum.com"
+              fi
+            fi
+            npx --yes wrangler@4 deploy --env staging --var "ORIGIN_BASE:${origin_url}"
+          fi
+
+      - name: Verify Live Staging Endpoints
+        if: inputs.verify_live == true
+        env:
+          TARGET: ${{ steps.resolve.outputs.target }}
+          SYNC_R2: ${{ inputs.sync_r2_assets }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 24); do
+            if edge_json="$(curl -fsS --max-time 10 "https://staging.ombhrum.com/_edge/health" 2>/dev/null)" \
+              && jq -e '.ok == true and .env == "staging"' <<< "${edge_json}" >/dev/null; then
+              echo "Edge health OK: ${edge_json}"
+              break
+            fi
+            sleep 5
+          done
+
+          smoke_args=(--base-url https://staging.ombhrum.com --mcp-url https://staging-mcp.ombhrum.com)
+          if [ "$SYNC_R2" = "true" ]; then
+            smoke_args+=(--require-r2)
+          fi
+          if [ "$TARGET" = "edge-only" ]; then
+            smoke_args+=(--edge-only)
+          fi
+          node deploy/cloud/smoke-test-staging.mjs "${smoke_args[@]}"

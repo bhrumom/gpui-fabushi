@@ -1,0 +1,80 @@
+# Litestream v0.5+ continuous SQLite WAL replication to Cloudflare R2
+#
+# Replicates every persistent Fabushi SQLite database to Cloudflare R2 (zero egress)
+# so compute nodes (Fly.io, Hetzner, Oracle ARM64, or Cloudflare Containers) remain
+# completely replaceable without single-host data loss.
+#
+# Required env vars when LITESTREAM_R2_BUCKET is set:
+#   LITESTREAM_R2_ACCOUNT_ID       Cloudflare Account ID
+#   LITESTREAM_R2_BUCKET           Target R2 bucket (e.g. fabushi-staging-db-replica)
+#   LITESTREAM_R2_PREFIX           Key prefix (default: staging)
+#   LITESTREAM_ACCESS_KEY_ID       Scoped R2 S3 Access Key ID
+#   LITESTREAM_SECRET_ACCESS_KEY   Scoped R2 S3 Secret Access Key
+
+snapshot:
+  interval: 24h
+  retention: 168h
+
+dbs:
+  - path: /data/gpui_telegram.db
+    replica:
+      type: s3
+      bucket: ${LITESTREAM_R2_BUCKET}
+      path: ${LITESTREAM_R2_PREFIX}/gpui_telegram.db
+      endpoint: https://${LITESTREAM_R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      region: auto
+      sync-interval: 1s
+
+  - path: /data/fabushi_miniapp.db
+    replica:
+      type: s3
+      bucket: ${LITESTREAM_R2_BUCKET}
+      path: ${LITESTREAM_R2_PREFIX}/fabushi_miniapp.db
+      endpoint: https://${LITESTREAM_R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      region: auto
+      sync-interval: 2s
+
+  - path: /data/bluesky/pds.sqlite
+    replica:
+      type: s3
+      bucket: ${LITESTREAM_R2_BUCKET}
+      path: ${LITESTREAM_R2_PREFIX}/bluesky/pds.sqlite
+      endpoint: https://${LITESTREAM_R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      region: auto
+      sync-interval: 2s
+
+  - path: /data/bluesky/relay.sqlite
+    replica:
+      type: s3
+      bucket: ${LITESTREAM_R2_BUCKET}
+      path: ${LITESTREAM_R2_PREFIX}/bluesky/relay.sqlite
+      endpoint: https://${LITESTREAM_R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      region: auto
+      sync-interval: 5s
+
+  - path: /data/bluesky/appview.sqlite
+    replica:
+      type: s3
+      bucket: ${LITESTREAM_R2_BUCKET}
+      path: ${LITESTREAM_R2_PREFIX}/bluesky/appview.sqlite
+      endpoint: https://${LITESTREAM_R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      region: auto
+      sync-interval: 5s
+
+  - path: /data/bluesky/feedgen.sqlite
+    replica:
+      type: s3
+      bucket: ${LITESTREAM_R2_BUCKET}
+      path: ${LITESTREAM_R2_PREFIX}/bluesky/feedgen.sqlite
+      endpoint: https://${LITESTREAM_R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      region: auto
+      sync-interval: 5s
+
+  - path: /data/bluesky/ozone.sqlite
+    replica:
+      type: s3
+      bucket: ${LITESTREAM_R2_BUCKET}
+      path: ${LITESTREAM_R2_PREFIX}/bluesky/ozone.sqlite
+      endpoint: https://${LITESTREAM_R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+      region: auto
+      sync-interval: 5s

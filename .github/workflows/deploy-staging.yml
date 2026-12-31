@@ -358,12 +358,12 @@ jobs:
             printf '%s=%s\n' MCP_PUBLIC_BASE_URL https://staging.ombhrum.com
             printf '%s=%s\n' MCP_CLIENT_METADATA_URL https://staging.ombhrum.com/oauth/mcp-client.json
             printf '%s=%s\n' FABUSHI_TANTIVY_WRITER_MB 20
-            printf "%s='%s'\n" CLOUDFLARE_TUNNEL_TOKEN "$CLOUDFLARE_TUNNEL_TOKEN"
+            printf '%s=%s\n' CLOUDFLARE_TUNNEL_TOKEN "${CLOUDFLARE_TUNNEL_TOKEN//\$/\$\$}"
             printf '%s=%s\n' LITESTREAM_ENABLED false
-            printf "%s='%s'\n" CLOUDFLARE_TURN_KEY_ID "$CLOUDFLARE_TURN_KEY_ID"
-            printf "%s='%s'\n" CLOUDFLARE_TURN_API_TOKEN "$CLOUDFLARE_TURN_API_TOKEN"
-            printf "%s='%s'\n" FABUSHI_BILLING_SECRET_KEY "$FABUSHI_BILLING_SECRET_KEY"
-            printf "%s='%s'\n" FABUSHI_GITHUB_CLIENT_SECRET "$FABUSHI_GITHUB_CLIENT_SECRET"
+            printf '%s=%s\n' CLOUDFLARE_TURN_KEY_ID "${CLOUDFLARE_TURN_KEY_ID//\$/\$\$}"
+            printf '%s=%s\n' CLOUDFLARE_TURN_API_TOKEN "${CLOUDFLARE_TURN_API_TOKEN//\$/\$\$}"
+            printf '%s=%s\n' FABUSHI_BILLING_SECRET_KEY "${FABUSHI_BILLING_SECRET_KEY//\$/\$\$}"
+            printf '%s=%s\n' FABUSHI_GITHUB_CLIENT_SECRET "${FABUSHI_GITHUB_CLIENT_SECRET//\$/\$\$}"
           } > /opt/fabushi-staging/.env.staging
           chmod 600 /opt/fabushi-staging/.env.staging
           printf '%s' "$GHCR_TOKEN" | sudo docker login ghcr.io -u "$GHCR_USER" --password-stdin

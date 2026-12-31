@@ -1,0 +1,14 @@
+name: Diag SSH Probe (temporary)
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Probe ports
+        run: |
+          for p in 22 80 443; do
+            echo "== port $p =="
+            timeout 8 bash -c "exec 3<>/dev/tcp/168.110.19.201/$p" && echo open || echo "closed/timeout rc=$?"
+          done
+          ping -c 3 -W 3 168.110.19.201 || true

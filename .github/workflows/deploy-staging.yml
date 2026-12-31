@@ -260,13 +260,63 @@ jobs:
           STAGING_SSH_USER: ${{ secrets.STAGING_SSH_USER || 'ubuntu' }}
           STAGING_SSH_PORT: ${{ secrets.STAGING_SSH_PORT || '22' }}
           STAGING_SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+          CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.CLOUDFLARE_TUNNEL_TOKEN }}
+          FABUSHI_BILLING_SECRET_KEY: ${{ secrets.FABUSHI_BILLING_SECRET_KEY }}
+          FABUSHI_GITHUB_CLIENT_SECRET: ${{ secrets.FABUSHI_GITHUB_CLIENT_SECRET }}
+          CLOUDFLARE_TURN_KEY_ID: ${{ secrets.CLOUDFLARE_TURN_KEY_ID }}
+          CLOUDFLARE_TURN_API_TOKEN: ${{ secrets.CLOUDFLARE_TURN_API_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
           IMAGE_REF: ghcr.io/${{ github.repository_owner }}/gpui-fabushi-server:staging-${{ github.sha }}
         run: |
           set -euo pipefail
+          if [ -z "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
+            echo "::error::CLOUDFLARE_TUNNEL_TOKEN secret is required for the SSH origin (Cloudflare Zero Trust tunnel for staging-origin.ombhrum.com)."
+            exit 1
+          fi
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "$STAGING_SSH_PRIVATE_KEY" > ~/.ssh/staging_key
           chmod 600 ~/.ssh/staging_key
           ssh-keyscan -p "$STAGING_SSH_PORT" -H "$STAGING_SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          # Bootstrap a fresh VPS (idempotent): Docker + compose plugin,
+          # /opt/fabushi-staging, and .env.staging rendered from secrets.
+          ssh -i ~/.ssh/staging_key -p "$STAGING_SSH_PORT" \
+            "${STAGING_SSH_USER}@${STAGING_SSH_HOST}" \
+            "CLOUDFLARE_TUNNEL_TOKEN='${CLOUDFLARE_TUNNEL_TOKEN}' \
+             FABUSHI_BILLING_SECRET_KEY='${FABUSHI_BILLING_SECRET_KEY:-}' \
+             FABUSHI_GITHUB_CLIENT_SECRET='${FABUSHI_GITHUB_CLIENT_SECRET:-}' \
+             CLOUDFLARE_TURN_KEY_ID='${CLOUDFLARE_TURN_KEY_ID:-}' \
+             CLOUDFLARE_TURN_API_TOKEN='${CLOUDFLARE_TURN_API_TOKEN:-}' \
+             GHCR_TOKEN='${GHCR_TOKEN}' GHCR_USER='${GHCR_USER}' bash -s" <<'BOOTSTRAP'
+          set -euo pipefail
+          if ! command -v docker >/dev/null 2>&1; then
+            curl -fsSL https://get.docker.com | sudo sh
+          fi
+          sudo systemctl enable --now docker
+          sudo usermod -aG docker "$USER" || true
+          sudo mkdir -p /opt/fabushi-staging
+          sudo chown "$USER":"$USER" /opt/fabushi-staging
+          umask 077
+          cat > /opt/fabushi-staging/.env.staging <<ENVEOF
+          PUBLIC_BASE_URL=https://staging.ombhrum.com
+          WEBAUTHN_RP_ID=staging.ombhrum.com
+          WEBAUTHN_ORIGIN=https://staging.ombhrum.com
+          PDS_PUBLIC_URL=https://staging.ombhrum.com
+          PDS_HOSTNAME=staging.ombhrum.com
+          MCP_PUBLIC_BASE_URL=https://staging.ombhrum.com
+          MCP_CLIENT_METADATA_URL=https://staging.ombhrum.com/oauth/mcp-client.json
+          FABUSHI_TANTIVY_WRITER_MB=20
+          CLOUDFLARE_TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+          LITESTREAM_ENABLED=false
+          CLOUDFLARE_TURN_KEY_ID=${CLOUDFLARE_TURN_KEY_ID}
+          CLOUDFLARE_TURN_API_TOKEN=${CLOUDFLARE_TURN_API_TOKEN}
+          FABUSHI_BILLING_SECRET_KEY=${FABUSHI_BILLING_SECRET_KEY}
+          FABUSHI_GITHUB_CLIENT_SECRET=${FABUSHI_GITHUB_CLIENT_SECRET}
+          ENVEOF
+          chmod 600 /opt/fabushi-staging/.env.staging
+          printf '%s' "$GHCR_TOKEN" | sudo docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          BOOTSTRAP
 
           scp -i ~/.ssh/staging_key -P "$STAGING_SSH_PORT" \
             deploy/cloud/docker-compose.edge-origin.yml \
@@ -277,9 +327,9 @@ jobs:
           set -euo pipefail
           cd /opt/fabushi-staging
           export FABUSHI_SERVER_IMAGE="${IMAGE_REF}"
-          docker compose -f docker-compose.edge-origin.yml --env-file .env.staging pull
-          docker compose -f docker-compose.edge-origin.yml --env-file .env.staging up -d --remove-orphans
-          docker compose -f docker-compose.edge-origin.yml ps
+          sudo docker compose -f docker-compose.edge-origin.yml --env-file .env.staging pull
+          sudo docker compose -f docker-compose.edge-origin.yml --env-file .env.staging up -d --remove-orphans
+          sudo docker compose -f docker-compose.edge-origin.yml ps
           EOF
 
       - name: Deploy Staging Cloudflare Worker Gateway (staging.ombhrum.com & staging-mcp.ombhrum.com)

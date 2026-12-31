@@ -349,22 +349,22 @@ jobs:
           sudo mkdir -p /opt/fabushi-staging
           sudo chown "$USER":"$USER" /opt/fabushi-staging
           umask 077
-          cat > /opt/fabushi-staging/.env.staging <<ENVEOF
-          PUBLIC_BASE_URL=https://staging.ombhrum.com
-          WEBAUTHN_RP_ID=staging.ombhrum.com
-          WEBAUTHN_ORIGIN=https://staging.ombhrum.com
-          PDS_PUBLIC_URL=https://staging.ombhrum.com
-          PDS_HOSTNAME=staging.ombhrum.com
-          MCP_PUBLIC_BASE_URL=https://staging.ombhrum.com
-          MCP_CLIENT_METADATA_URL=https://staging.ombhrum.com/oauth/mcp-client.json
-          FABUSHI_TANTIVY_WRITER_MB=20
-          CLOUDFLARE_TUNNEL_TOKEN='${CLOUDFLARE_TUNNEL_TOKEN}'
-          LITESTREAM_ENABLED=false
-          CLOUDFLARE_TURN_KEY_ID='${CLOUDFLARE_TURN_KEY_ID}'
-          CLOUDFLARE_TURN_API_TOKEN='${CLOUDFLARE_TURN_API_TOKEN}'
-          FABUSHI_BILLING_SECRET_KEY='${FABUSHI_BILLING_SECRET_KEY}'
-          FABUSHI_GITHUB_CLIENT_SECRET='${FABUSHI_GITHUB_CLIENT_SECRET}'
-          ENVEOF
+          {
+            printf '%s=%s\n' PUBLIC_BASE_URL https://staging.ombhrum.com
+            printf '%s=%s\n' WEBAUTHN_RP_ID staging.ombhrum.com
+            printf '%s=%s\n' WEBAUTHN_ORIGIN https://staging.ombhrum.com
+            printf '%s=%s\n' PDS_PUBLIC_URL https://staging.ombhrum.com
+            printf '%s=%s\n' PDS_HOSTNAME staging.ombhrum.com
+            printf '%s=%s\n' MCP_PUBLIC_BASE_URL https://staging.ombhrum.com
+            printf '%s=%s\n' MCP_CLIENT_METADATA_URL https://staging.ombhrum.com/oauth/mcp-client.json
+            printf '%s=%s\n' FABUSHI_TANTIVY_WRITER_MB 20
+            printf '%s=%s\n' CLOUDFLARE_TUNNEL_TOKEN "$CLOUDFLARE_TUNNEL_TOKEN"
+            printf '%s=%s\n' LITESTREAM_ENABLED false
+            printf '%s=%s\n' CLOUDFLARE_TURN_KEY_ID "$CLOUDFLARE_TURN_KEY_ID"
+            printf '%s=%s\n' CLOUDFLARE_TURN_API_TOKEN "$CLOUDFLARE_TURN_API_TOKEN"
+            printf '%s=%s\n' FABUSHI_BILLING_SECRET_KEY "$FABUSHI_BILLING_SECRET_KEY"
+            printf '%s=%s\n' FABUSHI_GITHUB_CLIENT_SECRET "$FABUSHI_GITHUB_CLIENT_SECRET"
+          } > /opt/fabushi-staging/.env.staging
           chmod 600 /opt/fabushi-staging/.env.staging
           printf '%s' "$GHCR_TOKEN" | sudo docker login ghcr.io -u "$GHCR_USER" --password-stdin
           BOOTSTRAP

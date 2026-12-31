@@ -16,7 +16,12 @@ import { upgradeLegacyOAuthHtml } from "./oauth_ui.mjs";
 
 export const ORIGIN_BASE = "http://133.77.46.34.bc.googleusercontent.com:8080";
 export const DEFAULT_PUBLIC_HOST = "connect.ombhrum.com";
-export const ALLOWED_PUBLIC_HOSTS = new Set(["connect.ombhrum.com", "mcp.ombhrum.com"]);
+export const ALLOWED_PUBLIC_HOSTS = new Set([
+  "connect.ombhrum.com",
+  "mcp.ombhrum.com",
+  "staging.ombhrum.com",
+  "staging-mcp.ombhrum.com",
+]);
 const DESKTOP_LOOPBACK_CALLBACK = "http://127.0.0.1:28417/mcp-auth";
 
 export const DEFAULT_MCP_OAUTH_SCOPES = [
@@ -71,9 +76,248 @@ function buildCanonicalCimdDocument(publicBase) {
   };
 }
 
-export function resolvePublicHost(incomingUrl) {
+function parseAllowedHosts(env) {
+  const raw = env && typeof env.ALLOWED_PUBLIC_HOSTS === "string" ? env.ALLOWED_PUBLIC_HOSTS : "";
+  if (!raw.trim()) return ALLOWED_PUBLIC_HOSTS;
+  const set = new Set();
+  for (const part of raw.split(",")) {
+    const h = part.trim().toLowerCase();
+    if (h) set.add(h);
+  }
+  return set.size > 0 ? set : ALLOWED_PUBLIC_HOSTS;
+}
+
+export function resolvePublicHost(incomingUrl, env = {}) {
   const host = (incomingUrl.host || "").toLowerCase();
-  return ALLOWED_PUBLIC_HOSTS.has(host) ? host : DEFAULT_PUBLIC_HOST;
+  const allowed = parseAllowedHosts(env);
+  if (allowed.has(host)) return host;
+  const fallback =
+    env && typeof env.DEFAULT_PUBLIC_HOST === "string" && env.DEFAULT_PUBLIC_HOST.trim()
+      ? env.DEFAULT_PUBLIC_HOST.trim().toLowerCase()
+      : DEFAULT_PUBLIC_HOST;
+  return fallback;
+}
+
+export function resolveOriginBase(env = {}, explicitOrigin = null) {
+  if (typeof explicitOrigin === "string" && explicitOrigin.trim()) {
+    return explicitOrigin.trim().replace(/\/+$/, "");
+  }
+  if (env && typeof env.ORIGIN_BASE === "string" && env.ORIGIN_BASE.trim()) {
+    return env.ORIGIN_BASE.trim().replace(/\/+$/, "");
+  }
+  return ORIGIN_BASE;
+}
+
+function isSafeWorldSlug(raw) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 128) return false;
+  return /^[a-zA-Z0-9_-]+$/.test(raw);
+}
+
+function isSafeReleaseTag(tag) {
+  if (typeof tag !== "string" || tag.length === 0 || tag.length > 64 || tag.includes("..")) {
+    return false;
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(tag)) return false;
+  return (
+    tag.startsWith("v") ||
+    tag.startsWith("V") ||
+    tag.startsWith("macos-main-") ||
+    /^[0-9]/.test(tag)
+  );
+}
+
+function isSafeReleaseFilename(filename) {
+  if (
+    typeof filename !== "string" ||
+    filename.length === 0 ||
+    filename.length > 128 ||
+    filename.includes("..") ||
+    filename.includes("/") ||
+    filename.includes("\\")
+  ) {
+    return false;
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(filename)) return false;
+  const lower = filename.toLowerCase();
+  if (
+    lower.includes("browser-engine") ||
+    lower.includes("browser_engine") ||
+    lower.includes("opencode")
+  ) {
+    return false;
+  }
+  return (
+    filename.startsWith("Fabushi-") ||
+    filename.startsWith("gpui_telegram") ||
+    filename.startsWith("fabushi") ||
+    filename === "latest-mac.json" ||
+    filename === "latest-windows.json" ||
+    filename === "SHA256SUMS" ||
+    filename === "SHA256SUMS-windows.txt"
+  );
+}
+
+function parseSingleByteRange(rangeHeader, totalSize) {
+  if (typeof rangeHeader !== "string" || !Number.isFinite(totalSize) || totalSize <= 0) {
+    return null;
+  }
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!m) return null;
+  const [, startStr, endStr] = m;
+  if (!startStr && !endStr) return null;
+  let start;
+  let end;
+  if (!startStr) {
+    const suffixLen = Number(endStr);
+    if (!Number.isFinite(suffixLen) || suffixLen <= 0) return null;
+    start = Math.max(0, totalSize - suffixLen);
+    end = totalSize - 1;
+  } else {
+    start = Number(startStr);
+    end = endStr ? Math.min(Number(endStr), totalSize - 1) : totalSize - 1;
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+    return "unsatisfiable";
+  }
+  return { offset: start, length: end - start + 1, start, end };
+}
+
+export function resolveR2AssetRoute(pathname) {
+  if (pathname === "/api/v1/fabushi/worlds/manifest") {
+    return {
+      key: "market_worlds/manifest.json",
+      contentType: "application/json; charset=utf-8",
+      cacheControl: "public, max-age=300",
+      isWorldAsset: true,
+    };
+  }
+  if (pathname.startsWith("/api/v1/fabushi/worlds/")) {
+    const rawSlug = pathname.slice("/api/v1/fabushi/worlds/".length);
+    if (!rawSlug || rawSlug.includes("/")) return null;
+    const slug = rawSlug.endsWith(".fworld") ? rawSlug.slice(0, -7) : rawSlug;
+    if (!isSafeWorldSlug(slug)) return null;
+    return {
+      key: `market_worlds/${slug}.fworld`,
+      contentType: "application/octet-stream",
+      cacheControl: "public, max-age=31536000, immutable",
+      isWorldAsset: true,
+    };
+  }
+  if (pathname === "/api/v1/updates/latest-mac.json") {
+    return {
+      key: "updates/latest-mac.json",
+      contentType: "application/json; charset=utf-8",
+      cacheControl: "public, max-age=60",
+      isWorldAsset: false,
+    };
+  }
+  if (pathname.startsWith("/api/v1/updates/assets/")) {
+    const rest = pathname.slice("/api/v1/updates/assets/".length);
+    const parts = rest.split("/");
+    if (parts.length !== 2) return null;
+    const [tag, filename] = parts;
+    if (!isSafeReleaseTag(tag) || !isSafeReleaseFilename(filename)) return null;
+    const contentType = filename.endsWith(".json")
+      ? "application/json; charset=utf-8"
+      : filename.endsWith(".txt") || filename === "SHA256SUMS"
+        ? "text/plain; charset=utf-8"
+        : "application/octet-stream";
+    return {
+      key: `updates/assets/${tag}/${filename}`,
+      contentType,
+      cacheControl: "public, max-age=86400",
+      isWorldAsset: false,
+    };
+  }
+  return null;
+}
+
+function etagMatchesHeader(ifNoneMatch, etag) {
+  if (!ifNoneMatch || !etag) return false;
+  return ifNoneMatch.split(",").some((cand) => {
+    const clean = cand.trim().replace(/^W\//i, "").trim();
+    return clean === "*" || clean === etag;
+  });
+}
+
+async function tryServeFromR2(request, pathname, bucket) {
+  if (!bucket || (request.method !== "GET" && request.method !== "HEAD")) {
+    return null;
+  }
+  const route = resolveR2AssetRoute(pathname);
+  if (!route) return null;
+
+  const rangeHeader = request.headers.get("range");
+  let obj = null;
+  let byteRange = null;
+
+  if (request.method === "HEAD") {
+    obj = typeof bucket.head === "function" ? await bucket.head(route.key) : await bucket.get(route.key);
+  } else if (rangeHeader) {
+    const meta = typeof bucket.head === "function" ? await bucket.head(route.key) : null;
+    if (!meta) {
+      obj = await bucket.get(route.key);
+    } else {
+      const parsedRange = parseSingleByteRange(rangeHeader, meta.size);
+      if (parsedRange === "unsatisfiable") {
+        return new Response(null, {
+          status: 416,
+          headers: corsHeaders({
+            "content-range": `bytes */${meta.size}`,
+            "accept-ranges": "bytes",
+            "x-fabushi-edge-cache": "r2",
+          }),
+        });
+      }
+      if (parsedRange) {
+        byteRange = parsedRange;
+        obj = await bucket.get(route.key, {
+          range: { offset: parsedRange.offset, length: parsedRange.length },
+        });
+      } else {
+        obj = await bucket.get(route.key);
+      }
+    }
+  } else {
+    obj = await bucket.get(route.key);
+  }
+
+  if (!obj) return null;
+
+  const rawEtag = obj.httpEtag || (obj.etag ? `"${obj.etag.replace(/^"+|"+$/g, "")}"` : "");
+  const headers = new Headers(
+    corsHeaders({
+      "content-type": (obj.httpMetadata && obj.httpMetadata.contentType) || route.contentType,
+      "cache-control": route.cacheControl,
+      "accept-ranges": "bytes",
+      "x-content-type-options": "nosniff",
+      "x-fabushi-edge-cache": "r2",
+    }),
+  );
+  if (rawEtag) headers.set("etag", rawEtag);
+  const sha256 = obj.customMetadata && obj.customMetadata.sha256;
+  if (route.isWorldAsset && sha256) {
+    headers.set("x-fabushi-fworld-sha256", sha256);
+    headers.set("access-control-expose-headers", mergeExposeHeaders("ETag,x-fabushi-fworld-sha256"));
+  }
+
+  if (rawEtag && etagMatchesHeader(request.headers.get("if-none-match"), rawEtag)) {
+    return new Response(null, { status: 304, headers });
+  }
+
+  if (request.method === "HEAD") {
+    if (Number.isFinite(obj.size)) headers.set("content-length", String(obj.size));
+    return new Response(null, { status: 200, headers });
+  }
+
+  if (byteRange && Number.isFinite(obj.size)) {
+    headers.set("content-range", `bytes ${byteRange.start}-${byteRange.end}/${obj.size}`);
+    headers.set("content-length", String(byteRange.length));
+    return new Response(obj.body, { status: 206, headers });
+  }
+
+  if (Number.isFinite(obj.size)) headers.set("content-length", String(obj.size));
+  return new Response(obj.body, { status: 200, headers });
 }
 
 export function isExpectedPublicResource(raw, publicBase) {
@@ -241,25 +485,79 @@ function unauthorizedMcpResponse(publicBase, rpcId = null) {
   );
 }
 
-export async function handleRequest(request, fetchImpl = fetch, originBase = ORIGIN_BASE) {
+function createBackendFetcher(baseFetchImpl, env) {
+  if (
+    env &&
+    env.BACKEND_MODE === "container" &&
+    env.FABUSHI_BACKEND &&
+    typeof env.FABUSHI_BACKEND.getByName === "function"
+  ) {
+    const instanceName =
+      typeof env.BACKEND_INSTANCE_NAME === "string" && env.BACKEND_INSTANCE_NAME.trim()
+        ? env.BACKEND_INSTANCE_NAME.trim()
+        : "primary";
+    const stub = env.FABUSHI_BACKEND.getByName(instanceName);
+    return (targetUrl, init = {}) => stub.fetch(new Request(targetUrl, init));
+  }
+  return baseFetchImpl;
+}
+
+export async function handleRequest(
+  request,
+  fetchImpl = fetch,
+  originBaseOverride = null,
+  env = {},
+) {
   const incomingUrl = new URL(request.url);
   const { pathname, search } = incomingUrl;
-  const publicHost = resolvePublicHost(incomingUrl);
+  const publicHost = resolvePublicHost(incomingUrl, env);
   const publicBase = `https://${publicHost}`;
+  const originBase = resolveOriginBase(env, originBaseOverride);
+  const backendMode =
+    env && env.BACKEND_MODE === "container" && env.FABUSHI_BACKEND ? "container" : "origin";
+  const upstreamFetch = createBackendFetcher(fetchImpl, env);
 
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: corsHeaders() });
   }
 
+  // Zero-dependency edge health diagnostic (never leaks secrets or raw origin URLs).
+  if (pathname === "/_edge/health" && (request.method === "GET" || request.method === "HEAD")) {
+    const body = JSON.stringify({
+      ok: true,
+      service: "fabushi-connect-gateway",
+      env: (env && env.DEPLOY_ENV) || "production",
+      publicHost,
+      backendMode,
+      r2AssetsBound: Boolean(env && env.ASSETS_R2),
+    });
+    return new Response(request.method === "HEAD" ? null : body, {
+      status: 200,
+      headers: corsHeaders({
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      }),
+    });
+  }
+
+  // Zero-egress Cloudflare R2 edge offload for compiled .fworld bundles and desktop release updates.
+  // Transparently falls back to origin on cache/object miss.
+  if (env && env.ASSETS_R2) {
+    const r2Resp = await tryServeFromR2(request, pathname, env.ASSETS_R2);
+    if (r2Resp) {
+      return r2Resp;
+    }
+  }
+
   // Transparent WebSocket 101 Switching Protocols passthrough for Jetstream (/subscribe),
   // ATProto firehose (/xrpc/com.atproto.sync.subscribeRepos), Ozone labels
   // (/xrpc/com.atproto.label.subscribeLabels), /api/v1/ws, and /api/v1/tailnet/derp.
-  // Must return fetchImpl(...) directly without re-wrapping in new Response(...).
+  // Must return upstreamFetch(...) directly without re-wrapping in new Response(...).
   const isWebSocketUpgrade =
     (request.headers.get("upgrade") || "").toLowerCase() === "websocket";
   if (isWebSocketUpgrade) {
     const fwdHeaders = buildForwardHeaders(request.headers, publicHost);
-    return fetchImpl(`${originBase}${pathname}${search}`, {
+    return upstreamFetch(`${originBase}${pathname}${search}`, {
       method: request.method,
       headers: fwdHeaders,
       redirect: "manual",
@@ -307,7 +605,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
   // Serve OAuth 2.1 CIMD document via upstream when available, falling back to canonical JSON.
   if (pathname === "/oauth/mcp-client.json" && request.method === "GET") {
     try {
-      const upstreamResp = await fetchImpl(`${originBase}/oauth/mcp-client.json`, {
+      const upstreamResp = await upstreamFetch(`${originBase}/oauth/mcp-client.json`, {
         headers: {
           "x-forwarded-proto": "https",
           "x-fabushi-forwarded-proto": "https",
@@ -343,7 +641,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
     (pathname === "/.well-known/oauth-protected-resource" ||
       pathname === "/.well-known/oauth-protected-resource/mcp")
   ) {
-    const upstream = await fetchImpl(`${originBase}${pathname}`, {
+    const upstream = await upstreamFetch(`${originBase}${pathname}`, {
       method: "GET",
       headers: buildForwardHeaders(request.headers, publicHost),
       redirect: "manual",
@@ -381,7 +679,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
       pathname === "/.well-known/openid-configuration/mcp")
   ) {
     const upstreamPath = pathname.endsWith("/mcp") ? pathname.slice(0, -4) : pathname;
-    const upstream = await fetchImpl(`${originBase}${upstreamPath}`, {
+    const upstream = await upstreamFetch(`${originBase}${upstreamPath}`, {
       method: "GET",
       headers: buildForwardHeaders(request.headers, publicHost),
       redirect: "manual",
@@ -425,7 +723,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
     request.method === "GET" &&
     (pathname === "/.well-known/did.json" || pathname === "/.well-known/ozone-metadata.json")
   ) {
-    const upstream = await fetchImpl(`${originBase}${pathname}${search}`, {
+    const upstream = await upstreamFetch(`${originBase}${pathname}${search}`, {
       method: "GET",
       headers: buildForwardHeaders(request.headers, publicHost),
       redirect: "manual",
@@ -457,7 +755,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
 
     const fwdHeaders = buildForwardHeaders(request.headers, publicHost);
     fwdHeaders.delete("content-length");
-    let upstream = await fetchImpl(`${originBase}${pathname}${search}`, {
+    let upstream = await upstreamFetch(`${originBase}${pathname}${search}`, {
       method: "POST",
       headers: fwdHeaders,
       body: rawBody,
@@ -472,7 +770,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
       const retryHeaders = buildForwardHeaders(request.headers, publicHost);
       retryHeaders.delete("content-length");
       retryHeaders.set("content-type", "application/json");
-      upstream = await fetchImpl(`${originBase}${pathname}${search}`, {
+      upstream = await upstreamFetch(`${originBase}${pathname}${search}`, {
         method: "POST",
         headers: retryHeaders,
         body: patchedReq,
@@ -510,7 +808,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
     }
     const qs = forwardParams.toString();
     const targetUrl = `${originBase}${pathname}${qs ? `?${qs}` : ""}`;
-    const upstream = await fetchImpl(targetUrl, {
+    const upstream = await upstreamFetch(targetUrl, {
       method: "GET",
       headers: buildForwardHeaders(request.headers, publicHost),
       redirect: "manual",
@@ -561,7 +859,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
     if (request.method !== "GET" && request.method !== "HEAD") {
       init.body = request.body;
     }
-    const upstream = await fetchImpl(`${originBase}${pathname}${search}`, init);
+    const upstream = await upstreamFetch(`${originBase}${pathname}${search}`, init);
     const respHeaders = buildBaseResponseHeaders(upstream.headers, publicHost, {
       hardenCookies: true,
     });
@@ -656,7 +954,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
     }
 
     fwdHeaders.delete("content-length");
-    const upstream = await fetchImpl(`${originBase}${pathname}${search}`, {
+    const upstream = await upstreamFetch(`${originBase}${pathname}${search}`, {
       method: "POST",
       headers: fwdHeaders,
       body: forwardBody,
@@ -708,7 +1006,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
     if (request.method !== "GET" && request.method !== "HEAD") {
       init.body = request.body;
     }
-    const upstream = await fetchImpl(`${originBase}${pathname}${search}`, init);
+    const upstream = await upstreamFetch(`${originBase}${pathname}${search}`, init);
     const respHeaders = buildBaseResponseHeaders(upstream.headers, publicHost);
     return new Response(upstream.body, {
       status: upstream.status,
@@ -730,7 +1028,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
     init.body = request.body;
   }
 
-  const upstream = await fetchImpl(targetUrl, init);
+  const upstream = await upstreamFetch(targetUrl, init);
   if (
     pathname === "/api/v1/marketplace/oauth/config" &&
     request.method === "GET" &&
@@ -753,7 +1051,7 @@ export async function handleRequest(request, fetchImpl = fetch, originBase = ORI
 }
 
 export default {
-  async fetch(request) {
-    return handleRequest(request, fetch, ORIGIN_BASE);
+  async fetch(request, env) {
+    return handleRequest(request, fetch, null, env);
   },
 };

@@ -1,5 +1,7 @@
 # Self-Hosted Production Deployment Guide
 
+> **Zero-GCP Edge-First Cloud Architecture (Recommended)**: For the lowest-cost multi-layer architecture using **Cloudflare Workers + R2 (zero-egress assets & Litestream continuous SQLite replication) + Cloudflare Realtime TURN + Cloudflare Tunnel** with portable compute on Fly.io, Hetzner, Oracle ARM64, or Cloudflare Containers (including the isolated `staging.ombhrum.com` setup), see [CLOUD_MIGRATION_EDGE_FIRST.md](CLOUD_MIGRATION_EDGE_FIRST.md).
+
 This guide covers deploying the complete self-hosted **`fabushi_server`** stack on your own Linux server or cloud VM using Docker Compose or native `systemd`, with automatic HTTPS/WSS termination via **Caddy**, self-hosted WebRTC media relay via **coturn**, optional **Fabushi MiniApp** hosting, Prometheus monitoring, and WAL-safe online SQLite backups.
 
 Every service—human IM, Bot API, WebSocket real-time delivery, SHA-256 content-addressed media, Tantivy full-text search, WebRTC STUN/TURN, and MiniApps—runs strictly on your own infrastructure with zero external third-party messaging dependencies.

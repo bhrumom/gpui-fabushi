@@ -841,4 +841,213 @@ test("ATProto CARv1 binaries, blob CSP sandbox headers, 302 redirects, and well-
   );
 });
 
+test("staging environment routes to non-GCP env.ORIGIN_BASE, exposes /_edge/health, and preserves HTTPS OAuth metadata", async () => {
+  const { calls, mockFetch } = makeLegacyHttpOriginMock();
+  const stagingEnv = {
+    DEPLOY_ENV: "staging",
+    DEFAULT_PUBLIC_HOST: "staging.ombhrum.com",
+    ALLOWED_PUBLIC_HOSTS: "staging.ombhrum.com,staging-mcp.ombhrum.com",
+    ORIGIN_BASE: "https://staging-origin.ombhrum.com",
+  };
 
+  const edgeHealth = await handleRequest(
+    new Request("https://staging.ombhrum.com/_edge/health"),
+    mockFetch,
+    null,
+    stagingEnv,
+  );
+  assert.equal(edgeHealth.status, 200);
+  const edgeJson = await edgeHealth.json();
+  assert.equal(edgeJson.ok, true);
+  assert.equal(edgeJson.env, "staging");
+  assert.equal(edgeJson.publicHost, "staging.ombhrum.com");
+  assert.equal(edgeJson.backendMode, "origin");
+  assert.equal(edgeJson.r2AssetsBound, false);
+  assert.equal("originBase" in edgeJson, false);
+
+  const asResp = await handleRequest(
+    new Request("https://staging-mcp.ombhrum.com/.well-known/oauth-authorization-server"),
+    mockFetch,
+    null,
+    stagingEnv,
+  );
+  assert.equal(asResp.status, 200);
+  const asMeta = await asResp.json();
+  assert.equal(asMeta.issuer, "https://staging-mcp.ombhrum.com");
+  assert.equal(asMeta.authorization_endpoint, "https://staging-mcp.ombhrum.com/oauth/authorize");
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].url.startsWith("https://staging-origin.ombhrum.com/"));
+});
+
+test("Cloudflare R2 edge offload serves .fworld and /api/v1/updates with ETag/304, 206 Range, and falls back to origin on miss", async () => {
+  const worldPayload = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+  const manifestText = JSON.stringify({ worlds: [{ slug: "snow-globe", version: 2 }] });
+  const r2Store = new Map([
+    [
+      "market_worlds/manifest.json",
+      {
+        bytes: new TextEncoder().encode(manifestText),
+        httpEtag: '"manifest-etag-1"',
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+        customMetadata: { sha256: "a".repeat(64) },
+      },
+    ],
+    [
+      "market_worlds/snow-globe.fworld",
+      {
+        bytes: worldPayload,
+        httpEtag: '"world-etag-1"',
+        httpMetadata: { contentType: "application/octet-stream" },
+        customMetadata: { sha256: "b".repeat(64) },
+      },
+    ],
+    [
+      "updates/assets/v3.0.0-beta.5/Fabushi-3.0.0-beta.5-arm64.dmg",
+      {
+        bytes: new TextEncoder().encode("0123456789ABCDEF"),
+        httpEtag: '"dmg-etag-1"',
+        httpMetadata: { contentType: "application/octet-stream" },
+      },
+    ],
+  ]);
+
+  const mockR2 = {
+    async head(key) {
+      const item = r2Store.get(key);
+      if (!item) return null;
+      return {
+        size: item.bytes.byteLength,
+        httpEtag: item.httpEtag,
+        httpMetadata: item.httpMetadata,
+        customMetadata: item.customMetadata,
+      };
+    },
+    async get(key, opts) {
+      const item = r2Store.get(key);
+      if (!item) return null;
+      let slice = item.bytes;
+      if (opts && opts.range) {
+        slice = item.bytes.slice(opts.range.offset, opts.range.offset + opts.range.length);
+      }
+      return {
+        size: item.bytes.byteLength,
+        httpEtag: item.httpEtag,
+        httpMetadata: item.httpMetadata,
+        customMetadata: item.customMetadata,
+        body: slice,
+      };
+    },
+  };
+
+  let originHits = 0;
+  const fallbackOrigin = async (url) => {
+    originHits += 1;
+    return new Response(JSON.stringify({ fallback: true, url }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const env = {
+    DEPLOY_ENV: "staging",
+    ORIGIN_BASE: "https://staging-origin.ombhrum.com",
+    ASSETS_R2: mockR2,
+  };
+
+  // 1. Manifest hit from R2 with zero origin calls
+  const manifestResp = await handleRequest(
+    new Request("https://staging.ombhrum.com/api/v1/fabushi/worlds/manifest"),
+    fallbackOrigin,
+    null,
+    env,
+  );
+  assert.equal(manifestResp.status, 200);
+  assert.equal(manifestResp.headers.get("x-fabushi-edge-cache"), "r2");
+  assert.equal(manifestResp.headers.get("x-fabushi-fworld-sha256"), "a".repeat(64));
+  assert.equal(originHits, 0);
+
+  // 2. Conditional 304 Not Modified
+  const notModResp = await handleRequest(
+    new Request("https://staging.ombhrum.com/api/v1/fabushi/worlds/snow-globe", {
+      headers: { "if-none-match": '"world-etag-1"' },
+    }),
+    fallbackOrigin,
+    null,
+    env,
+  );
+  assert.equal(notModResp.status, 304);
+  assert.equal(originHits, 0);
+
+  // 3. RFC 7233 206 Partial Content Range download from R2
+  const rangeResp = await handleRequest(
+    new Request(
+      "https://staging.ombhrum.com/api/v1/updates/assets/v3.0.0-beta.5/Fabushi-3.0.0-beta.5-arm64.dmg",
+      { headers: { range: "bytes=4-9" } },
+    ),
+    fallbackOrigin,
+    null,
+    env,
+  );
+  assert.equal(rangeResp.status, 206);
+  assert.equal(rangeResp.headers.get("content-range"), "bytes 4-9/16");
+  assert.equal(await rangeResp.text(), "456789");
+  assert.equal(originHits, 0);
+
+  // 4. R2 miss transparently falls back to origin
+  const missResp = await handleRequest(
+    new Request("https://staging.ombhrum.com/api/v1/fabushi/worlds/not-in-r2-yet"),
+    fallbackOrigin,
+    null,
+    env,
+  );
+  assert.equal(missResp.status, 200);
+  assert.equal(originHits, 1);
+
+  // 5. Blocked filename (opencode) skips R2 safely
+  const blockedResp = await handleRequest(
+    new Request("https://staging.ombhrum.com/api/v1/updates/assets/v3.0.0/opencode-secret.bin"),
+    fallbackOrigin,
+    null,
+    env,
+  );
+  assert.equal(blockedResp.status, 200);
+  assert.equal(originHits, 2);
+});
+
+test("Cloudflare Container Durable Object mode dispatches requests directly without external origin", async () => {
+  const containerCalls = [];
+  const env = {
+    DEPLOY_ENV: "staging",
+    BACKEND_MODE: "container",
+    BACKEND_INSTANCE_NAME: "staging-primary",
+    ORIGIN_BASE: "http://container",
+    FABUSHI_BACKEND: {
+      getByName(name) {
+        return {
+          async fetch(req) {
+            containerCalls.push({ name, url: req.url, host: req.headers.get("x-forwarded-host") });
+            return new Response(JSON.stringify({ status: "ready", container: name }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+        };
+      },
+    },
+  };
+
+  const resp = await handleRequest(
+    new Request("https://staging.ombhrum.com/ready"),
+    async () => {
+      throw new Error("external fetch must not be called in container mode");
+    },
+    null,
+    env,
+  );
+  assert.equal(resp.status, 200);
+  const body = await resp.json();
+  assert.equal(body.status, "ready");
+  assert.equal(body.container, "staging-primary");
+  assert.equal(containerCalls.length, 1);
+  assert.equal(containerCalls[0].host, "staging.ombhrum.com");
+});

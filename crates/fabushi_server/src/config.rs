@@ -34,6 +34,14 @@ pub struct ServerConfig {
     pub turn_urls: Vec<String>,
     #[serde(default)]
     pub turn_secret: Option<String>,
+    #[serde(default)]
+    pub cloudflare_turn_key_id: Option<String>,
+    #[serde(default)]
+    pub cloudflare_turn_api_token: Option<String>,
+    #[serde(default = "default_cloudflare_turn_ttl_secs")]
+    pub cloudflare_turn_ttl_secs: u64,
+    #[serde(default = "default_tantivy_writer_heap_mb")]
+    pub tantivy_writer_heap_mb: usize,
     #[serde(default = "default_log_format")]
     pub log_format: String,
     #[serde(default = "default_rate_limit_rps")]
@@ -78,6 +86,14 @@ fn default_rate_limit_burst() -> u32 {
 
 fn default_max_upload_bytes() -> usize {
     DEFAULT_MAX_UPLOAD_BYTES
+}
+
+fn default_cloudflare_turn_ttl_secs() -> u64 {
+    43_200
+}
+
+fn default_tantivy_writer_heap_mb() -> usize {
+    50
 }
 
 fn parse_env_bool(raw: &str) -> bool {
@@ -157,6 +173,10 @@ impl Default for ServerConfig {
             stun_urls: Vec::new(),
             turn_urls: Vec::new(),
             turn_secret: None,
+            cloudflare_turn_key_id: None,
+            cloudflare_turn_api_token: None,
+            cloudflare_turn_ttl_secs: default_cloudflare_turn_ttl_secs(),
+            tantivy_writer_heap_mb: default_tantivy_writer_heap_mb(),
             log_format: default_log_format(),
             rate_limit_rps: default_rate_limit_rps(),
             rate_limit_burst: default_rate_limit_burst(),
@@ -318,6 +338,46 @@ impl ServerConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        config.cloudflare_turn_key_id = std::env::var("CLOUDFLARE_TURN_KEY_ID")
+            .or_else(|_| std::env::var("TURN_KEY_ID"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        config.cloudflare_turn_api_token = std::env::var("CLOUDFLARE_TURN_API_TOKEN")
+            .or_else(|_| std::env::var("TURN_KEY_API_TOKEN"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(ttl) = std::env::var("CLOUDFLARE_TURN_TTL_SECS") {
+            let trimmed = ttl.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<u64>() {
+                    Ok(v) if (60..=172_800).contains(&v) => config.cloudflare_turn_ttl_secs = v,
+                    _ => tracing::warn!(
+                        env_key = "CLOUDFLARE_TURN_TTL_SECS",
+                        raw_value = %trimmed,
+                        phase = "config_parse",
+                        error_code = "invalid_env_u64",
+                        "Ignoring out-of-range CLOUDFLARE_TURN_TTL_SECS (expected 60..=172800)"
+                    ),
+                }
+            }
+        }
+        if let Ok(mb) = std::env::var("FABUSHI_TANTIVY_WRITER_MB") {
+            let trimmed = mb.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<usize>() {
+                    Ok(v) if (15..=256).contains(&v) => config.tantivy_writer_heap_mb = v,
+                    _ => tracing::warn!(
+                        env_key = "FABUSHI_TANTIVY_WRITER_MB",
+                        raw_value = %trimmed,
+                        phase = "config_parse",
+                        error_code = "invalid_env_usize",
+                        "Ignoring out-of-range FABUSHI_TANTIVY_WRITER_MB (expected 15..=256)"
+                    ),
+                }
+            }
+        }
 
         if let Ok(fmt) =
             std::env::var("FABUSHI_LOG_FORMAT").or_else(|_| std::env::var("LOG_FORMAT"))
@@ -429,11 +489,26 @@ impl ServerConfig {
                     .into(),
             );
         }
-        if !self.turn_urls.is_empty() && !self.turn_enabled() {
+        if !self.turn_urls.is_empty() && !self.static_turn_enabled() && !self.cloudflare_turn_enabled() {
             tracing::warn!(
                 phase = "config_validate",
                 error_code = "turn_secret_missing",
                 "TURN_URLS configured without TURN_SECRET; TURN relay credentials remain disabled"
+            );
+        }
+        let has_cf_id = self
+            .cloudflare_turn_key_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_cf_tok = self
+            .cloudflare_turn_api_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_cf_id ^ has_cf_tok {
+            tracing::warn!(
+                phase = "config_validate",
+                error_code = "cloudflare_turn_partial_config",
+                "Set both CLOUDFLARE_TURN_KEY_ID and CLOUDFLARE_TURN_API_TOKEN to enable Cloudflare Realtime TURN"
             );
         }
         Ok(())
@@ -455,12 +530,42 @@ impl ServerConfig {
         self.expose_debug_otp
     }
 
-    pub fn turn_enabled(&self) -> bool {
+    pub fn cloudflare_turn_enabled(&self) -> bool {
+        self.cloudflare_turn_key_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && self
+                .cloudflare_turn_api_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn static_turn_enabled(&self) -> bool {
         !self.turn_urls.is_empty()
             && self
                 .turn_secret
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn turn_enabled(&self) -> bool {
+        self.cloudflare_turn_enabled() || self.static_turn_enabled()
+    }
+
+    pub fn turn_provider_name(&self) -> &'static str {
+        if self.cloudflare_turn_enabled() {
+            "cloudflare_realtime"
+        } else if self.static_turn_enabled() {
+            "coturn"
+        } else {
+            "disabled"
+        }
+    }
+
+    pub fn tantivy_writer_heap_bytes(&self) -> usize {
+        self.tantivy_writer_heap_mb
+            .clamp(15, 256)
+            .saturating_mul(1_000_000)
     }
 
     /// Returns true only when `database_url` explicitly opts into in-memory SQLite
@@ -509,5 +614,29 @@ mod tests {
         bad_db.database_url = "sqlite://".into();
         let err = bad_db.validate().expect_err("bare sqlite:// must fail");
         assert!(err.contains("DATABASE_URL") || err.contains("sqlite://"));
+    }
+
+    #[test]
+    fn cloudflare_realtime_turn_and_tantivy_budget_helpers_behave_deterministically() {
+        let mut cfg = ServerConfig::default();
+        assert!(!cfg.turn_enabled());
+        assert_eq!(cfg.turn_provider_name(), "disabled");
+        assert_eq!(cfg.tantivy_writer_heap_bytes(), 50_000_000);
+
+        cfg.tantivy_writer_heap_mb = 4;
+        assert_eq!(cfg.tantivy_writer_heap_bytes(), 15_000_000);
+        cfg.tantivy_writer_heap_mb = 512;
+        assert_eq!(cfg.tantivy_writer_heap_bytes(), 256_000_000);
+
+        cfg.turn_urls = vec!["turn:turn.example.com:3478".into()];
+        cfg.turn_secret = Some("secret".into());
+        assert!(cfg.turn_enabled());
+        assert_eq!(cfg.turn_provider_name(), "coturn");
+
+        cfg.cloudflare_turn_key_id = Some("key_123".into());
+        cfg.cloudflare_turn_api_token = Some("k1_secret".into());
+        assert!(cfg.cloudflare_turn_enabled());
+        assert!(cfg.turn_enabled());
+        assert_eq!(cfg.turn_provider_name(), "cloudflare_realtime");
     }
 }

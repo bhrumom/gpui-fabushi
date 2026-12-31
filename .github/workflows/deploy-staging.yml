@@ -380,7 +380,7 @@ jobs:
           export FABUSHI_SERVER_IMAGE="${IMAGE_REF}"
           sudo docker compose -f docker-compose.edge-origin.yml --env-file .env.staging pull
           sudo docker compose -f docker-compose.edge-origin.yml --env-file .env.staging up -d --remove-orphans
-          sudo docker compose -f docker-compose.edge-origin.yml ps
+          sudo docker compose -f docker-compose.edge-origin.yml --env-file .env.staging ps
           EOF
 
       - name: Deploy Staging Cloudflare Worker Gateway (staging.ombhrum.com & staging-mcp.ombhrum.com)

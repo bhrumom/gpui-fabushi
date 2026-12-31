@@ -1,0 +1,22 @@
+name: Diag SSH Probe (temporary)
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        required: true
+        default: '168.110.19.201'
+      command:
+        required: false
+        default: 'id; hostname; systemctl is-enabled ssh; ss -tlnp | head'
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: SSH and run command
+        env:
+          KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+          HOST: ${{ inputs.host }}
+          CMD: ${{ inputs.command }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$KEY" > ~/.ssh/k && chmod 600 ~/.ssh/k
+          ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 -i ~/.ssh/k "ubuntu@${HOST}" "$CMD"

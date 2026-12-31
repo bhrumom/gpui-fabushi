@@ -70,13 +70,117 @@ jobs:
           CLOUDFLARE_TUNNEL_TOKEN=dummy-ci-token \
             docker compose -f deploy/cloud/docker-compose.edge-origin.yml config --quiet
 
+  resolve-target:
+    name: Resolve Staging Target & Probe Cloudflare Capabilities
+    if: github.event_name == 'workflow_dispatch'
+    needs: [validate-staging-stack]
+    runs-on: ubuntu-24.04
+    outputs:
+      cf_account_id: ${{ steps.resolve.outputs.cf_account_id }}
+      target: ${{ steps.resolve.outputs.target }}
+      r2_ok: ${{ steps.resolve.outputs.r2_ok }}
+      containers_ok: ${{ steps.resolve.outputs.containers_ok }}
+      needs_ghcr_image: ${{ steps.resolve.outputs.needs_ghcr_image }}
+    steps:
+      - name: Probe Cloudflare Token Capabilities & Available Compute Targets
+        id: resolve
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          STAGING_SSH_HOST: ${{ secrets.STAGING_SSH_HOST }}
+          STAGING_SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+          CLOUDFLARE_TURN_KEY_ID: ${{ secrets.CLOUDFLARE_TURN_KEY_ID }}
+          CLOUDFLARE_TURN_API_TOKEN: ${{ secrets.CLOUDFLARE_TURN_API_TOKEN }}
+          REQUESTED_TARGET: ${{ inputs.compute_target }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN is required to deploy staging edge and R2."
+            exit 1
+          fi
+
+          zone_resp="$(curl -sS "https://api.cloudflare.com/client/v4/zones?name=ombhrum.com&status=active" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json")"
+          if [ "$(jq -r '.success // false' <<< "${zone_resp}")" != "true" ]; then
+            echo "::error::Failed to resolve ombhrum.com zone via Cloudflare API"
+            jq '{success,errors,messages}' <<< "${zone_resp}" >&2
+            exit 1
+          fi
+          account_id="$(jq -r '.result[0].account.id // empty' <<< "${zone_resp}")"
+          test -n "${account_id}"
+          echo "cf_account_id=${account_id}" >> "$GITHUB_OUTPUT"
+
+          r2_resp="$(curl -sS "https://api.cloudflare.com/client/v4/accounts/${account_id}/r2/buckets" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json" || true)"
+          if jq -e '.success == true' <<< "${r2_resp}" >/dev/null 2>&1; then
+            r2_ok="true"
+            echo "Cloudflare R2 API: available"
+          else
+            r2_ok="false"
+            echo "::warning::Cloudflare R2 API unavailable with current CLOUDFLARE_API_TOKEN: $(jq -c '{success,errors}' <<< "${r2_resp}" 2>/dev/null || echo 'non-json')"
+          fi
+          echo "r2_ok=${r2_ok}" >> "$GITHUB_OUTPUT"
+
+          containers_ok="false"
+          for endpoint in "containers/applications" "cloudchamber/v1/applications"; do
+            c_code="$(curl -sS -o /tmp/cf_containers_probe.json -w '%{http_code}' \
+              "https://api.cloudflare.com/client/v4/accounts/${account_id}/${endpoint}" \
+              -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              -H "Content-Type: application/json" || true)"
+            if [ "${c_code}" = "200" ]; then
+              containers_ok="true"
+              echo "Cloudflare Containers API (${endpoint}): available (HTTP 200)"
+              break
+            else
+              echo "Cloudflare Containers probe (${endpoint}): HTTP ${c_code} $(head -c 200 /tmp/cf_containers_probe.json 2>/dev/null || true)"
+            fi
+          done
+          echo "containers_ok=${containers_ok}" >> "$GITHUB_OUTPUT"
+
+          has_fly="false"
+          [ -n "${FLY_API_TOKEN:-}" ] && has_fly="true"
+          has_ssh="false"
+          [ -n "${STAGING_SSH_HOST:-}" ] && [ -n "${STAGING_SSH_PRIVATE_KEY:-}" ] && has_ssh="true"
+          has_turn="false"
+          [ -n "${CLOUDFLARE_TURN_KEY_ID:-}" ] && [ -n "${CLOUDFLARE_TURN_API_TOKEN:-}" ] && has_turn="true"
+          echo "Configured secret capabilities: fly=${has_fly}, ssh=${has_ssh}, r2=${r2_ok}, containers=${containers_ok}, cf_turn=${has_turn}"
+
+          target="${REQUESTED_TARGET}"
+          if [ "$target" = "auto" ]; then
+            if [ "${has_fly}" = "true" ]; then
+              target="fly"
+            elif [ "${has_ssh}" = "true" ]; then
+              target="ssh"
+            elif [ "${containers_ok}" = "true" ]; then
+              target="cloudflare-containers"
+            else
+              target="edge-only"
+            fi
+          fi
+
+          needs_ghcr_image="false"
+          if [ "${target}" = "fly" ] || [ "${target}" = "ssh" ]; then
+            needs_ghcr_image="true"
+          fi
+
+          echo "target=${target}" >> "$GITHUB_OUTPUT"
+          echo "needs_ghcr_image=${needs_ghcr_image}" >> "$GITHUB_OUTPUT"
+          echo "Resolved staging compute target: ${target} (needs_ghcr_image=${needs_ghcr_image})"
+
   build-publish-image:
     name: Build & Publish Multi-Arch Server Image (GHCR)
-    if: github.event_name == 'workflow_dispatch' && inputs.compute_target != 'edge-only' && inputs.compute_target != 'cloudflare-containers'
-    needs: [validate-staging-stack]
+    if: github.event_name == 'workflow_dispatch' && needs.resolve-target.outputs.needs_ghcr_image == 'true'
+    needs: [validate-staging-stack, resolve-target]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Reclaim Runner Disk Space for Rust Docker Build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -h /
 
       - name: Set up QEMU & Docker Buildx
         uses: docker/setup-qemu-action@v3
@@ -104,8 +208,8 @@ jobs:
 
   deploy-staging:
     name: Deploy Staging Edge (Cloudflare Workers + R2) & Compute
-    needs: [validate-staging-stack, build-publish-image]
-    if: always() && github.event_name == 'workflow_dispatch' && needs.validate-staging-stack.result == 'success' && (needs.build-publish-image.result == 'success' || needs.build-publish-image.result == 'skipped')
+    needs: [validate-staging-stack, resolve-target, build-publish-image]
+    if: always() && github.event_name == 'workflow_dispatch' && needs.validate-staging-stack.result == 'success' && needs.resolve-target.result == 'success' && (needs.build-publish-image.result == 'success' || needs.build-publish-image.result == 'skipped')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -114,63 +218,32 @@ jobs:
         with:
           node-version: 22
 
-      - name: Resolve Staging Compute Mode & Cloudflare Account
-        id: resolve
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-          STAGING_SSH_HOST: ${{ secrets.STAGING_SSH_HOST }}
-          STAGING_SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
-          REQUESTED_TARGET: ${{ inputs.compute_target }}
-        run: |
-          set -euo pipefail
-          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
-            echo "::error::CLOUDFLARE_API_TOKEN is required to deploy staging edge and R2."
-            exit 1
-          fi
-
-          zone_resp="$(curl -sS "https://api.cloudflare.com/client/v4/zones?name=ombhrum.com&status=active" \
-            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            -H "Content-Type: application/json")"
-          if [ "$(jq -r '.success // false' <<< "${zone_resp}")" != "true" ]; then
-            echo "::error::Failed to resolve ombhrum.com zone via Cloudflare API"
-            jq '{success,errors,messages}' <<< "${zone_resp}" >&2
-            exit 1
-          fi
-          account_id="$(jq -r '.result[0].account.id // empty' <<< "${zone_resp}")"
-          test -n "${account_id}"
-          echo "cf_account_id=${account_id}" >> "$GITHUB_OUTPUT"
-
-          target="${REQUESTED_TARGET}"
-          if [ "$target" = "auto" ]; then
-            if [ -n "${FLY_API_TOKEN:-}" ]; then
-              target="fly"
-            elif [ -n "${STAGING_SSH_HOST:-}" ] && [ -n "${STAGING_SSH_PRIVATE_KEY:-}" ]; then
-              target="ssh"
-            else
-              target="edge-only"
-            fi
-          fi
-          echo "target=${target}" >> "$GITHUB_OUTPUT"
-          echo "Resolved staging compute target: ${target}"
+      - name: Install Wrangler v4 CLI
+        run: npm install --no-audit --no-fund -g wrangler@4
 
       - name: Ensure Cloudflare R2 Buckets & Sync Market Worlds
-        if: inputs.sync_r2_assets == true
+        if: inputs.sync_r2_assets == true && needs.resolve-target.outputs.r2_ok == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ steps.resolve.outputs.cf_account_id }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ needs.resolve-target.outputs.cf_account_id }}
         run: |
           set -euo pipefail
-          npx --yes wrangler@4 r2 bucket create fabushi-staging-assets || true
-          npx --yes wrangler@4 r2 bucket create fabushi-staging-db-replica || true
+          wrangler r2 bucket create fabushi-staging-assets || true
+          wrangler r2 bucket create fabushi-staging-db-replica || true
           node deploy/cloud/sync-assets-r2.mjs --bucket fabushi-staging-assets
 
-      - name: Deploy Staging Origin to Fly.io (Persistent Volume + Litestream R2)
-        if: steps.resolve.outputs.target == 'fly'
+      - name: Reclaim Runner Disk Space for Cloudflare Containers Build
+        if: needs.resolve-target.outputs.target == 'cloudflare-containers'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -h /
+
+      - name: Set up Fly.io CLI (staging)
+        if: needs.resolve-target.outputs.target == 'fly'
         uses: superfly/flyctl-actions/setup-flyctl@master
 
       - name: Run flyctl deploy (staging)
-        if: steps.resolve.outputs.target == 'fly'
+        if: needs.resolve-target.outputs.target == 'fly'
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
         run: |
@@ -181,7 +254,7 @@ jobs:
             --remote-only
 
       - name: Deploy Staging Origin via SSH + Cloudflare Tunnel (Hetzner / Oracle ARM64)
-        if: steps.resolve.outputs.target == 'ssh'
+        if: needs.resolve-target.outputs.target == 'ssh'
         env:
           STAGING_SSH_HOST: ${{ secrets.STAGING_SSH_HOST }}
           STAGING_SSH_USER: ${{ secrets.STAGING_SSH_USER || 'ubuntu' }}
@@ -212,14 +285,31 @@ jobs:
       - name: Deploy Staging Cloudflare Worker Gateway (staging.ombhrum.com & staging-mcp.ombhrum.com)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ steps.resolve.outputs.cf_account_id }}
-          TARGET: ${{ steps.resolve.outputs.target }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ needs.resolve-target.outputs.cf_account_id }}
+          TARGET: ${{ needs.resolve-target.outputs.target }}
+          R2_OK: ${{ needs.resolve-target.outputs.r2_ok }}
           STAGING_ORIGIN_URL: ${{ vars.FABUSHI_STAGING_ORIGIN_URL || '' }}
+          FABUSHI_BILLING_SECRET_KEY: ${{ secrets.FABUSHI_BILLING_SECRET_KEY }}
+          FABUSHI_GITHUB_CLIENT_SECRET: ${{ secrets.FABUSHI_GITHUB_CLIENT_SECRET }}
+          CLOUDFLARE_TURN_KEY_ID: ${{ secrets.CLOUDFLARE_TURN_KEY_ID }}
+          CLOUDFLARE_TURN_API_TOKEN: ${{ secrets.CLOUDFLARE_TURN_API_TOKEN }}
         run: |
           set -euo pipefail
           cd infra/cloudflare-connect-gateway
           if [ "$TARGET" = "cloudflare-containers" ]; then
-            npx --yes wrangler@4 deploy -c wrangler.staging-container.toml
+            cfg="wrangler.staging-container.toml"
+            if [ "$R2_OK" != "true" ]; then
+              awk 'BEGIN{skip=0} /^\[\[r2_buckets\]\]/{skip=1;next} /^\[/{skip=0} !skip{print}' \
+                wrangler.staging-container.toml > wrangler.staging-container.nor2.toml
+              cfg="wrangler.staging-container.nor2.toml"
+            fi
+            wrangler deploy -c "${cfg}"
+            for key in FABUSHI_BILLING_SECRET_KEY FABUSHI_GITHUB_CLIENT_SECRET CLOUDFLARE_TURN_KEY_ID CLOUDFLARE_TURN_API_TOKEN; do
+              val="${!key:-}"
+              if [ -n "${val}" ]; then
+                printf '%s' "${val}" | wrangler secret put "${key}" -c "${cfg}"
+              fi
+            done
           else
             origin_url="${STAGING_ORIGIN_URL}"
             if [ -z "$origin_url" ]; then
@@ -229,30 +319,73 @@ jobs:
                 origin_url="https://staging-origin.ombhrum.com"
               fi
             fi
-            npx --yes wrangler@4 deploy --env staging --var "ORIGIN_BASE:${origin_url}"
+            if [ "$R2_OK" = "true" ]; then
+              wrangler deploy --env staging --var "ORIGIN_BASE:${origin_url}"
+            else
+              awk 'BEGIN{skip=0} /^\[\[env\.staging\.r2_buckets\]\]/{skip=1;next} /^\[/{skip=0} !skip{print}' \
+                wrangler.toml > wrangler.staging-nor2.toml
+              wrangler deploy -c wrangler.staging-nor2.toml --env staging --var "ORIGIN_BASE:${origin_url}"
+            fi
           fi
 
       - name: Verify Live Staging Endpoints
         if: inputs.verify_live == true
         env:
-          TARGET: ${{ steps.resolve.outputs.target }}
+          TARGET: ${{ needs.resolve-target.outputs.target }}
+          R2_OK: ${{ needs.resolve-target.outputs.r2_ok }}
           SYNC_R2: ${{ inputs.sync_r2_assets }}
         run: |
           set -euo pipefail
-          for i in $(seq 1 24); do
+          edge_ready="false"
+          for i in $(seq 1 36); do
             if edge_json="$(curl -fsS --max-time 10 "https://staging.ombhrum.com/_edge/health" 2>/dev/null)" \
               && jq -e '.ok == true and .env == "staging"' <<< "${edge_json}" >/dev/null; then
-              echo "Edge health OK: ${edge_json}"
+              echo "Edge health OK (attempt ${i}): ${edge_json}"
+              edge_ready="true"
               break
             fi
             sleep 5
           done
+          if [ "${edge_ready}" != "true" ]; then
+            echo "::error::Timed out waiting for https://staging.ombhrum.com/_edge/health"
+            exit 1
+          fi
+
+          if [ "$TARGET" = "cloudflare-containers" ]; then
+            echo "Waiting for Cloudflare Container cold boot & /ready..."
+            for i in $(seq 1 48); do
+              if ready_json="$(curl -fsS --max-time 15 "https://staging.ombhrum.com/ready" 2>/dev/null)" \
+                && jq -e '.status == "ready"' <<< "${ready_json}" >/dev/null; then
+                echo "Container /ready OK (attempt ${i}): ${ready_json}"
+                break
+              fi
+              sleep 5
+            done
+          fi
 
           smoke_args=(--base-url https://staging.ombhrum.com --mcp-url https://staging-mcp.ombhrum.com)
-          if [ "$SYNC_R2" = "true" ]; then
+          if [ "$SYNC_R2" = "true" ] && [ "$R2_OK" = "true" ]; then
             smoke_args+=(--require-r2)
           fi
           if [ "$TARGET" = "edge-only" ]; then
             smoke_args+=(--edge-only)
           fi
           node deploy/cloud/smoke-test-staging.mjs "${smoke_args[@]}"
+
+      - name: Write Deployment Summary
+        if: always()
+        env:
+          TARGET: ${{ needs.resolve-target.outputs.target }}
+          R2_OK: ${{ needs.resolve-target.outputs.r2_ok }}
+          CONTAINERS_OK: ${{ needs.resolve-target.outputs.containers_ok }}
+        run: |
+          {
+            echo "## Fabushi Staging Deployment Summary"
+            echo ""
+            echo "| Component | Status / Mode |"
+            echo "|---|---|"
+            echo "| Staging HTTPS Gateway | \`https://staging.ombhrum.com\` & \`https://staging-mcp.ombhrum.com\` |"
+            echo "| Resolved Compute Target | \`${TARGET}\` |"
+            echo "| Cloudflare R2 Asset Offload | \`r2_ok=${R2_OK}\` |"
+            echo "| Cloudflare Containers API | \`containers_ok=${CONTAINERS_OK}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

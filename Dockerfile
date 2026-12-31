@@ -9,10 +9,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     protobuf-compiler \
     libclang-dev \
+    libssl-dev \
+    libsqlite3-dev \
+    libzstd-dev \
     libpipewire-0.3-dev \
     libspa-0.2-dev \
     libdbus-1-dev \
     libegl-dev \
+    libgl-dev \
+    libgles2-mesa-dev \
     libgbm-dev \
     libdrm-dev \
     libxcb1-dev \
@@ -29,7 +34,9 @@ COPY crates ./crates
 COPY tests ./tests
 COPY vendor ./vendor
 
-ENV CARGO_INCREMENTAL=0
+ARG CARGO_BUILD_JOBS=3
+ENV CARGO_INCREMENTAL=0 \
+    CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
 RUN cargo build --release --locked -p fabushi_server --bin gpui_telegram_server \
  && cargo build --release --locked -p fabushi_miniapp --features server \

@@ -52,6 +52,7 @@ scheduling_policy = "durable_object"
 
 [containers.images.base]
 dockerfile = "../../Dockerfile"
+build_context = "../.."
 
 [[durable_objects.bindings]]
 name = "FABUSHI_BACKEND"

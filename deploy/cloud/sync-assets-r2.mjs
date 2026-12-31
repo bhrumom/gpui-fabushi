@@ -77,10 +77,18 @@ function collectFiles(dir, prefix, predicate) {
   return results.sort((a, b) => a.key.localeCompare(b.key));
 }
 
-function uploadWithWrangler(bucket, item) {
+function resolveWranglerCommand() {
+  try {
+    execFileSync("wrangler", ["--version"], { stdio: "ignore" });
+    return { cmd: "wrangler", prefix: [] };
+  } catch {
+    return { cmd: "npx", prefix: ["--yes", "wrangler@4"] };
+  }
+}
+
+function uploadWithWrangler(bucket, item, wranglerCmd) {
   const args = [
-    "--yes",
-    "wrangler@4",
+    ...wranglerCmd.prefix,
     "r2",
     "object",
     "put",
@@ -92,10 +100,8 @@ function uploadWithWrangler(bucket, item) {
     item.contentType,
     "--cache-control",
     item.cacheControl,
-    "--custom-metadata",
-    JSON.stringify({ sha256: item.sha256 }),
   ];
-  execFileSync("npx", args, { stdio: "inherit" });
+  execFileSync(wranglerCmd.cmd, args, { stdio: "inherit" });
 }
 
 function main() {
@@ -120,13 +126,14 @@ function main() {
     `[sync-assets-r2] Found ${files.length} asset(s) (${(totalBytes / (1024 * 1024)).toFixed(2)} MiB) for R2 bucket '${opts.bucket}'`,
   );
 
+  const wranglerCmd = opts.dryRun ? null : resolveWranglerCommand();
   for (const item of files) {
     if (opts.dryRun) {
       console.log(
         `[dry-run] PUT ${opts.bucket}/${item.key} (${item.size} B, sha256=${item.sha256.slice(0, 12)}...)`,
       );
     } else {
-      uploadWithWrangler(opts.bucket, item);
+      uploadWithWrangler(opts.bucket, item, wranglerCmd);
     }
   }
   console.log("[sync-assets-r2] Complete.");

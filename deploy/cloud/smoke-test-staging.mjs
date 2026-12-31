@@ -63,6 +63,7 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   console.log(`[smoke-test-staging] Target: ${opts.baseUrl} (edgeOnly=${opts.edgeOnly})`);
 
+  let r2AssetsBound = false;
   await runCheck("Edge /_edge/health", async () => {
     const resp = await fetchWithTimeout(`${opts.baseUrl}/_edge/health`);
     if (resp.status === 404 && opts.baseUrl.startsWith("http://127.0.0.1")) {
@@ -72,6 +73,7 @@ async function main() {
     const data = await resp.json();
     assert.equal(data.ok, true);
     assert.equal("originBase" in data, false, "/_edge/health must never leak originBase");
+    r2AssetsBound = Boolean(data.r2AssetsBound);
   });
 
   await runCheck("OAuth CIMD /oauth/mcp-client.json", async () => {
@@ -92,34 +94,38 @@ async function main() {
     assert.ok(www.includes("/.well-known/oauth-protected-resource"), `missing resource_metadata in ${www}`);
   });
 
-  await runCheck("Market Worlds manifest & .fworld R2 range/ETag (/api/v1/fabushi/worlds/*)", async () => {
-    const resp = await fetchWithTimeout(`${opts.baseUrl}/api/v1/fabushi/worlds/manifest`);
-    assert.equal(resp.status, 200, `expected 200 for worlds manifest, got ${resp.status}`);
-    const edgeCache = resp.headers.get("x-fabushi-edge-cache");
-    if (opts.requireR2) {
-      assert.equal(edgeCache, "r2", `expected x-fabushi-edge-cache: r2, got ${edgeCache}`);
-    }
-    const etag = resp.headers.get("etag");
-    if (etag && edgeCache === "r2") {
-      const notMod = await fetchWithTimeout(`${opts.baseUrl}/api/v1/fabushi/worlds/manifest`, {
-        headers: { "if-none-match": etag },
-      });
-      assert.equal(notMod.status, 304, `expected 304 for matching ETag, got ${notMod.status}`);
-    }
-    const json = await resp.json();
-    assert.ok(json && typeof json === "object");
-    const worlds = Array.isArray(json.worlds) ? json.worlds : [];
-    if (worlds.length > 0 && worlds[0].slug && edgeCache === "r2") {
-      const rangeResp = await fetchWithTimeout(
-        `${opts.baseUrl}/api/v1/fabushi/worlds/${worlds[0].slug}.fworld`,
-        { headers: { range: "bytes=0-63" } },
-      );
-      assert.equal(rangeResp.status, 206, `expected 206 Partial Content, got ${rangeResp.status}`);
-      assert.equal(rangeResp.headers.get("x-fabushi-edge-cache"), "r2");
-      const slice = new Uint8Array(await rangeResp.arrayBuffer());
-      assert.equal(slice.byteLength, 64);
-    }
-  });
+  if (!opts.edgeOnly || opts.requireR2 || r2AssetsBound) {
+    await runCheck("Market Worlds manifest & .fworld R2 range/ETag (/api/v1/fabushi/worlds/*)", async () => {
+      const resp = await fetchWithTimeout(`${opts.baseUrl}/api/v1/fabushi/worlds/manifest`);
+      assert.equal(resp.status, 200, `expected 200 for worlds manifest, got ${resp.status}`);
+      const edgeCache = resp.headers.get("x-fabushi-edge-cache");
+      if (opts.requireR2) {
+        assert.equal(edgeCache, "r2", `expected x-fabushi-edge-cache: r2, got ${edgeCache}`);
+      }
+      const etag = resp.headers.get("etag");
+      if (etag && edgeCache === "r2") {
+        const notMod = await fetchWithTimeout(`${opts.baseUrl}/api/v1/fabushi/worlds/manifest`, {
+          headers: { "if-none-match": etag },
+        });
+        assert.equal(notMod.status, 304, `expected 304 for matching ETag, got ${notMod.status}`);
+      }
+      const json = await resp.json();
+      assert.ok(json && typeof json === "object");
+      const worlds = Array.isArray(json.worlds) ? json.worlds : [];
+      if (worlds.length > 0 && worlds[0].slug && edgeCache === "r2") {
+        const rangeResp = await fetchWithTimeout(
+          `${opts.baseUrl}/api/v1/fabushi/worlds/${worlds[0].slug}.fworld`,
+          { headers: { range: "bytes=0-63" } },
+        );
+        assert.equal(rangeResp.status, 206, `expected 206 Partial Content, got ${rangeResp.status}`);
+        assert.equal(rangeResp.headers.get("x-fabushi-edge-cache"), "r2");
+        const slice = new Uint8Array(await rangeResp.arrayBuffer());
+        assert.equal(slice.byteLength, 64);
+      }
+    });
+  } else {
+    console.log("  [SKIP] Market Worlds manifest (--edge-only with r2AssetsBound=false)");
+  }
 
   if (opts.edgeOnly) {
     console.log("[smoke-test-staging] Edge-only checks PASSED.");

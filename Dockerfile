@@ -33,6 +33,8 @@ COPY .cargo ./.cargo
 COPY crates ./crates
 COPY tests ./tests
 COPY vendor ./vendor
+# fabushi_harness embeds this manifest via include_bytes! at compile time
+COPY assets/market_worlds/manifest.json ./assets/market_worlds/manifest.json
 
 ARG CARGO_BUILD_JOBS=3
 ENV CARGO_INCREMENTAL=0 \

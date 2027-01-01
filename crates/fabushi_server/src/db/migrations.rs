@@ -160,6 +160,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             71,
             crate::db::schema::MIGRATION_V71_ALIPAY_UPSTREAM_LINKS,
         ),
+        (72, MIGRATION_V72_VAULT_ENVELOPE_V2),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {
@@ -195,6 +196,19 @@ ALTER TABLE hermes_cron_jobs ADD COLUMN script_cwd TEXT;
 ALTER TABLE hermes_cron_jobs ADD COLUMN inline_script TEXT;
 ALTER TABLE hermes_cron_jobs ADD COLUMN interpreter TEXT;
 ALTER TABLE hermes_cron_jobs ADD COLUMN workflow_json TEXT;
+"#;
+
+const MIGRATION_V72_VAULT_ENVELOPE_V2: &str = r#"
+ALTER TABLE user_vault_key_envelopes ADD COLUMN schema_v INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE user_vault_key_envelopes ADD COLUMN tier TEXT;
+ALTER TABLE user_vault_key_envelopes ADD COLUMN zk INTEGER;
+ALTER TABLE user_vault_key_envelopes ADD COLUMN device_key_id TEXT;
+ALTER TABLE user_vault_key_envelopes ADD COLUMN recovery_generation INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE user_vault_key_envelopes ADD COLUMN recovery_used INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE user_vault_items ADD COLUMN schema_v INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE user_vault_items ADD COLUMN tier TEXT;
+ALTER TABLE user_vault_items ADD COLUMN zk INTEGER;
+ALTER TABLE user_vault_items ADD COLUMN kdf_alg TEXT;
 "#;
 
 fn apply_single_migration(conn: &Connection, version: i64, migration_sql: &str) -> Result<()> {

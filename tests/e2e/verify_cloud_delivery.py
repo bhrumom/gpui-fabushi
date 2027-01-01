@@ -587,13 +587,17 @@ class E2EVerificationRunner:
         # Inspect target directory
         target_dir = os.path.join(self.repo_root, "target")
         if os.path.isdir(target_dir):
-            # Check for leftover incremental directories
+            # Local profiles may keep incremental caches; CI/release must not.
             inc_dirs = glob.glob(os.path.join(target_dir, "*", "incremental"))
+            nonlocal_inc = [
+                p for p in inc_dirs
+                if os.path.basename(os.path.dirname(p)) not in ("debug", "release-fast")
+            ]
             self.record(
                 "HYG-03",
-                "Zero leftover incremental cache directories in target/",
-                len(inc_dirs) == 0,
-                f"found={len(inc_dirs)} ({inc_dirs})",
+                "No leftover incremental caches outside local debug/release-fast profiles",
+                len(nonlocal_inc) == 0,
+                f"found={len(nonlocal_inc)} ({nonlocal_inc}); local={inc_dirs}",
             )
 
             # Check for *.dSYM debug packages

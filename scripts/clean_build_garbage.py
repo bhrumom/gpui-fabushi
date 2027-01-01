@@ -6,7 +6,8 @@ Enforces AGENTS.md mandates across local Rust builds, test executions, and CI.
 
 Removes:
 1. Compiler build garbage:
-   - target/*/incremental caches
+   - target/*/incremental caches for CI/release/other non-local profiles
+   - excess local incremental caches above INCREMENTAL_CAP_BYTES
    - target/*/deps/*.dSYM debug symbol bundles
    - Stale test executable binaries in target/*/deps
    - Intermediate *.rcgu.o / *.o codegen unit object files in target/*/deps
@@ -37,6 +38,12 @@ try:
     import fcntl
 except ImportError:
     fcntl = None
+
+# Local edit profiles keep incremental caches, capped so target/ cannot grow without bound.
+LOCAL_INCREMENTAL_PROFILES = ("debug", "release-fast")
+# Repeated local rebuilds grew this cache past 29 GiB and filled a 105 GiB disk.
+# Keep a warm cache, and prune the oldest crate dirs above this cap.
+INCREMENTAL_CAP_BYTES = 10 * 1024 ** 3
 
 
 def get_path_size(path: str) -> int:
@@ -114,10 +121,12 @@ def clean_target_dir(
     min_age_seconds: float = 15.0,
     force: bool = False,
 ) -> Tuple[int, int]:
-    """Cleans target/*/incremental, *.dSYM, intermediate *.rcgu.o, and stale test binaries.
+    """Cleans stale incremental caches, *.dSYM, intermediate *.rcgu.o, and stale test binaries.
 
     Safe artifact retention policy:
-    1. Removes all incremental compilation caches (target/*/incremental)
+    1. Keeps target/debug/incremental and target/release-fast/incremental under INCREMENTAL_CAP_BYTES.
+       Deletes incremental caches for every other profile, and prunes oldest local crate caches
+       when the preserved total exceeds the cap.
     2. Removes all macOS debug symbol bundles (target/*/deps/*.dSYM)
     3. Removes all intermediate rustc codegen unit objects (target/*/deps/*.rcgu.o and intermediate *.o)
     4. Removes loose test executable binaries in target/*/deps
@@ -133,16 +142,51 @@ def clean_target_dir(
     count = 0
     now = time.time()
 
-    # 1. Remove incremental build directories
+    # 1. Incremental caches: keep local profiles under a cap, delete the rest.
+    preserved: List[Tuple[str, int]] = []
     for inc in glob.glob(os.path.join(target_dir, "*", "incremental")):
-        if os.path.isdir(inc):
-            sz = get_path_size(inc)
+        if not os.path.isdir(inc):
+            continue
+        profile = os.path.basename(os.path.dirname(inc))
+        sz = get_path_size(inc)
+        if profile in LOCAL_INCREMENTAL_PROFILES:
+            preserved.append((inc, sz))
+            continue
+        freed += sz
+        count += 1
+        if verbose:
+            print(f"  [incremental] {inc} ({format_bytes(sz)})")
+        if not dry_run:
+            shutil.rmtree(inc, ignore_errors=True)
+
+    preserved_total = sum(sz for _, sz in preserved)
+    if preserved_total > INCREMENTAL_CAP_BYTES:
+        crate_dirs: List[Tuple[float, str, int]] = []
+        for inc, _ in preserved:
+            try:
+                names = os.listdir(inc)
+            except OSError:
+                names = []
+            for name in names:
+                path = os.path.join(inc, name)
+                if not os.path.isdir(path):
+                    continue
+                try:
+                    mtime = os.path.getmtime(path)
+                except OSError:
+                    mtime = 0.0
+                crate_dirs.append((mtime, path, get_path_size(path)))
+        crate_dirs.sort()
+        for _, path, sz in crate_dirs:
+            if preserved_total <= INCREMENTAL_CAP_BYTES:
+                break
+            preserved_total -= sz
             freed += sz
             count += 1
             if verbose:
-                print(f"  [incremental] {inc} ({format_bytes(sz)})")
+                print(f"  [incremental-cap] {path} ({format_bytes(sz)})")
             if not dry_run:
-                shutil.rmtree(inc, ignore_errors=True)
+                shutil.rmtree(path, ignore_errors=True)
 
     # 2. Profile cleanup (debug, release, test, ci, etc.)
     profiles = [d for d in os.listdir(target_dir) if os.path.isdir(os.path.join(target_dir, d)) and d not in ("tmp", ".rustc_info.json")]

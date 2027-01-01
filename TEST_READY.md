@@ -2384,3 +2384,9 @@ Every row below is verified directly against `scripts/run_tdesktop_fusion_e2e.py
 - **Protected Paths**: `inherited/`, `crates/bot-browser/`, `apps/browser-engine/`, and `crates/browser-policy/` verified untouched.
 - **Guardrails & Fleet**: `check_opencode_guardrails.py` `6/6 PASS`, `check_fabushi_harness_guardrails.py` `7/7 PASS`, `verify_ledger_closure.py --ci-without-upstream --skip-cargo` Gates `1–6.6 PASS`, `optimize_swipe_fleet_v269.py --verify-only` `106/106 PASS`.
 - **Verified Headline Metrics (`--dpr 2.0`, 20 heavy scenes)**: `ok 5/20 -> 16/20`, WebGL `frame_ms p50` `16,057.6 ms -> 3,112.9 ms` (`5.16x`), shaded Mpix `13.665 -> 0.827` (`16.52x`), `reallocs 2 -> 0`, `warm_resume_p95` `5,811.9 ms -> 1,553.9 ms` (`3.74x`), switch-cycle JS heap delta `608.5 MiB -> 0.66 MiB` (`vram_leak = 0`, `hung = false`).
+
+
+## Local compile-speed profile readiness (`2027-01-02`, Append-Only)
+
+- Root profiles: local incremental on `dev` / `release-fast`; CI and shipping `release` remain non-incremental.
+- Cleanup preserves capped local incremental caches and still removes `*.dSYM`, `*.rcgu.o`, stale test binaries, and non-local incremental directories.

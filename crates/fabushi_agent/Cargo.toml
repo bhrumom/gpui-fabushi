@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 fabushi_core = { workspace = true }
 fabushi_proto = { workspace = true }
-fabushi_community = { workspace = true }
+fabushi_community = { workspace = true, features = ["storage"] }
 fabushi_media = { workspace = true }
 bot-browser = { workspace = true }
 browser-policy = { workspace = true }

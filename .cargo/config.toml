@@ -16,15 +16,19 @@ rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 linker = "clang"
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 
-# macOS: dead_strip_dylibs reduces Mach-O dynamic framework load/link overhead
+# macOS: keep the system linker. The rustc-bundled rust-lld on current toolchains
+# can fail to load libLLVM, and Homebrew lld is not assumed. dead_strip_dylibs
+# stays; full -dead_strip is omitted because it slows local links.
+# split-debuginfo=off avoids unpacked .o debug objects on the local profiles.
 [target.aarch64-apple-darwin]
-rustflags = ["-C", "link-arg=-Wl,-dead_strip_dylibs"]
+rustflags = ["-C", "link-arg=-Wl,-dead_strip_dylibs", "-C", "split-debuginfo=off"]
 
 [target.x86_64-apple-darwin]
-rustflags = ["-C", "link-arg=-Wl,-dead_strip_dylibs"]
+rustflags = ["-C", "link-arg=-Wl,-dead_strip_dylibs", "-C", "split-debuginfo=off"]
 
 [alias]
 dcheck = "check -p fabushi_app --bin gpui_telegram_desktop"
 fcheck = "check -p fabushi_app -p fabushi_server -p fabushi_client --bins"
+fbuild = "build --profile release-fast -p fabushi_app -p fabushi_server --bins"
 frun = "run --profile release-fast --bin gpui_telegram_desktop"
 ftest = "nextest run -p fabushi_desktop --test tdesktop_full_parity_integration_tests --test desktop_views_tests"

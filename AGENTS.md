@@ -86,7 +86,7 @@
 
 1. **单 `target/` 与 Lean Profile**：
    - 仅使用仓库根目录唯一 `target/`，**严禁**创建 `--target-dir`、`.cargo-target-*` 或子 crate 嵌套 `target/`。
-   - 保持根 `Cargo.toml` 精简编译配置（`debug = 0`、`strip = "debuginfo"`、`incremental = false`）；不随意改动 `.cargo/config.toml`（若 Linux 开发机缺少 `mold`，通过临时环境变量 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=""` 覆写）。
+   - 保持根 `Cargo.toml` 精简编译配置：`debug = 0`；本地 `[profile.dev]` 与 `[profile.release-fast]` 使用 `incremental = true` 与高 `codegen-units`；`[profile.test]`、`[profile.ci]`、`[profile.release]` 保持 `incremental = false`。CI 工作流继续设置 `CARGO_INCREMENTAL=0`。不随意改动 `.cargo/config.toml`（若 Linux 开发机缺少 `mold`，通过临时环境变量 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=""` 覆写）。
 2. **串行构建锁与离线并发控制**：
    - 推荐使用 `CARGO_BUILD_JOBS=4` 与 `--offline` 执行编译和测试（低内存机器降至 `CARGO_BUILD_JOBS=2` 并配 `-- --test-threads=2`）。
    - **严禁多进程或多 Agent 并发争抢共享 `target/` 构建锁**；并行开发时先完成代码编写，再由调度方串行执行 `cargo`（或在 Linux 上使用 `flock` 串行化）。
@@ -94,7 +94,7 @@
    ```bash
    python3 scripts/clean_build_garbage.py
    ```
-   自动回收 `incremental`、`*.dSYM`、中间 `*.rcgu.o`、陈旧测试可执行文件以及临时 SQLite/Tantivy/CAS 残留，同时安全保留 `.rlib`/`.rmeta`/`.fingerprint`。
+   自动回收 `*.dSYM`、中间 `*.rcgu.o`、陈旧测试可执行文件以及临时 SQLite/Tantivy/CAS 残留，同时安全保留 `.rlib`/`.rmeta`/`.fingerprint`。本地 `target/debug/incremental` 与 `target/release-fast/incremental` 在总量上限内保留；`target/ci`、`target/release` 及其他 profile 的 incremental 缓存仍删除，超出上限时按最旧 crate 缓存裁剪。
 4. **交付前必跑三大门禁（全部 PASS 方可交付）**：
    ```bash
    python3 scripts/check_opencode_guardrails.py

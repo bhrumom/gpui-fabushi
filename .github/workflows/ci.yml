@@ -341,9 +341,12 @@ jobs:
           cargo test --profile ci \
             -p fabushi_community --features fabushi_community/sqlite \
             -p atproto_core \
-            -p fabushi_harness \
             -p fabushi_ui_specs \
             --lib
+          # Keep the 0.1ms/frame WebGL governor budget, but measure it without
+          # parallel cargo-test CPU contention on the Windows runner.
+          cargo test --profile ci -p fabushi_harness --lib -- --skip scenes::webgl_governor_v4_tests::webgl_governor_v4_enforces_sp_f01_and_sp_f02_invariants_in_node_vm
+          cargo test --profile ci -p fabushi_harness --lib scenes::webgl_governor_v4_tests::webgl_governor_v4_enforces_sp_f01_and_sp_f02_invariants_in_node_vm -- --exact --test-threads=1 --nocapture
           cargo test --profile ci -p fabushi_client --lib config::tests
           cargo test --profile ci \
             -p fabushi_app --bin gpui_telegram_desktop \

@@ -115,6 +115,8 @@ pub struct EngineManager {
     /// `TabCommandHandler` and `TabLifeSpanHandler` so non-agent, non-preview human tabs can use
     /// bookmarks/DevTools/print/save/view-source/autofill while agent/preview tabs stay hardened.
     daily_driver: Arc<AtomicBool>,
+    /// Discovered custom/egress CA trust store (fail-closed fallback for `ERR_CERT_AUTHORITY_INVALID`).
+    custom_ca: Arc<crate::custom_ca::CustomCaStore>,
     /// Shared factory for managed windowless OSR popups preserving `window.opener`.
     pub(super) popup_factory: Arc<popups::PopupFactory>,
     /// The user's home directory, for filtering overly broad workspace `file_roots`.
@@ -161,6 +163,7 @@ impl EngineManager {
         extensions: Option<crate::extensions::ExtensionHost>,
         rejected_exts: Vec<String>,
         cli_daily_driver: bool,
+        custom_ca: Arc<crate::custom_ca::CustomCaStore>,
         profile_fallback_reason: Option<String>,
     ) -> Self {
         if let Some(global) = cef::request_context_get_global_context() {
@@ -193,6 +196,7 @@ impl EngineManager {
             downloads_mgr.clone(),
             next_cdp_id.clone(),
             daily_driver.clone(),
+            custom_ca.clone(),
             #[cfg(windows)]
             gpu.clone(),
         );
@@ -224,6 +228,7 @@ impl EngineManager {
             host_passkeys: false,
             cli_daily_driver,
             daily_driver,
+            custom_ca,
             popup_factory,
             home: crate::profile::home_dir(),
             downloads: downloads_mgr,
@@ -700,8 +705,8 @@ impl EngineManager {
                     send_key(&t.host, down, text.as_deref(), named.as_deref(), cef_mods(mods));
                 }
             }
-            HostMsg::EditCmd { tab_id, cmd } => if let Some(t) = self.tabs.get(&tab_id) { crate::menu_extras::run_edit_cmd(t, &cmd); }
-            HostMsg::CopySelection { tab_id, cut } => if let Some(t) = self.tabs.get(&tab_id) { crate::menu_extras::start_copy_selection(t, &self.next_cdp_id, cut); }
+            HostMsg::EditCmd { tab_id, cmd } => if let Some(t) = self.tabs.get(&tab_id) { crate::menu_extras::run_edit_cmd(t, &cmd); },
+            HostMsg::CopySelection { tab_id, cut } => if let Some(t) = self.tabs.get(&tab_id) { crate::menu_extras::start_copy_selection(t, &self.next_cdp_id, cut); },
             HostMsg::PasteText { tab_id, text } => {
                 if !text.is_empty() {
                     self.focused_tab = Some(tab_id);
@@ -1663,6 +1668,7 @@ impl EngineManager {
             self.downloads.clone(),
             scope_id,
             diagnostics,
+            self.custom_ca.clone(),
             self.out_tx.clone(),
             self.events.clone(),
         );

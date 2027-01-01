@@ -187,6 +187,7 @@ impl EngineManager {
         let downloads_mgr = crate::downloads::Downloads::open(&downloads);
         let prompt_shared = crate::prompts::PromptShared::default();
         let permissions = Arc::new(crate::permissions::PermissionTracker::default());
+        let has_custom_ca = !custom_ca.is_empty();
         let popup_factory = popups::PopupFactory::new(
             mach_port.clone(),
             out_tx.clone(),
@@ -237,7 +238,7 @@ impl EngineManager {
             prompt_shared,
             permissions,
             previews,
-            contexts: crate::context::ContextPool::new(events.clone(), downloads.profile.clone()),
+            contexts: crate::context::ContextPool::new(events.clone(), downloads.profile.clone(), has_custom_ca),
             cookies: crate::cookies::CookieController::new(events),
             profile_cache: downloads.profile.join("Default").to_string_lossy().into_owned(),
             profile_fallback_reason,
@@ -525,10 +526,23 @@ impl EngineManager {
                                 if self.gate_remote_sign_in_nav(tab_id, &url) {
                                     self.mark_tab_waiting_sign_in(tab_id);
                                 } else if let Some(t) = self.tabs.get(&tab_id) {
-                                    t.deferred_initial.store(false, Ordering::Release);
-                                    if !t.clipboard_gate.replace_held_first_load(&url) && let Some(frame) = t.browser.main_frame() {
+                                    let non_blank = !url.trim().eq_ignore_ascii_case("about:blank");
+                                    if t.clipboard_gate.replace_held_first_load(&url) {
+                                        t.deferred_initial.store(non_blank, Ordering::Release);
+                                        let mut s = t.snap.lock().unwrap();
+                                        s.url = url.clone();
+                                        s.loading = non_blank;
+                                        let _ = self.out_tx.send(EngineMsg::TabUpdate { tab: s.clone() });
+                                    } else if let Some(frame) = t.browser.main_frame() {
+                                        t.deferred_initial.store(false, Ordering::Release);
                                         t.prompts.set_pending_top_url(Some(url.clone()));
                                         frame.load_url(Some(&CefString::from(url.as_str())));
+                                    } else if non_blank && t.clipboard_gate.hold_until_root_armed(true, &url) {
+                                        t.deferred_initial.store(true, Ordering::Release);
+                                        let mut s = t.snap.lock().unwrap();
+                                        s.url = url.clone();
+                                        s.loading = true;
+                                        let _ = self.out_tx.send(EngineMsg::TabUpdate { tab: s.clone() });
                                     }
                                 }
                             }

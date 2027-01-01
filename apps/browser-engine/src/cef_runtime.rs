@@ -35,6 +35,7 @@ impl CefRuntime {
         stub_lock: Option<std::fs::File>,
         io_pipes: Option<String>,
         daily_driver: bool,
+        custom_ca_spkis: Option<String>,
         pump: Sender<crate::Event>,
         windows_sandbox_info: *mut std::ffi::c_void,
         main_args_override: Option<cef::MainArgs>,
@@ -92,11 +93,14 @@ impl CefRuntime {
                 .collect::<Vec<_>>()
                 .join(",")
         });
+        let user_data_dir = Some(profile.root.to_string_lossy().into_owned());
         let mut app = SidecarCefApp::new(
             adapter_luid.map(|(high, low)| format!("{high},{low}")),
             ext_except,
             io_pipes,
             daily_driver,
+            user_data_dir,
+            custom_ca_spkis,
             pump,
         );
         #[cfg(target_os = "macos")]
@@ -320,6 +324,10 @@ wrap_app! {
         io_pipes: Option<String>,
         // Opt-in daily-driver mode for non-agent human tabs.
         daily_driver: bool,
+        // Profile root passed to `--user-data-dir` when `custom_ca_spkis` is set (required by Chromium).
+        user_data_dir: Option<String>,
+        // Comma-separated Base64 SHA-256 SPKI hashes of user/system custom CAs (never global bypass).
+        custom_ca_spkis: Option<String>,
         pump: Sender<crate::Event>,
     }
     impl App {
@@ -353,6 +361,7 @@ wrap_app! {
                     "proxy-bypass-list",
                     "host-resolver-rules",
                     "ignore-certificate-errors",
+                    "ignore-certificate-errors-spki-list",
                     "use-mock-keychain",
                     "password-store",
                     "unsafely-treat-insecure-origin-as-secure",
@@ -388,6 +397,19 @@ wrap_app! {
                     "disable-renderer-code-integrity",
                 ] {
                     cmd.remove_switch(Some(&sw.into()));
+                }
+                // Trust explicitly discovered custom CA SPKI pins (fail-closed: never global
+                // `--ignore-certificate-errors`). Chromium requires `--user-data-dir` alongside
+                // `--ignore-certificate-errors-spki-list`.
+                if let (Some(spkis), Some(udir)) = (&self.custom_ca_spkis, &self.user_data_dir) {
+                    cmd.append_switch_with_value(
+                        Some(&"user-data-dir".into()),
+                        Some(&udir.as_str().into()),
+                    );
+                    cmd.append_switch_with_value(
+                        Some(&"ignore-certificate-errors-spki-list".into()),
+                        Some(&spkis.as_str().into()),
+                    );
                 }
             }
             // Fabushi owns the window. CEF paints offscreen even when no display server is running.

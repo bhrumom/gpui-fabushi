@@ -8,6 +8,7 @@
 //! the time CEF asked to do its work at (`external_message_pump`). Nothing polls.
 
 mod context;
+mod custom_ca;
 #[cfg(windows)]
 mod d3d_frames;
 mod default_proxy;
@@ -284,6 +285,14 @@ pub fn run_browser(
         std::env::set_var("TMP", &temp);
         std::env::set_var("TEMP", &temp);
     }
+    let custom_ca = Arc::new(custom_ca::CustomCaStore::discover(&profile.root));
+    if !custom_ca.is_empty() {
+        eprintln!(
+            "browser engine: loaded {} custom CA SPKI pin(s) from {} source(s)",
+            custom_ca.spki_count(),
+            custom_ca.source_count()
+        );
+    }
 
     // Fast (<1 ms) pre-CEF preparation: validate only MV3 manifest + key->id and write 100-byte
     // inert exemption stubs (0 perms, 0 scripts, 0 DNR) so `--disable-extensions-except` locks
@@ -383,6 +392,7 @@ pub fn run_browser(
         stub_lock,
         io_pipes_switch,
         daily_driver,
+        custom_ca.spki_list_arg(),
         events.clone(),
         sandbox_info,
         main_args_override,
@@ -452,6 +462,7 @@ pub fn run_browser(
         ext_host,
         pre_rejected,
         daily_driver,
+        Arc::clone(&custom_ca),
         _cef.profile_fallback_reason(),
     );
     #[cfg(target_os = "linux")]
@@ -464,6 +475,7 @@ pub fn run_browser(
         ext_host,
         pre_rejected,
         daily_driver,
+        Arc::clone(&custom_ca),
         _cef.profile_fallback_reason(),
     );
     #[cfg(target_os = "macos")]
@@ -475,6 +487,7 @@ pub fn run_browser(
         ext_host,
         pre_rejected,
         daily_driver,
+        Arc::clone(&custom_ca),
         _cef.profile_fallback_reason(),
     );
     step("manager");

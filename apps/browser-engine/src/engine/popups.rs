@@ -87,6 +87,7 @@ pub struct PopupFactory {
     downloads: Arc<crate::downloads::Downloads>,
     next_cdp_id: Arc<AtomicI32>,
     daily_driver: Arc<AtomicBool>,
+    custom_ca: Arc<crate::custom_ca::CustomCaStore>,
     pending: Mutex<HashMap<u64, PendingAdoptedPopup>>,
     #[cfg(windows)]
     gpu: Option<Arc<crate::d3d_frames::Gpu>>,
@@ -103,6 +104,7 @@ impl PopupFactory {
         downloads: Arc<crate::downloads::Downloads>,
         next_cdp_id: Arc<AtomicI32>,
         daily_driver: Arc<AtomicBool>,
+        custom_ca: Arc<crate::custom_ca::CustomCaStore>,
         #[cfg(windows)] gpu: Option<Arc<crate::d3d_frames::Gpu>>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -115,6 +117,7 @@ impl PopupFactory {
             downloads,
             next_cdp_id,
             daily_driver,
+            custom_ca,
             pending: Mutex::new(HashMap::new()),
             #[cfg(windows)]
             gpu,
@@ -259,6 +262,7 @@ impl PopupFactory {
             self.downloads.clone(),
             None,
             diagnostics,
+            self.custom_ca.clone(),
             self.out_tx.clone(),
             self.events.clone(),
         );

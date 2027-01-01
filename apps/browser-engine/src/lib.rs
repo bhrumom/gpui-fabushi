@@ -10,6 +10,7 @@
 mod context;
 #[cfg(windows)]
 mod d3d_frames;
+mod default_proxy;
 mod downloads;
 #[cfg(target_os = "linux")]
 mod dmabuf_frames;

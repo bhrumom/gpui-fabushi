@@ -1,11 +1,18 @@
+use crate::config::ClientConfig;
 use crate::net::http_client::HttpClientError;
 use crate::session_persistence::ProxyEndpointRecord;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+
+pub const BROWSER_EGRESS_PROXY_FILENAME: &str = "browser-egress-proxy.json";
+static PROXY_SYNC_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ClientProxyType {
@@ -26,6 +33,18 @@ pub struct ClientProxyConfig {
     pub password: Option<String>,
     #[serde(default)]
     pub fallback_to_direct: bool,
+}
+
+/// Runtime egress proxy handoff file persisted inside the client app config directory
+/// so the out-of-process CEF browser engine inherits runtime `HttpClient` proxy changes
+/// (including `--proxy-url`, `config.json`, `GPUI_TELEGRAM_PROXY_URL`, and UI settings).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserEgressProxyFile {
+    pub schema: u32,
+    /// `"proxy"` | `"direct"` | `"inherit"`
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ClientProxyConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +139,39 @@ impl ClientProxyConfig {
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Resolves a proxy from standard environment variables
+    /// (`HTTPS_PROXY`, `https_proxy`, `ALL_PROXY`, `all_proxy`, `HTTP_PROXY`, `http_proxy`).
+    pub fn from_standard_env() -> Option<Self> {
+        Self::from_standard_env_with(|key| std::env::var(key).ok())
+    }
+
+    pub(crate) fn from_standard_env_with<F>(mut get_env: F) -> Option<Self>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        for key in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            if let Some(raw) = get_env(key) {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(cfg) = Self::from_url(trimmed) {
+                    if !cfg.is_direct() {
+                        return Some(cfg);
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn from_record(rec: &ProxyEndpointRecord) -> Option<Self> {
@@ -305,6 +357,92 @@ impl ClientProxyConfig {
             ))),
         }
     }
+}
+
+/// Atomically persists the active client egress proxy handoff file inside `dir` with `0600` mode.
+pub fn sync_runtime_browser_egress_proxy_in_dir(
+    dir: &Path,
+    proxy: Option<&ClientProxyConfig>,
+) -> Result<(), std::io::Error> {
+    let payload = match proxy {
+        Some(cfg) if cfg.is_direct() => BrowserEgressProxyFile {
+            schema: 1,
+            mode: "direct".to_string(),
+            proxy: None,
+        },
+        Some(cfg) => {
+            if cfg.validate().is_err() {
+                return Ok(());
+            }
+            BrowserEgressProxyFile {
+                schema: 1,
+                mode: "proxy".to_string(),
+                proxy: Some(cfg.clone()),
+            }
+        }
+        None => BrowserEgressProxyFile {
+            schema: 1,
+            mode: "inherit".to_string(),
+            proxy: None,
+        },
+    };
+
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let target_path = dir.join(BROWSER_EGRESS_PROXY_FILENAME);
+    let counter = PROXY_SYNC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(
+        ".browser-egress-proxy.tmp.{}.{}",
+        std::process::id(),
+        counter
+    ));
+
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp_path, &target_path)?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Best-effort runtime handoff of the active `HttpClient` proxy to the out-of-process
+/// CEF browser engine via `<app_dir>/browser-egress-proxy.json`.
+/// Skipped in unit tests and offline test runs so test processes never mutate user config.
+pub fn sync_runtime_browser_egress_proxy(proxy: Option<&ClientProxyConfig>) {
+    if cfg!(test) || std::env::var_os("GPUI_OFFLINE_TEST").is_some() {
+        return;
+    }
+    let dir = ClientConfig::get_app_dir();
+    let _ = sync_runtime_browser_egress_proxy_in_dir(&dir, proxy);
 }
 
 fn validate_proxy_host(raw_host: &str) -> Result<(), HttpClientError> {
@@ -659,4 +797,66 @@ async fn open_socks5_tunnel(
     }
 
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_standard_env_respects_precedence_and_parses_loopback_http_proxy() {
+        let cfg = ClientProxyConfig::from_standard_env_with(|key| match key {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:18081".to_string()),
+            "ALL_PROXY" => Some("socks5h://127.0.0.1:1080".to_string()),
+            _ => None,
+        })
+        .expect("HTTPS_PROXY should resolve");
+        assert_eq!(cfg.proxy_type, ClientProxyType::Http);
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.port, 18081);
+
+        let fallback = ClientProxyConfig::from_standard_env_with(|key| match key {
+            "HTTPS_PROXY" => Some("   ".to_string()),
+            "ALL_PROXY" => Some("socks5h://user:pass@127.0.0.1:1080".to_string()),
+            _ => None,
+        })
+        .expect("ALL_PROXY should resolve when HTTPS_PROXY is blank");
+        assert_eq!(fallback.proxy_type, ClientProxyType::Socks5);
+        assert_eq!(fallback.host, "127.0.0.1");
+        assert_eq!(fallback.port, 1080);
+        assert_eq!(fallback.username.as_deref(), Some("user"));
+        assert_eq!(fallback.password.as_deref(), Some("pass"));
+    }
+
+    #[test]
+    fn sync_runtime_browser_egress_proxy_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fabushi_proxy_sync_test_{}_{}",
+            std::process::id(),
+            PROXY_SYNC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let http_proxy = ClientProxyConfig::http("127.0.0.1", 18081);
+        sync_runtime_browser_egress_proxy_in_dir(&tmp, Some(&http_proxy)).unwrap();
+        let raw = fs::read_to_string(tmp.join(BROWSER_EGRESS_PROXY_FILENAME)).unwrap();
+        let parsed: BrowserEgressProxyFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.mode, "proxy");
+        assert_eq!(parsed.proxy.as_ref(), Some(&http_proxy));
+
+        let direct = ClientProxyConfig::direct();
+        sync_runtime_browser_egress_proxy_in_dir(&tmp, Some(&direct)).unwrap();
+        let raw = fs::read_to_string(tmp.join(BROWSER_EGRESS_PROXY_FILENAME)).unwrap();
+        let parsed: BrowserEgressProxyFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.mode, "direct");
+        assert!(parsed.proxy.is_none());
+
+        sync_runtime_browser_egress_proxy_in_dir(&tmp, None).unwrap();
+        let raw = fs::read_to_string(tmp.join(BROWSER_EGRESS_PROXY_FILENAME)).unwrap();
+        let parsed: BrowserEgressProxyFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.mode, "inherit");
+        assert!(parsed.proxy.is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

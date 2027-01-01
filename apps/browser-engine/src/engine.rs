@@ -247,6 +247,22 @@ impl EngineManager {
         self.tabs.is_empty() && self.hibernated_downloads.is_empty()
     }
 
+    fn sync_default_proxy_if_changed(&mut self) {
+        if let Some(auth_proxy) = self.contexts.refresh_default_proxy() {
+            for t in self.tabs.values() {
+                let inherits = t.context.is_default()
+                    || matches!(
+                        t.context,
+                        crate::wire::ContextKind::Private
+                            | crate::wire::ContextKind::FingerprintProfile { proxy: None, .. }
+                    );
+                if inherits {
+                    *t.prompts.proxy.lock().unwrap() = auth_proxy.clone();
+                }
+            }
+        }
+    }
+
     pub fn on_host_disconnected(&mut self) {
         #[cfg(target_os = "macos")]
         {
@@ -443,6 +459,7 @@ impl EngineManager {
             HostMsg::FreezeTab { tab_id, frozen } => self.handle_freeze_tab(tab_id, frozen),
             HostMsg::HibernateTab { tab_id } => self.handle_hibernate_tab(tab_id),
             HostMsg::Navigate { tab_id, url } => {
+                self.sync_default_proxy_if_changed();
                 if let Some((is_preview, is_popup, snap_url, is_agent, isolated, ext_allowed, roots)) =
                     self.tabs.get(&tab_id).map(|t| {
                         let snap_url = t.snap.lock().unwrap().url.clone();
@@ -1343,6 +1360,7 @@ impl EngineManager {
         ext_open_request_id: Option<u64>,
         mut fingerprint: Option<browser_policy::FingerprintProfileSpec>,
     ) {
+        self.sync_default_proxy_if_changed();
         if let Some(fp) = fingerprint.as_mut() {
             fp.sync_chromium_major(sys::CHROME_VERSION_MAJOR as u32);
         }
@@ -1760,12 +1778,18 @@ impl EngineManager {
 
         // Hard fail-closed invariant: an isolated or preview tab must NEVER open without a
         // dedicated `CefRequestContext` (falling back to `None` would open it inside `Default`).
-        if ((effective_context.is_isolated() || is_preview) && req_ctx.is_none()) || (req_ctx.is_none() && !self.default_locked) {
+        if ((effective_context.is_isolated() || is_preview) && req_ctx.is_none())
+            || (req_ctx.is_none() && (!self.default_locked || !self.contexts.default_proxy_ok()))
+        {
             self.release_preview(tab_id, preview_grant.as_ref());
             self.release_tab_context(tab_id);
             let _ = self.out_tx.send(EngineMsg::Refused {
                 tab_id,
-                reason: "browser.context.unavailable".to_owned(),
+                reason: if req_ctx.is_none() && !self.contexts.default_proxy_ok() {
+                    "browser.proxy.invalid".to_owned()
+                } else {
+                    "browser.context.unavailable".to_owned()
+                },
             });
             return;
         }

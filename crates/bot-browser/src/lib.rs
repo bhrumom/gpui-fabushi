@@ -30,6 +30,7 @@ pub mod totp;
 pub mod types;
 pub mod vault;
 pub mod vault_security;
+pub mod vault_security_custody;
 
 pub use browser_policy::BrowserPermissionPromptReason;
 pub use backend::{

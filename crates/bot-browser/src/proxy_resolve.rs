@@ -653,9 +653,9 @@ mod tests {
 
     #[test]
     fn stage0_resolve_proxy_priority_and_loopback_allowlist_enforcement() {
-        let profile_proxy = proxy_spec("198.51.100.10", 1080, ProxyProtocol::Socks5);
-        let account_proxy = proxy_spec("203.0.113.20", 8443, ProxyProtocol::Https);
-        let inherited_proxy = proxy_spec("198.51.100.99", 8080, ProxyProtocol::Http);
+        let profile_proxy = proxy_spec("1.1.1.1", 1080, ProxyProtocol::Socks5);
+        let account_proxy = proxy_spec("8.8.8.8", 8443, ProxyProtocol::Https);
+        let inherited_proxy = proxy_spec("9.9.9.9", 8080, ProxyProtocol::Http);
 
         let opts = ProxyResolveOptions {
             inherited_default: Some(inherited_proxy),
@@ -672,7 +672,7 @@ mod tests {
         )
         .expect("account custom wins");
         assert_eq!(dec_acc.source, ProxyResolutionSource::AccountProxy);
-        assert_eq!(dec_acc.effective_spec.host, "203.0.113.20");
+        assert_eq!(dec_acc.effective_spec.host, "8.8.8.8");
 
         // 2. Account::Inherit -> ProfileProxy
         let dec_prof = resolve_proxy_with_options(
@@ -682,13 +682,13 @@ mod tests {
         )
         .expect("profile wins");
         assert_eq!(dec_prof.source, ProxyResolutionSource::ProfileProxy);
-        assert_eq!(dec_prof.effective_spec.host, "198.51.100.10");
+        assert_eq!(dec_prof.effective_spec.host, "1.1.1.1");
 
         // 3. Direct profile -> InheritedDefaultProxy (PR #35 alignment)
         let dec_inh = resolve_proxy_with_options(Some(&direct_proxy_spec()), None, &opts)
             .expect("inherits default");
         assert_eq!(dec_inh.source, ProxyResolutionSource::InheritedDefaultProxy);
-        assert_eq!(dec_inh.effective_spec.host, "198.51.100.99");
+        assert_eq!(dec_inh.effective_spec.host, "9.9.9.9");
 
         // 4. Account::Direct overrides both Profile and InheritedDefault!
         let dec_direct = resolve_proxy_with_options(

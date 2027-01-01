@@ -1146,7 +1146,7 @@ mod stage1_envelope_v2_tests {
         UserId(uid)
     }
 
-    fn make_dual_factor_envelope_dto(gen: u32, used: bool) -> UserVaultKeyEnvelopeV2Dto {
+    fn make_dual_factor_envelope_dto(generation: u32, used: bool) -> UserVaultKeyEnvelopeV2Dto {
         UserVaultKeyEnvelopeV2Dto {
             base: UserVaultKeyEnvelopeDto {
                 key_version: 2,
@@ -1167,7 +1167,7 @@ mod stage1_envelope_v2_tests {
             tier: Some(USER_VAULT_TIER_0.to_string()),
             zk: Some(true),
             device_key_id: Some("dkey_abcdef0123456789".to_string()),
-            recovery_generation: gen,
+            recovery_generation: generation,
             recovery_used: used,
         }
     }

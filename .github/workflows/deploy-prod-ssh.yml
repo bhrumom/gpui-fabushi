@@ -1,0 +1,103 @@
+name: Deploy Fabushi Production Origin via SSH (Oracle Tokyo)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: fabushi-prod-ssh-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-prod-origin:
+    name: Deploy production origin to SSH VPS + Cloudflare Tunnel
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy Production Origin via SSH + Cloudflare Tunnel
+        env:
+          SSH_HOST: ${{ secrets.STAGING_SSH_HOST }}
+          SSH_USER: ${{ secrets.STAGING_SSH_USER || 'ubuntu' }}
+          SSH_PORT: ${{ secrets.STAGING_SSH_PORT || '22' }}
+          SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
+          PROD_CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.PROD_CLOUDFLARE_TUNNEL_TOKEN }}
+          FABUSHI_BILLING_SECRET_KEY: ${{ secrets.FABUSHI_BILLING_SECRET_KEY }}
+          FABUSHI_GITHUB_CLIENT_SECRET: ${{ secrets.FABUSHI_GITHUB_CLIENT_SECRET }}
+          GHCR_TOKEN: ${{ github.token }}
+          GHCR_USER: ${{ github.actor }}
+          IMAGE_REF: ghcr.io/${{ github.repository_owner }}/gpui-fabushi-server:staging
+        run: |
+          set -euo pipefail
+          if [ -z "${PROD_CLOUDFLARE_TUNNEL_TOKEN:-}" ]; then
+            echo "::error::PROD_CLOUDFLARE_TUNNEL_TOKEN secret is required (tunnel fabushi-prod-origin for prod-origin.ombhrum.com)." >&2
+            exit 1
+          fi
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/prod_key
+          chmod 600 ~/.ssh/prod_key
+          ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          ssh -i ~/.ssh/prod_key -p "$SSH_PORT" \
+            "${SSH_USER}@${SSH_HOST}" \
+            "CLOUDFLARE_TUNNEL_TOKEN='${PROD_CLOUDFLARE_TUNNEL_TOKEN}' \
+             FABUSHI_BILLING_SECRET_KEY='${FABUSHI_BILLING_SECRET_KEY:-}' \
+             FABUSHI_GITHUB_CLIENT_SECRET='${FABUSHI_GITHUB_CLIENT_SECRET:-}' \
+             GHCR_TOKEN='${GHCR_TOKEN}' GHCR_USER='${GHCR_USER}' bash -s" <<'BOOTSTRAP'
+          set -euo pipefail
+          if ! command -v docker >/dev/null 2>&1; then
+            curl -fsSL https://get.docker.com | sudo sh
+          fi
+          sudo systemctl enable --now docker
+          sudo mkdir -p /opt/fabushi-prod
+          sudo chown "$USER":"$USER" /opt/fabushi-prod
+          umask 077
+          {
+            printf '%s=%s\n' COMPOSE_PROJECT_NAME fabushi-prod
+            printf '%s=%s\n' PUBLIC_BASE_URL https://connect.ombhrum.com
+            printf '%s=%s\n' WEBAUTHN_RP_ID connect.ombhrum.com
+            printf '%s=%s\n' WEBAUTHN_ORIGIN https://connect.ombhrum.com
+            printf '%s=%s\n' PDS_PUBLIC_URL https://connect.ombhrum.com
+            printf '%s=%s\n' PDS_HOSTNAME connect.ombhrum.com
+            printf '%s=%s\n' MCP_PUBLIC_BASE_URL https://connect.ombhrum.com
+            printf '%s=%s\n' MCP_CLIENT_METADATA_URL https://connect.ombhrum.com/oauth/mcp-client.json
+            printf '%s=%s\n' FABUSHI_TANTIVY_WRITER_MB 20
+            printf '%s=%s\n' CLOUDFLARE_TUNNEL_TOKEN "${CLOUDFLARE_TUNNEL_TOKEN//\$/\$\$}"
+            printf '%s=%s\n' LITESTREAM_ENABLED false
+            printf '%s=%s\n' FABUSHI_BILLING_SECRET_KEY "${FABUSHI_BILLING_SECRET_KEY//\$/\$\$}"
+            printf '%s=%s\n' FABUSHI_GITHUB_CLIENT_SECRET "${FABUSHI_GITHUB_CLIENT_SECRET//\$/\$\$}"
+          } > /opt/fabushi-prod/.env.prod
+          chmod 600 /opt/fabushi-prod/.env.prod
+          printf '%s' "$GHCR_TOKEN" | sudo docker login ghcr.io -u "$GHCR_USER" --password-stdin
+          BOOTSTRAP
+
+          scp -i ~/.ssh/prod_key -P "$SSH_PORT" \
+            deploy/cloud/docker-compose.edge-origin.yml \
+            "${SSH_USER}@${SSH_HOST}:/opt/fabushi-prod/docker-compose.edge-origin.yml"
+
+          ssh -i ~/.ssh/prod_key -p "$SSH_PORT" \
+            "${SSH_USER}@${SSH_HOST}" bash -s <<EOF
+          set -euo pipefail
+          cd /opt/fabushi-prod
+          export FABUSHI_SERVER_IMAGE="${IMAGE_REF}"
+          sudo docker compose -f docker-compose.edge-origin.yml --env-file .env.prod pull
+          sudo docker compose -f docker-compose.edge-origin.yml --env-file .env.prod up -d --remove-orphans
+          sudo docker compose -f docker-compose.edge-origin.yml --env-file .env.prod ps
+          EOF
+
+      - name: Verify production origin live
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 24); do
+            if curl -fsS --max-time 10 https://prod-origin.ombhrum.com/ready; then
+              echo
+              echo "prod-origin ready on attempt ${i}"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "prod-origin.ombhrum.com/ready did not become ready" >&2
+          exit 1

@@ -13,7 +13,7 @@ DEPLOY_ENV = "production"
 DEFAULT_PUBLIC_HOST = "connect.ombhrum.com"
 ALLOWED_PUBLIC_HOSTS = "connect.ombhrum.com,mcp.ombhrum.com"
 BACKEND_MODE = "origin"
-ORIGIN_BASE = "https://staging-origin.ombhrum.com"
+ORIGIN_BASE = "https://prod-origin.ombhrum.com"
 
 [env.staging]
 name = "fabushi-connect-gateway-staging"

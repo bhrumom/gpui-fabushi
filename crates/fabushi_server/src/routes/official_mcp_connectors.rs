@@ -16,7 +16,7 @@ use crate::db::mcp_oauth_store::{McpVerifiedAccessToken, sha256_hex};
 use crate::routes::marketplace::{
     account_alias_for, account_key_for, base_app_id_for, connection_matches_account_selector,
     connector_id_for_connection, effective_tools_for_connection, is_default_account_connection,
-    is_remote_executable_connector, normalize_account_identity,
+    normalize_account_identity,
 };
 use crate::routes::marketplace_support::redact_secrets;
 use crate::server::AppState;
@@ -378,10 +378,16 @@ pub fn build_user_connector_tool_catalog(
     connections: &[MarketplaceConnectionDto],
     verified: &McpVerifiedAccessToken,
     builtin_names: &HashSet<&str>,
+    allow_private_nets: bool,
 ) -> Vec<ExposedConnectorTool> {
     let mut groups: BTreeMap<String, Vec<&MarketplaceConnectionDto>> = BTreeMap::new();
     for conn in connections {
-        if conn.status.eq_ignore_ascii_case("connected") && is_remote_executable_connector(conn) {
+        if conn.status.eq_ignore_ascii_case("connected")
+            && crate::routes::marketplace::is_remote_executable_connector_for_server(
+                conn,
+                allow_private_nets,
+            )
+        {
             let base = base_app_id_for(&conn.app_id).to_string();
             groups.entry(base).or_default().push(conn);
         }
@@ -535,7 +541,12 @@ pub fn list_user_exposed_mcp_tools(
         .db
         .list_marketplace_user_connections(UserId(verified.user_id))
         .unwrap_or_default();
-    build_user_connector_tool_catalog(&conns, verified, builtin_names)
+    build_user_connector_tool_catalog(
+        &conns,
+        verified,
+        builtin_names,
+        state.config.ssrf_allow_private_nets,
+    )
         .into_iter()
         .filter(|entry| entry.allowed)
         .map(|entry| {
@@ -559,7 +570,12 @@ pub fn resolve_direct_connector_tool(
         .db
         .list_marketplace_user_connections(UserId(verified.user_id))
         .unwrap_or_default();
-    build_user_connector_tool_catalog(&conns, verified, builtin_names)
+    build_user_connector_tool_catalog(
+        &conns,
+        verified,
+        builtin_names,
+        state.config.ssrf_allow_private_nets,
+    )
         .into_iter()
         .find(|entry| entry.exposed_name == tool_name)
 }
@@ -655,7 +671,12 @@ pub fn build_connectors_inventory_json(
         .db
         .list_marketplace_user_connections(UserId(verified.user_id))
         .unwrap_or_default();
-    let catalog = build_user_connector_tool_catalog(&conns, verified, builtin_names);
+    let catalog = build_user_connector_tool_catalog(
+        &conns,
+        verified,
+        builtin_names,
+        state.config.ssrf_allow_private_nets,
+    );
 
     let mut tools_by_base: HashMap<&str, Vec<&ExposedConnectorTool>> = HashMap::new();
     for t in &catalog {
@@ -682,7 +703,10 @@ pub fn build_connectors_inventory_json(
             .or_default()
             .push(conn);
 
-        let remote_exec = is_remote_executable_connector(conn);
+        let remote_exec = crate::routes::marketplace::is_remote_executable_connector_for_server(
+            conn,
+            state.config.ssrf_allow_private_nets,
+        );
         let (health_state, requires_reauth) =
             ConnectedIntegrationSummary::derive_health(&conn.status, conn.last_error.as_deref());
         let recovery_hint = if requires_reauth {
@@ -812,7 +836,10 @@ pub fn build_initialize_instructions(
     let mut groups: BTreeMap<String, Vec<&MarketplaceConnectionDto>> = BTreeMap::new();
     for c in &conns {
         if c.status.eq_ignore_ascii_case("connected")
-            && is_remote_executable_connector(c)
+            && crate::routes::marketplace::is_remote_executable_connector_for_server(
+                c,
+                state.config.ssrf_allow_private_nets,
+            )
             && is_connector_allowed(verified, &c.app_id)
         {
             groups
@@ -1012,7 +1039,7 @@ mod tests {
         ];
 
         let tok = dummy_token(vec!["*"]);
-        let catalog = build_user_connector_tool_catalog(&conns, &tok, &builtins);
+        let catalog = build_user_connector_tool_catalog(&conns, &tok, &builtins, false);
 
         let gh_user = catalog
             .iter()
@@ -1090,7 +1117,7 @@ mod tests {
         ];
 
         let tok = dummy_token(vec!["*"]);
-        let catalog = build_user_connector_tool_catalog(&conns, &tok, &builtins);
+        let catalog = build_user_connector_tool_catalog(&conns, &tok, &builtins, false);
 
         let gh_user_tools: Vec<&ExposedConnectorTool> = catalog
             .iter()
@@ -1196,7 +1223,7 @@ mod tests {
 
         // Full access -> falls back to `connector_account` so upstream `account` param is untouched!
         let tok_all = dummy_token(vec!["*"]);
-        let catalog_all = build_user_connector_tool_catalog(&conns, &tok_all, &builtins);
+        let catalog_all = build_user_connector_tool_catalog(&conns, &tok_all, &builtins, false);
         let tool = catalog_all
             .iter()
             .find(|t| t.exposed_name == "billing__get_balance")
@@ -1215,7 +1242,7 @@ mod tests {
 
         // Per-account allowlist: only `plugin:billing@eu` authorized -> hides `plugin:billing`!
         let tok_eu_only = dummy_token(vec!["plugin:billing@eu"]);
-        let catalog_eu = build_user_connector_tool_catalog(&conns, &tok_eu_only, &builtins);
+        let catalog_eu = build_user_connector_tool_catalog(&conns, &tok_eu_only, &builtins, false);
         let tool_eu = catalog_eu
             .iter()
             .find(|t| t.exposed_name == "billing__get_balance")

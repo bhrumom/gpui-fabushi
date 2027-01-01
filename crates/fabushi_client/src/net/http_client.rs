@@ -1107,6 +1107,17 @@ fn build_reqwest_client(
             // environment variables and OS system proxy settings.
         }
     }
+    if let Some(ca_path) = crate::net::proxy::resolve_custom_ca_cert_path() {
+        if let Ok(pem_bytes) = std::fs::read(&ca_path) {
+            if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem_bytes) {
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
+            } else if let Ok(cert) = reqwest::Certificate::from_pem(&pem_bytes) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
     builder
         .build()
         .map_err(|e| HttpClientError::Proxy(format!("Failed to build HTTP client: {e}")))

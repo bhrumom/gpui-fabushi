@@ -943,6 +943,8 @@ pub struct ShellBotBrowserState {
     pub browser_settings_busy: Option<String>,
     pub browser_poll_generation: u64,
     pub fingerprint_profile_manager: Option<Arc<bot_browser::FingerprintProfileManager>>,
+    pub fingerprint_open_inflight: bool,
+    pub fingerprint_open_generation: u64,
     pub proxy_bridge_manager: Arc<bot_browser::ProxyBridgeManager>,
     pub cef_host_pool: Option<Arc<bot_browser::CefEngineHostPool>>,
     pub default_fingerprint_profile_id: Option<String>,
@@ -1142,6 +1144,8 @@ impl ShellBotBrowserState {
             browser_settings_busy: None,
             browser_poll_generation: 0,
             fingerprint_profile_manager: None,
+            fingerprint_open_inflight: false,
+            fingerprint_open_generation: 0,
             proxy_bridge_manager: Arc::new(bot_browser::ProxyBridgeManager::new()),
             cef_host_pool: None,
             default_fingerprint_profile_id: None,
@@ -1237,6 +1241,8 @@ impl ShellBotBrowserState {
             pool.shutdown_all();
         }
         self.fingerprint_profile_manager = None;
+        self.fingerprint_open_inflight = false;
+        self.fingerprint_open_generation = self.fingerprint_open_generation.wrapping_add(1);
         self.default_fingerprint_profile_id = None;
         self.proxy_bridge_manager.stop_all();
         self.browser_registry = Arc::new(BrowserSessionRegistry::new());
@@ -3085,7 +3091,11 @@ impl AppShell {
         self.bot_browser
             .browser_registry
             .set_orchestrator(Arc::clone(&orchestrator));
-        let fp_runtime = self.ensure_fingerprint_runtime();
+        let fp_runtime = if self.browser_workspace.is_some() {
+            self.ensure_fingerprint_runtime(cx)
+        } else {
+            None
+        };
         if let Some(ref host) = self.bot_browser.local_fabushi {
             host.set_bot_browser(Arc::clone(&orchestrator));
             host.attach_browser_orchestrator_to_workflows(Arc::clone(&orchestrator));
@@ -6774,7 +6784,7 @@ impl AppShell {
             Arc::new(vault),
             shared_cef_host,
         ));
-        if let Some((mgr, bridges, pool)) = self.ensure_fingerprint_runtime() {
+        if let Some((mgr, bridges, pool)) = self.ensure_fingerprint_runtime(cx) {
             orch.attach_fingerprint_runtime(mgr, bridges, pool);
         }
         self.attach_bot_browser_orchestrator(Arc::clone(&orch), cx);
@@ -19872,7 +19882,7 @@ impl AppShell {
         let lang = self.active_lang_id().to_string();
         let shared_fabushi = Arc::clone(&self.bot_browser.shared_local_fabushi);
         let cef_host = self.ensure_cef_host();
-        let fp_runtime = self.ensure_fingerprint_runtime();
+        let fp_runtime = self.ensure_fingerprint_runtime(cx);
         let cached_ns_view = self.bot_browser.macos_host_ns_view;
         let cfg = BrowserWorkspaceConfig {
             data_dir,
@@ -20491,6 +20501,7 @@ impl AppShell {
     /// desktop UI, Settings, and AI bot tools always share the exact same profile DB and CEF host pool.
     pub fn ensure_fingerprint_runtime(
         &mut self,
+        cx: &mut Context<Self>,
     ) -> Option<(
         Arc<bot_browser::FingerprintProfileManager>,
         Arc<bot_browser::ProxyBridgeManager>,
@@ -20509,17 +20520,11 @@ impl AppShell {
             }
             self.bot_browser.proxy_bridge_manager.stop_all();
             self.bot_browser.fingerprint_profile_manager = None;
+            self.bot_browser.fingerprint_open_inflight = false;
+            self.bot_browser.fingerprint_open_generation =
+                self.bot_browser.fingerprint_open_generation.wrapping_add(1);
         }
 
-        let mgr = if let Some(ref existing) = self.bot_browser.fingerprint_profile_manager {
-            Arc::clone(existing)
-        } else {
-            let opened = bot_browser::FingerprintProfileManager::open_default(&data_dir)
-                .ok()
-                .map(Arc::new)?;
-            self.bot_browser.fingerprint_profile_manager = Some(Arc::clone(&opened));
-            opened
-        };
         let pool = if let Some(ref existing) = self.bot_browser.cef_host_pool {
             Arc::clone(existing)
         } else {
@@ -20538,6 +20543,13 @@ impl AppShell {
             created
         };
         let bridges = Arc::clone(&self.bot_browser.proxy_bridge_manager);
+
+        let mgr = if let Some(ref existing) = self.bot_browser.fingerprint_profile_manager {
+            Arc::clone(existing)
+        } else {
+            self.start_fingerprint_runtime_open(data_dir, cx);
+            return None;
+        };
         self.bot_browser
             .browser_registry
             .set_fingerprint_profile_manager(Arc::clone(&mgr));
@@ -20551,11 +20563,63 @@ impl AppShell {
         Some((mgr, bridges, pool))
     }
 
+    /// Opens the fingerprint vault on a background thread. The UI thread never waits on
+    /// keychain, disk, or SQLite for this runtime. Failure stays closed: the manager is
+    /// left unset and callers keep returning `None`.
+    fn start_fingerprint_runtime_open(&mut self, data_dir: std::path::PathBuf, cx: &mut Context<Self>) {
+        if self.bot_browser.fingerprint_open_inflight {
+            return;
+        }
+        self.bot_browser.fingerprint_open_inflight = true;
+        self.bot_browser.fingerprint_open_generation =
+            self.bot_browser.fingerprint_open_generation.wrapping_add(1);
+        let open_gen = self.bot_browser.fingerprint_open_generation;
+        let expected_dir = data_dir.clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let opened = app
+                .background_executor()
+                .spawn(async move {
+                    bot_browser::FingerprintProfileManager::open_default(&data_dir)
+                        .ok()
+                        .map(Arc::new)
+                })
+                .await;
+            let _ = weak.update(app, |shell, cx| {
+                if shell.bot_browser.fingerprint_open_generation != open_gen {
+                    return;
+                }
+                shell.bot_browser.fingerprint_open_inflight = false;
+                let current_dir = shell
+                    .ensure_fabushi_harness()
+                    .bot_browser_dir(shell.session_sync.user_id);
+                if current_dir != expected_dir {
+                    return;
+                }
+                let Some(mgr) = opened else {
+                    return;
+                };
+                shell.bot_browser.fingerprint_profile_manager = Some(Arc::clone(&mgr));
+                let _ = shell.ensure_fingerprint_runtime(cx);
+                let browser_workspace = shell.browser_workspace.clone();
+                if let Some(bw) = browser_workspace {
+                    if let Some((mgr, bridges, pool)) = shell.ensure_fingerprint_runtime(cx) {
+                        bw.update(cx, |w, _| {
+                            w.set_fingerprint_runtime(mgr, bridges, pool);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Returns (or lazily opens) the persistent per-account `FingerprintProfileManager`.
     pub fn ensure_fingerprint_profile_manager(
         &mut self,
+        cx: &mut Context<Self>,
     ) -> Option<Arc<bot_browser::FingerprintProfileManager>> {
-        self.ensure_fingerprint_runtime().map(|(mgr, _, _)| mgr)
+        self.ensure_fingerprint_runtime(cx).map(|(mgr, _, _)| mgr)
     }
 
     /// Projects current CEF diagnostics, detected browsers, site permissions, and notices into `SettingsRouter`.
@@ -20567,7 +20631,7 @@ impl AppShell {
             self.bot_browser.browser_cookie_count = None;
         }
         let fingerprint_profiles: Vec<crate::views::browser::FingerprintProfileUiItem> = self
-            .ensure_fingerprint_profile_manager()
+            .ensure_fingerprint_profile_manager(cx)
             .and_then(|mgr| {
                 if (90..=300).contains(&diagnostics.chromium_major) {
                     mgr.set_runtime_chromium_major(diagnostics.chromium_major);
@@ -21352,7 +21416,7 @@ impl AppShell {
                 let _ = self.handle_extension_settings_event(ev, cx);
             }
             SettingsBrowserEvent::CreateFingerprintProfile { template_id, name } => {
-                if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+                if let Some(mgr) = self.ensure_fingerprint_profile_manager(cx) {
                     let existing_len = mgr.list_profiles().map(|v| v.len()).unwrap_or(0);
                     let hue = crate::views::browser::fingerprint_state::FINGERPRINT_HUE_SWATCHES
                         [existing_len
@@ -21431,7 +21495,7 @@ impl AppShell {
                 self.sync_browser_settings_view(cx);
             }
             SettingsBrowserEvent::AuditFingerprintProfile(pid) => {
-                if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+                if let Some(mgr) = self.ensure_fingerprint_profile_manager(cx) {
                     match mgr.audit_profile(pid, None, None) {
                         Ok(report) => {
                             if let Some(ref bw) = self.browser_workspace {
@@ -21471,7 +21535,7 @@ impl AppShell {
                     let pid_cl = pid.clone();
                     bw.update(cx, |w, wcx| w.delete_fingerprint_profile(&pid_cl, wcx));
                 } else {
-                    if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+                    if let Some(mgr) = self.ensure_fingerprint_profile_manager(cx) {
                         let _ = mgr.delete_profile(pid, true);
                     }
                     self.push_deleted_fingerprint_profile_tombstones(pid.clone(), cx);

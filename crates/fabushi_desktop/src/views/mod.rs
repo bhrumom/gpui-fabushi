@@ -89,3 +89,39 @@ pub use iv::*;
 
 pub mod simple_welcome;
 pub use simple_welcome::{SimpleModeShellController, StarterCardDispatch};
+
+/// Records one render duration when `FABUSHI_FRAME_LOG` names a directory.
+/// Idle builds leave the variable unset, so this is a no-op in normal runs.
+pub(crate) struct FrameProbe {
+    label: &'static str,
+    started: std::time::Instant,
+    enabled: bool,
+}
+
+impl FrameProbe {
+    pub(crate) fn start(label: &'static str) -> Self {
+        let enabled = std::env::var_os("FABUSHI_FRAME_LOG").is_some();
+        Self {
+            label,
+            started: std::time::Instant::now(),
+            enabled,
+        }
+    }
+}
+
+impl Drop for FrameProbe {
+    fn drop(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let Some(dir) = std::env::var_os("FABUSHI_FRAME_LOG") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(dir).join(format!("{}.log", self.label));
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let ms = self.started.elapsed().as_secs_f64() * 1000.0;
+            let _ = writeln!(file, "{ms:.3}");
+        }
+    }
+}

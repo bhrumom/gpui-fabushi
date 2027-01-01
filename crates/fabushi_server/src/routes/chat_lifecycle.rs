@@ -536,33 +536,73 @@ fn load_chat_list_batch(
             }
         }
 
-        // 7. Batched latest visible message per chat (window function replaces N per-chat queries!)
+        // 7. Latest visible message per chat via the stored last_message_id primary key.
+        // A window over every message in the chat becomes a full scan once a chat holds
+        // tens of thousands of rows. Hidden/deleted last messages fall back to one indexed
+        // lookup per chat, not a scan of the whole history.
         {
-            let chats_with_msgs: Vec<i64> = chats.iter().filter(|c| c.last_message_id.0 > 0).map(|c| c.chat_id.0)
+            let pairs: Vec<(i64, i64)> = chats
+                .iter()
+                .filter(|c| c.last_message_id.0 > 0)
+                .map(|c| (c.chat_id.0, c.last_message_id.0))
                 .collect();
-            if !chats_with_msgs.is_empty() {
-                let msg_ph = (2..=chats_with_msgs.len() + 1).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+            if !pairs.is_empty() {
+                let tuple_ph = pairs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| format!("(?{}, ?{})", i * 2 + 2, i * 2 + 3))
+                    .collect::<Vec<_>>()
+                    .join(",");
                 let sql = format!(
-                    "SELECT chat_id, content_json FROM (
-                         SELECT m.chat_id, m.content_json,
-                                ROW_NUMBER() OVER (PARTITION BY m.chat_id ORDER BY m.message_id DESC) AS rn
-                         FROM messages m
-                         WHERE m.chat_id IN ({msg_ph})
-                           AND m.deleted_at_ms IS NULL
-                           AND NOT EXISTS(
-                               SELECT 1 FROM message_hidden_for_user h
-                               WHERE h.user_id = ?1 AND h.chat_id = m.chat_id AND h.message_id = m.message_id
-                           )
-                     ) WHERE rn = 1"
+                    "SELECT m.chat_id, m.content_json
+                     FROM messages m
+                     WHERE m.deleted_at_ms IS NULL
+                       AND (m.chat_id, m.message_id) IN ({tuple_ph})
+                       AND NOT EXISTS(
+                           SELECT 1 FROM message_hidden_for_user h
+                           WHERE h.user_id = ?1 AND h.chat_id = m.chat_id AND h.message_id = m.message_id
+                       )"
                 );
-                let mut p: Vec<i64> = Vec::with_capacity(chats_with_msgs.len() + 1);
+                let mut p: Vec<i64> = Vec::with_capacity(pairs.len() * 2 + 1);
                 p.push(viewer_id.0 as i64);
-                p.extend_from_slice(&chats_with_msgs);
+                for (cid, mid) in &pairs {
+                    p.push(*cid);
+                    p.push(*mid);
+                }
+                let mut found: std::collections::HashSet<i64> = std::collections::HashSet::new();
                 if let Ok(mut stmt) = conn.prepare(&sql) {
                     if let Ok(mut rows) = stmt.query(params_from_iter(p.iter().copied())) {
                         while let Ok(Some(r)) = rows.next() {
                             let cid: i64 = r.get(0).unwrap_or(0);
                             let content_json: String = r.get(1).unwrap_or_default();
+                            found.insert(cid);
+                            if let Ok(content) = serde_json::from_str::<
+                                fabushi_proto::message::MessageContent,
+                            >(&content_json)
+                            {
+                                let txt = extract_message_content_text(&content);
+                                if !txt.is_empty() { batch.latest_msg_by_chat.insert(cid, txt); }
+                            }
+                        }
+                    }
+                }
+                for (cid, _) in pairs {
+                    if found.contains(&cid) {
+                        continue;
+                    }
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT content_json FROM messages m
+                         WHERE m.chat_id = ?1 AND m.deleted_at_ms IS NULL
+                           AND NOT EXISTS(
+                               SELECT 1 FROM message_hidden_for_user h
+                               WHERE h.user_id = ?2 AND h.chat_id = m.chat_id AND h.message_id = m.message_id
+                           )
+                         ORDER BY m.message_id DESC LIMIT 1",
+                    ) {
+                        if let Ok(content_json) = stmt.query_row(
+                            rusqlite::params![cid, viewer_id.0 as i64],
+                            |r| r.get::<_, String>(0),
+                        ) {
                             if let Ok(content) = serde_json::from_str::<
                                 fabushi_proto::message::MessageContent,
                             >(&content_json)

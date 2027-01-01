@@ -310,6 +310,15 @@ CREATE TABLE IF NOT EXISTS account_oauth_attempts (
 CREATE INDEX IF NOT EXISTS idx_oauth_attempts_state ON account_oauth_attempts(state);
 "#;
 
+/// TTL expiry scans only messages or chats that actually carry a timer.
+/// Created after `ttl_seconds` / `message_ttl_seconds` columns exist.
+pub const MIGRATION_V72_TTL_EXPIRY_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_messages_ttl_expiry ON messages(ttl_seconds, date_ms)
+    WHERE ttl_seconds IS NOT NULL AND ttl_seconds > 0;
+CREATE INDEX IF NOT EXISTS idx_chats_message_ttl ON chats(message_ttl_seconds)
+    WHERE message_ttl_seconds > 0;
+"#;
+
 pub const MIGRATION_V71_ALIPAY_UPSTREAM_LINKS: &str = r#"
 CREATE TABLE IF NOT EXISTS account_oauth_upstream_links (
     attempt_id TEXT PRIMARY KEY,

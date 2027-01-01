@@ -5703,6 +5703,7 @@ impl Default for ConversationStage {
 
 impl Render for ConversationStage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _frame_probe = super::FrameProbe::start("conversation_stage");
         let evicted_assist_images =
             super::stage::cards::bot_assist_card::drain_evicted_assist_card_images();
         if !evicted_assist_images.is_empty() {

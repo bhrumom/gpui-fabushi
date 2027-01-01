@@ -5803,6 +5803,7 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _frame_probe = super::FrameProbe::start("app_shell");
         if !self.window_activation_observed {
             self.window_activation_observed = true;
             cx.observe_window_activation(window, |this, win, cx| {

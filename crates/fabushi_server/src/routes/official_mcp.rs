@@ -2302,10 +2302,7 @@ async fn execute_mcp_tool(
                         "db_error",
                     )
                 })?;
-            let formatted: Vec<Value> = msgs
-                .iter()
-                .map(|m| crate::routes::messages::format_message_json(state, m, uid))
-                .collect();
+            let formatted = crate::routes::messages::format_messages_json(state, &msgs, uid);
             Ok(text_tool_result(
                 &json!({ "chat_id": chat_id_raw, "messages": formatted, }),
             ))

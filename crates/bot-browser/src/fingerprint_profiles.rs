@@ -34,6 +34,20 @@ use crate::e2ee_sync::{EncryptedVaultBlob, UnlockedUserVaultKey, UserVaultCatego
 use crate::types::BotBrowserError;
 use crate::vault::{CredentialVault, FileMasterKeyStore, SystemKeyringMasterKeyStore};
 
+fn prefer_fingerprint_file_master_key() -> bool {
+    if std::env::var("GPUI_OFFLINE_TEST").as_deref() == Ok("1") {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("FABUSHI_USE_MACOS_KEYCHAIN").as_deref() != Ok("1")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub const DEFAULT_CHROMIUM_MAJOR: u32 = 156;
 pub const PROXY_CREDENTIAL_REF_PREFIX: &str = "vault:proxy:";
 pub const FINGERPRINT_PROFILES_DB_FILENAME: &str = "fingerprint_profiles.db";
@@ -358,22 +372,30 @@ impl FingerprintProfileManager {
         })
     }
 
-    /// Production fail-closed opener backed by native OS Keyring first, then a strict `0o600`
-    /// `FileMasterKeyStore` under `<data_dir>/vault-master.key`. Never falls back to memory keys.
+    /// Production fail-closed opener.
+    ///
+    /// macOS defaults to a strict `0o600` file master key, matching the desktop credential
+    /// vault, unless `FABUSHI_USE_MACOS_KEYCHAIN=1`. Other platforms try the native OS
+    /// keyring first, then the same `0o600` file store. Neither path falls back to memory keys.
     pub fn open_default(data_dir: impl AsRef<Path>) -> Result<Self, BotBrowserError> {
         let data_dir = data_dir.as_ref();
         ensure_private_dir(data_dir)?;
         let vault_db_path = data_dir.join("vault.db");
-        let keyring_store = SystemKeyringMasterKeyStore::default();
-        let vault = match CredentialVault::open(&vault_db_path, &keyring_store) {
-            Ok(v) => v,
-            Err(keyring_err) => {
-                tracing::debug!(
-                    error = %keyring_err,
-                    "OS keyring unavailable for fingerprint profile vault; using 0o600 file master key store"
-                );
-                let file_store = FileMasterKeyStore::new(data_dir.join("vault-master.key"));
-                CredentialVault::open(&vault_db_path, &file_store)?
+        let vault = if prefer_fingerprint_file_master_key() {
+            let file_store = FileMasterKeyStore::new(data_dir.join("vault-master.key"));
+            CredentialVault::open(&vault_db_path, &file_store)?
+        } else {
+            let keyring_store = SystemKeyringMasterKeyStore::default();
+            match CredentialVault::open(&vault_db_path, &keyring_store) {
+                Ok(v) => v,
+                Err(keyring_err) => {
+                    tracing::debug!(
+                        error = %keyring_err,
+                        "OS keyring unavailable for fingerprint profile vault; using 0o600 file master key store"
+                    );
+                    let file_store = FileMasterKeyStore::new(data_dir.join("vault-master.key"));
+                    CredentialVault::open(&vault_db_path, &file_store)?
+                }
             }
         };
         Self::open(data_dir, Arc::new(vault))

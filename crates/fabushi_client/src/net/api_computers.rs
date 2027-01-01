@@ -587,10 +587,6 @@ fn primary_display_resolution_cache() -> &'static Mutex<Option<(Instant, String)
     RES_CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Invalidates the cached primary display resolution so the next host-info probe queries `list_displays()`.
-pub fn invalidate_cached_primary_display_resolution() {
-    *primary_display_resolution_cache().lock() = None;
-}
 
 fn detect_real_primary_display_resolution() -> String {
     for var in ["FABUSHI_SCREEN_RESOLUTION", "GPUI_SCREEN_RESOLUTION"] {
@@ -4068,139 +4064,12 @@ impl HttpClient {
         self.execute_remote_computer_op(token, &req).await
     }
 
-    pub async fn get_computer_capabilities(
-        &self,
-        token: &str,
-        node_id: &str,
-    ) -> Result<HostCapabilitiesDto, HttpClientError> {
-        let res = self
-            .execute_node_computer_op(token, node_id, RemoteComputerOp::GetCapabilities)
-            .await?;
-        Self::parse_remote_op_json(res)
-    }
 
-    pub async fn list_computer_apps(
-        &self,
-        token: &str,
-        node_id: &str,
-    ) -> Result<Vec<AppInfoDto>, HttpClientError> {
-        let res = self
-            .execute_node_computer_op(token, node_id, RemoteComputerOp::ListApps)
-            .await?;
-        Self::parse_remote_op_json(res)
-    }
 
-    pub async fn list_computer_windows(
-        &self,
-        token: &str,
-        node_id: &str,
-        pid: Option<u32>,
-    ) -> Result<Vec<WindowInfoDto>, HttpClientError> {
-        let res = self
-            .execute_node_computer_op(token, node_id, RemoteComputerOp::ListWindows { pid })
-            .await?;
-        Self::parse_remote_op_json(res)
-    }
 
-    pub async fn get_computer_window_state(
-        &self,
-        token: &str,
-        node_id: &str,
-        req: &WindowStateRequest,
-    ) -> Result<WindowStateSnapshotDto, HttpClientError> {
-        let session_id = (!req.session_id.trim().is_empty()).then(|| req.session_id.clone());
-        let res = self
-            .execute_node_computer_op(
-                token,
-                node_id,
-                RemoteComputerOp::GetWindowState {
-                    session_id,
-                    pid: req.pid,
-                    window_id: req.window_id,
-                    max_depth: req.max_depth,
-                    include_screenshot: Some(req.include_screenshot),
-                    capture_mode: req.capture_mode,
-                    crop_bounds: req.crop_bounds,
-                    since: req.since.clone(),
-                    query: req.query.clone(),
-                    tree_format: req.tree_format.clone(),
-                    include_accessibility_tree: req.include_accessibility_tree,
-                    max_image_dimension: req.max_image_dimension,
-                },
-            )
-            .await?;
-        Self::parse_remote_op_json(res)
-    }
 
-    pub async fn execute_targeted_computer_action(
-        &self,
-        token: &str,
-        node_id: &str,
-        req: &TargetedActionRequest,
-    ) -> Result<RemoteComputerCommandResult, HttpClientError> {
-        self.execute_node_computer_op(
-            token,
-            node_id,
-            RemoteComputerOp::TargetedAction {
-                session_id: req.session_id.clone(),
-                target: req.target.clone(),
-                delivery: req.delivery,
-                action: req.action.clone(),
-                element_token: req.element_token.clone(),
-                x: req.x,
-                y: req.y,
-                end_x: req.end_x,
-                end_y: req.end_y,
-                scroll_x: req.scroll_x,
-                scroll_y: req.scroll_y,
-                text: req.text.clone(),
-                key: req.key.clone(),
-                modifiers: req.modifiers.clone(),
-                expected_frame_id: req.expected_frame_id,
-                som_id: req.som_id,
-                capture_id: req.capture_id.clone(),
-                coord_space: req.coord_space.clone(),
-                include_post_screenshot: req.include_post_screenshot,
-                rich_action: req.rich_action.clone(),
-            },
-        )
-        .await
-    }
 
-    pub async fn verify_computer_state(
-        &self,
-        token: &str,
-        node_id: &str,
-        req: &VerifyStateRequest,
-    ) -> Result<VerifyStateResultDto, HttpClientError> {
-        let res = self
-            .execute_node_computer_op(
-                token,
-                node_id,
-                RemoteComputerOp::VerifyState {
-                    session_id: req.session_id.clone(),
-                    pid: req.pid,
-                    window_id: req.window_id,
-                    predicates: req.predicates.clone(),
-                    timeout_ms: req.timeout_ms,
-                    stable_samples: req.stable_samples,
-                    include_screenshot: Some(req.include_screenshot),
-                },
-            )
-            .await?;
-        Self::parse_remote_op_json(res)
-    }
 
-    pub async fn list_computer_presence(
-        &self,
-        token: &str,
-        node_id: &str,
-    ) -> Result<Vec<AgentCursorPresenceDto>, HttpClientError> {
-        let res = self
-            .execute_node_computer_op(token, node_id, RemoteComputerOp::ListPresence)
-            .await?;
-        Self::parse_remote_op_json(res)
-    }
 
     pub async fn get_bot_computer_profile(
         &self,
@@ -4630,66 +4499,9 @@ impl HttpClient {
         .await
     }
 
-    /// Fetches the active Fabushi Computer-Use 3.0 fusion session state (mode, privacy scope,
-    /// active drawings, recent six-clock latency waterfall, and guard status).
-    pub async fn get_cua_fusion_state(
-        &self,
-        token: &str,
-        session_id: &str,
-    ) -> Result<CuaFusionStateDto, HttpClientError> {
-        let path = format!(
-            "/api/v1/fabushi/computers/fusion/state?session_id={}",
-            percent_encode_rfc3986(session_id)
-        );
-        self.request_json(Method::GET, &path, Some(token), None::<&()>)
-            .await
-    }
 
-    /// Updates Fabushi Computer-Use 3.0 session interaction mode, `drive_consent`, capture privacy
-    /// scope, pointer tolerance, `draw_visible`, or per-vendor disclosure consent.
-    pub async fn update_cua_fusion_mode(
-        &self,
-        token: &str,
-        req: &CuaModeUpdateRequestDto,
-    ) -> Result<CuaFusionStateDto, HttpClientError> {
-        self.request_json(
-            Method::POST,
-            "/api/v1/fabushi/computers/fusion/mode",
-            Some(token),
-            Some(req),
-        )
-        .await
-    }
 
-    /// Applies a Guide / Draw overlay command (or clears active drawings) on a CUA 3.0 session.
-    pub async fn apply_cua_fusion_draw(
-        &self,
-        token: &str,
-        req: &CuaDrawRequestDto,
-    ) -> Result<CuaFusionStateDto, HttpClientError> {
-        self.request_json(
-            Method::POST,
-            "/api/v1/fabushi/computers/fusion/draw",
-            Some(token),
-            Some(req),
-        )
-        .await
-    }
 
-    /// Evaluates a zero-model deterministic instant command through Fabushi's safety & mode preflight.
-    pub async fn evaluate_cua_fusion_instant(
-        &self,
-        token: &str,
-        req: &CuaInstantRequestDto,
-    ) -> Result<CuaInstantResponseDto, HttpClientError> {
-        self.request_json(
-            Method::POST,
-            "/api/v1/fabushi/computers/fusion/instant",
-            Some(token),
-            Some(req),
-        )
-        .await
-    }
 }
 
 /// Hard ceiling on incoming `fabushi-guestd` HTTP JSON responses (16 MiB).
@@ -4785,69 +4597,7 @@ pub async fn guestd_open_window_stream(
         .map_err(|e| format!("invalid WindowStreamTicketDto JSON from guestd: {e}"))
 }
 
-/// Closes an active media stream session on a loopback `fabushi-guestd` daemon.
-pub async fn guestd_close_window_stream(
-    endpoint_loopback: &str,
-    bearer_token: Option<&str>,
-    session_id: &str,
-) -> Result<(), String> {
-    let base = validate_loopback_guestd_url(endpoint_loopback)?;
-    let sid = percent_encode_rfc3986(session_id.trim());
-    let url = format!(
-        "{}/api/v1/guest/media/{sid}",
-        base.as_str().trim_end_matches('/')
-    );
-    let client = build_loopback_guestd_http_client()?;
-    let mut rb = client.delete(&url);
-    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
-        rb = rb.bearer_auth(tok);
-    }
-    let resp = rb
-        .send()
-        .await
-        .map_err(|e| format!("guestd media close failed: {e}"))?;
-    if resp.status().is_success() || resp.status().as_u16() == 404 || resp.status().as_u16() == 410 {
-        Ok(())
-    } else {
-        Err(format!("guestd media close returned HTTP {}", resp.status().as_u16()))
-    }
-}
 
-/// Lists recent structured action trajectories recorded inside a loopback `fabushi-guestd` sandbox.
-pub async fn guestd_list_trajectories(
-    endpoint_loopback: &str,
-    bearer_token: Option<&str>,
-    limit: Option<usize>,
-) -> Result<Vec<fabushi_proto::computer_contracts::CuaTrajectoryDto>, String> {
-    let base = validate_loopback_guestd_url(endpoint_loopback)?;
-    let mut url = format!(
-        "{}/api/v1/guest/trajectories",
-        base.as_str().trim_end_matches('/')
-    );
-    if let Some(lim) = limit {
-        url.push_str(&format!("?limit={}", lim.clamp(1, 64)));
-    }
-    let client = build_loopback_guestd_http_client()?;
-    let mut rb = client.get(&url);
-    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
-        rb = rb.bearer_auth(tok);
-    }
-    let resp = rb
-        .send()
-        .await
-        .map_err(|e| format!("guestd trajectories request failed: {e}"))?;
-    let status = resp.status();
-    let bytes = read_bounded_http_body(resp).await?;
-    if !status.is_success() {
-        return Err(format!(
-            "guestd trajectories rejected ({}): {}",
-            status.as_u16(),
-            String::from_utf8_lossy(&bytes)
-        ));
-    }
-    serde_json::from_slice(&bytes)
-        .map_err(|e| format!("invalid Vec<CuaTrajectoryDto> JSON from guestd: {e}"))
-}
 
 /// Calls `POST /api/v1/guest/teleport/import` on a loopback `fabushi-guestd` sandbox daemon
 /// with a user-confirmed [`TeleportApprovalDto`] and SHA-256 verified POSIX tar archive.

@@ -111,8 +111,4 @@ impl HistoryViewTopBarWidgetState {
         self.info_drawer_open
     }
 
-    pub fn start_search_from_user(&mut self) {
-        self.section = TopBarSection::Search;
-        self.search_query = SWITCH_TO_CHOOSE_FROM_QUERY.to_string();
-    }
 }

@@ -10,9 +10,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 pub const MCP_QUEUE_LIMIT: usize = 1_000;
-pub const PENDING_CLAUDE_PERMISSION_TTL_MS: u64 = 60 * 60 * 1_000; // 1 hour
-pub const PENDING_APPROVAL_DEFAULT_TTL_MS: u64 = 30 * 60 * 1_000; // 30 mins
-pub const PENDING_SWEEP_INTERVAL_MS: u64 = 5 * 60 * 1_000; // 5 mins
 
 static RE_CLAUDE_PERMISSION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(yes|no)\s+([a-km-z]{5})$").unwrap()
@@ -33,19 +30,6 @@ impl Default for ClaudeChannelMode {
     }
 }
 
-/// Parses a Claude Desktop inline permission reply:
-/// Matches `^(yes|no)\s+([a-km-z]{5})$` (case-insensitive, 5-letter alphabet excluding 'l').
-/// Returns `Some((is_approved, code))`.
-pub fn parse_claude_permission_reply(text: &str) -> Option<(bool, String)> {
-    let trimmed = text.trim();
-    if let Some(caps) = RE_CLAUDE_PERMISSION.captures(trimmed) {
-        let decision_str = caps.get(1)?.as_str().to_lowercase();
-        let code = caps.get(2)?.as_str().to_lowercase();
-        let is_approved = decision_str == "yes";
-        return Some((is_approved, code));
-    }
-    None
-}
 
 /// Queued channel event for polling clients.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -98,10 +82,4 @@ impl McpChannelBridgeState {
         self.events.push_back(event);
     }
 
-    /// Prunes expired approvals.
-    pub fn sweep_expired_approvals(&mut self, current_time_ms: u64) -> usize {
-        let before = self.approvals.len();
-        self.approvals.retain(|a| !a.is_expired(current_time_ms));
-        before - self.approvals.len()
-    }
 }

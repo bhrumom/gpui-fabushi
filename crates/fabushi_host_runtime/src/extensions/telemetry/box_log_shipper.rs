@@ -191,13 +191,6 @@ impl BoxLogShipper {
         save_offsets(&self.core, &mut state, true)
     }
 
-    pub fn offset_for(&self, path: &Path) -> Option<u64> {
-        self.core
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| state.offsets.get(path).copied())
-    }
 
     pub fn stop_polling(&self) {
         if let Ok(mut stop) = self.stop.lock() {
@@ -818,16 +811,6 @@ pub fn to_source_name(file_name: &str) -> &str {
     file_name.strip_suffix(LOG_SUFFIX).unwrap_or(file_name)
 }
 
-pub fn classify_offset_save_errno(errno: Option<&str>) -> &'static str {
-    match errno {
-        Some("ENOSPC" | "EDQUOT") => "no_space",
-        Some("EACCES" | "EPERM") => "permission_denied",
-        Some("EROFS") => "read_only",
-        Some("ENOENT") => "missing_parent",
-        None => "unknown",
-        Some(_) => "io",
-    }
-}
 
 pub fn saturating_add(total: u64, value: u64) -> u64 {
     total.saturating_add(value)

@@ -23,10 +23,6 @@ impl TalkModeOrb {
         self
     }
 
-    pub fn set_energy(&mut self, energy_level: f32, is_active: bool) {
-        self.energy_level = energy_level.clamp(0.0, 1.0);
-        self.is_active = is_active;
-    }
 }
 
 impl Default for TalkModeOrb {

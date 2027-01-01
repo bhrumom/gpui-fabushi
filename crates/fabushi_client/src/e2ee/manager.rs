@@ -289,14 +289,6 @@ impl E2eeManager {
         Ok(targets)
     }
 
-    pub fn encrypt_pairwise_for_targets(
-        &self,
-        targets: &[(u64, String)],
-        plaintext: &[u8],
-        is_sender_key_dist: bool,
-    ) -> Result<EncryptedEnvelope, E2eeError> {
-        self.encrypt_pairwise_for_targets_fenced(None, targets, plaintext, is_sender_key_dist)
-    }
 
     fn encrypt_pairwise_for_targets_fenced(
         &self,
@@ -436,14 +428,6 @@ impl E2eeManager {
         }
     }
 
-    pub fn encrypt_group_for_targets(
-        &self,
-        chat_id: i64,
-        targets: &[(u64, String)],
-        plaintext: &[u8],
-    ) -> Result<(Option<EncryptedEnvelope>, EncryptedEnvelope), E2eeError> {
-        self.encrypt_group_for_targets_fenced(None, chat_id, targets, plaintext)
-    }
 
     fn encrypt_group_for_targets_fenced(
         &self,

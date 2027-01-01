@@ -204,50 +204,9 @@ pub fn adopt_remote_parent(traceparent: Option<&str>, span_name: &str) -> Option
     )
 }
 
-pub fn begin_send_trace(traceparent: Option<&str>) -> Option<HostTrace> {
-    adopt_remote_parent(traceparent, "sand.send")
-}
 
 
-/// Records a synchronous child span whose start and end happened before the
-/// recorder is invoked. This is the Rust equivalent of Grok's bundle-scope
-/// completedSpanRecorder used by send acceptance.
-pub fn record_completed_trace_span(
-    parent: Option<&HostTrace>,
-    name: &str,
-    start_time_ms: f64,
-    end_time_ms: f64,
-    attributes: &BTreeMap<String, Value>,
-) {
-    let Some(parent) = parent else {
-        return;
-    };
-    let Some(factory) = trace_factory() else {
-        return;
-    };
-    let Some(child) = create_trace(
-        &factory,
-        TraceFactoryOptions {
-            name: name.to_string(),
-            traceparent: None,
-            parent_ctx: parent.context.clone(),
-            start_time: Some(start_time_ms.max(0.0)),
-            inheritable_attributes: BTreeMap::new(),
-        },
-    ) else {
-        return;
-    };
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        for (key, value) in attributes {
-            child.span.set_attribute(key, value.clone());
-        }
-        child.span.end_at(end_time_ms.max(start_time_ms).max(0.0));
-    }));
-}
 
-pub fn begin_gateway_command_trace(traceparent: Option<&str>, method: &str) -> Option<HostTrace> {
-    adopt_remote_parent(traceparent, &format!("sand.gateway.{method}"))
-}
 
 pub fn resolve_turn_trace_sample_ratio(raw: Option<&str>) -> f64 {
     let Some(raw) = raw.filter(|value| !value.is_empty()) else {
@@ -269,19 +228,6 @@ pub struct TurnTraceTypeOptions<'a> {
     pub hidden: bool,
 }
 
-pub fn resolve_turn_trace_type(options: TurnTraceTypeOptions<'_>) -> String {
-    if options.automation_wake.is_some_and(|value| !value.is_null()) {
-        return "automation".into();
-    }
-    if let Some(source) = options.request_source.filter(|source| *source != "turn") {
-        return source.to_string();
-    }
-    if options.hidden {
-        "hidden".into()
-    } else {
-        "user".into()
-    }
-}
 
 pub struct BeginTurnTraceOptions {
     pub conversation_id: String,
@@ -293,91 +239,6 @@ pub struct BeginTurnTraceOptions {
     pub attributes: BTreeMap<String, Value>,
 }
 
-pub fn begin_turn_trace(options: BeginTurnTraceOptions) -> Option<HostTrace> {
-    let factory = trace_factory()?;
-    let common_attributes = BTreeMap::from([
-        (
-            "sand.conversation_id".into(),
-            Value::String(options.conversation_id.clone()),
-        ),
-        (
-            "sand.turn_type".into(),
-            Value::String(options.turn_type.clone()),
-        ),
-    ]);
-
-    let trace = if let Some(parent_ctx) = options.parent_ctx.clone() {
-        create_trace(
-            &factory,
-            TraceFactoryOptions {
-                name: SAND_TURN_ROOT_SPAN_NAME.into(),
-                traceparent: None,
-                parent_ctx: Some(parent_ctx),
-                start_time: options.start_time,
-                inheritable_attributes: common_attributes.clone(),
-            },
-        )
-    } else if let Some(traceparent) = options
-        .traceparent
-        .clone()
-        .filter(|value| parse_traceparent(value).is_some())
-    {
-        create_trace(
-            &factory,
-            TraceFactoryOptions {
-                name: SAND_TURN_ROOT_SPAN_NAME.into(),
-                traceparent: Some(traceparent),
-                parent_ctx: None,
-                start_time: options.start_time,
-                inheritable_attributes: common_attributes.clone(),
-            },
-        )
-    } else {
-        None
-    };
-
-    let trace = match trace {
-        Some(trace) => trace,
-        None => {
-            let ratio = options
-                .sample_ratio
-                .unwrap_or_else(|| resolve_turn_trace_sample_ratio(std::env::var("SAND_TURN_TRACE_SAMPLE_RATIO").ok().as_deref()));
-            if !should_sample_send(ratio, random_unit()) {
-                return None;
-            }
-            let minted = mint_traceparent(true);
-            create_trace(
-                &factory,
-                TraceFactoryOptions {
-                    name: SAND_TURN_ROOT_SPAN_NAME.into(),
-                    traceparent: Some(minted.traceparent),
-                    parent_ctx: None,
-                    start_time: options.start_time,
-                    inheritable_attributes: common_attributes,
-                },
-            )?
-        }
-    };
-
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        trace.span.set_attribute(
-            "sand.conversation_id",
-            Value::String(options.conversation_id),
-        );
-        trace
-            .span
-            .set_attribute("sand.turn_type", Value::String(options.turn_type));
-        if let Some(version) = turn_trace_host_bundle_version() {
-            trace
-                .span
-                .set_attribute("sand.host_bundle_version", Value::String(version));
-        }
-        for (key, value) in options.attributes {
-            trace.span.set_attribute(&key, value);
-        }
-    }));
-    Some(trace)
-}
 
 pub struct TurnTraceOutcome {
     pub quiesced_for_upgrade: bool,
@@ -385,97 +246,7 @@ pub struct TurnTraceOutcome {
     pub awaiting_user_selection: bool,
 }
 
-pub fn resolve_turn_trace_outcome(result: &TurnTraceOutcome) -> &'static str {
-    if result.quiesced_for_upgrade {
-        "quiesced_for_upgrade"
-    } else if result.aborted {
-        "aborted"
-    } else if result.awaiting_user_selection {
-        "awaiting_user"
-    } else {
-        "success"
-    }
-}
 
-pub fn set_turn_trace_attributes(
-    trace: Option<&HostTrace>,
-    attributes: &BTreeMap<String, Value>,
-) {
-    let Some(trace) = trace else {
-        return;
-    };
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        for (key, value) in attributes {
-            trace.span.set_attribute(key, value.clone());
-        }
-    }));
-}
 
-pub fn add_turn_trace_event(
-    trace: Option<&HostTrace>,
-    name: &str,
-    attributes: &BTreeMap<String, Value>,
-) {
-    let Some(trace) = trace else {
-        return;
-    };
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        trace.span.add_event(name, attributes);
-    }));
-}
 
-pub fn mark_turn_trace_error(trace: Option<&HostTrace>, error: impl ToString) {
-    let Some(trace) = trace else {
-        return;
-    };
-    let message = error.to_string();
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        trace.span.record_exception(&message);
-        trace.span.set_status(2);
-        trace
-            .span
-            .set_attribute("sand.outcome", Value::String("error".into()));
-    }));
-}
 
-pub async fn trace_send_phase<T, E, F, Fut>(
-    ctx: Option<&HostTrace>,
-    name: &str,
-    operation: F,
-) -> Result<T, E>
-where
-    E: ToString,
-    F: FnOnce(Option<&HostTrace>) -> Fut,
-    Fut: Future<Output = Result<T, E>>,
-{
-    let Some(parent) = ctx else {
-        return operation(ctx).await;
-    };
-    let Some(factory) = trace_factory() else {
-        return operation(ctx).await;
-    };
-    let child = create_trace(
-        &factory,
-        TraceFactoryOptions {
-            name: name.to_string(),
-            traceparent: None,
-            parent_ctx: parent.context.clone(),
-            start_time: None,
-            inheritable_attributes: BTreeMap::new(),
-        },
-    );
-    let Some(child) = child else {
-        return operation(ctx).await;
-    };
-
-    let result = operation(Some(&child)).await;
-    if let Err(error) = &result {
-        let message = error.to_string();
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            child.span.record_exception(&message);
-            child.span.set_status(2);
-        }));
-    }
-    let _ = catch_unwind(AssertUnwindSafe(|| child.span.end()));
-    result
-}

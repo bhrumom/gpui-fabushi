@@ -35,13 +35,6 @@ impl TurnExecutionRegistry {
         self.executor.clone()
     }
 
-    pub fn bind_executor(&mut self, executor: Box<dyn TurnExecutor>) -> Result<(), TurnExecutionError> {
-        if self.executor.is_some() {
-            return Err(TurnExecutionError::DoubleBind);
-        }
-        self.executor = Some(Arc::from(executor));
-        Ok(())
-    }
 
     pub async fn is_run_ready(&self) -> bool {
         let Some(executor) = self.executor_handle() else {

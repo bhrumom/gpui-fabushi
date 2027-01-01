@@ -23,9 +23,6 @@ where
 }
 
 impl<B> SingleUserComputer<B, fn() -> bool> {
-    pub fn always_connected(computer: B, label: Option<String>) -> Self {
-        Self { computer, label: label.unwrap_or_else(|| "this computer".into()), is_connected: || true }
-    }
 }
 
 impl<B, F> SingleUserComputer<B, F>

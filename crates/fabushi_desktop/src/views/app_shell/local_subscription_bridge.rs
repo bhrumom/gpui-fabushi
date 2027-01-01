@@ -401,13 +401,6 @@ pub fn discover_local_subscriptions_for_server(
     discover_all_local_subscriptions_in_home()
 }
 
-/// Converts a client-discovered `ClientSubscriptionSyncItem` into a UI `SubscriptionAccountDto`.
-pub fn sync_item_to_account_dto(
-    item: &ClientSubscriptionSyncItem,
-    active_provider: Option<&str>,
-) -> SubscriptionAccountDto {
-    sync_item_to_account_dto_with_health(item, active_provider, None)
-}
 
 fn is_claude_cli_or_refreshable_account(item: &ClientSubscriptionSyncItem) -> bool {
     let acc = &item.account;
@@ -1965,32 +1958,6 @@ pub fn discovered_subscriptions_fingerprint(items: &[ClientSubscriptionSyncItem]
     format!("{digest:x}")
 }
 
-/// Builds a client-side E2EE `AiOauthVaultBundle` containing cross-device-safe AI subscriptions
-/// and a sanitized `ProviderRouterState` (stripping loopback proxies and rotating/ephemeral OAuth).
-pub fn build_ai_oauth_vault_bundle(
-    items: &[ClientSubscriptionSyncItem],
-    router: Option<&ProviderRouter>,
-) -> Result<AiOauthVaultBundle, String> {
-    let syncable_items: Vec<&ClientSubscriptionSyncItem> = items
-        .iter()
-        .filter(|i| is_cross_device_syncable_subscription(i))
-        .collect();
-    let subscriptions_json = serde_json::to_value(&syncable_items)
-        .map_err(|e| format!("Failed serializing discovered subscriptions: {e}"))?;
-    let providers_json = match router {
-        Some(r) => {
-            let clean = sanitize_router_state_for_cross_device(&r.snapshot());
-            serde_json::to_value(clean)
-                .map_err(|e| format!("Failed serializing provider router snapshot: {e}"))?
-        }
-        None => serde_json::Value::Null,
-    };
-    Ok(AiOauthVaultBundle {
-        providers_json,
-        subscriptions_json,
-        updated_at_ms: Utc::now().timestamp_millis(),
-    })
-}
 
 /// Returns `true` when `router` has a usable non-placeholder AI provider or active subscription.
 pub fn is_provider_router_usable(router: &ProviderRouter) -> bool {
@@ -2655,14 +2622,6 @@ pub fn hydrate_local_subscriptions_into_fabushi_for_user(
     count
 }
 
-/// Hydrates locally discovered AI OAuth / ADC subscriptions directly into the desktop's
-/// in-process `FabushiBotHost` (`core_engine` + all provisioned bot instances).
-pub fn hydrate_local_subscriptions_into_fabushi(
-    host: &FabushiBotHost,
-    items: &[ClientSubscriptionSyncItem],
-) -> usize {
-    hydrate_local_subscriptions_into_fabushi_for_user(host, items, None)
-}
 
 /// Hydrates a decrypted `AiOauthVaultBundle` into the desktop's in-process `FabushiBotHost`
 /// for `user_id` (or global base router when `user_id` is `None`), stripping any legacy
@@ -2735,13 +2694,6 @@ pub fn hydrate_ai_oauth_vault_bundle_into_fabushi_for_user(
     Ok(count)
 }
 
-/// Hydrates a decrypted `AiOauthVaultBundle` into the desktop's in-process `FabushiBotHost`.
-pub fn hydrate_ai_oauth_vault_bundle_into_fabushi(
-    host: &FabushiBotHost,
-    bundle: &AiOauthVaultBundle,
-) -> Result<usize, String> {
-    hydrate_ai_oauth_vault_bundle_into_fabushi_for_user(host, bundle, None)
-}
 
 /// Returns `true` when `host` has a usable non-placeholder AI provider configured locally for `user_id`.
 pub fn has_usable_local_fabushi_provider_for_user(
@@ -2752,10 +2704,6 @@ pub fn has_usable_local_fabushi_provider_for_user(
     is_provider_router_usable(&router)
 }
 
-/// Returns `true` when `host` has a usable non-placeholder AI provider configured locally.
-pub fn has_usable_local_fabushi_provider(host: &FabushiBotHost) -> bool {
-    has_usable_local_fabushi_provider_for_user(host, None)
-}
 
 #[cfg(test)]
 mod isolated_slot_permission_tests {

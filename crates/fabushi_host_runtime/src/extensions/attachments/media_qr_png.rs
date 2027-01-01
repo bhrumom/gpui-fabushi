@@ -132,29 +132,6 @@ pub fn png_chunk_parts(type_tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
     chunk
 }
 
-pub fn fill_pixel(
-    buf: &mut [u8],
-    x: i32,
-    y: i32,
-    width: usize,
-    r: u8,
-    g: u8,
-    b: u8,
-    a: u8,
-) {
-    if x < 0 || y < 0 || x >= width as i32 {
-        return;
-    }
-    let idx = (y * (width as i32) + x) * 4;
-    if idx < 0 || (idx + 3) as usize >= buf.len() {
-        return;
-    }
-    let idx = idx as usize;
-    buf[idx] = r;
-    buf[idx + 1] = g;
-    buf[idx + 2] = b;
-    buf[idx + 3] = a;
-}
 
 pub fn encode_png(buffer: &[u8], width: u32, height: u32, channels: u8) -> Result<Vec<u8>, String> {
     if channels != 3 && channels != 4 {
@@ -250,31 +227,6 @@ pub fn render_qr_png_data_url(input: &str, opts: &QrPngRenderOptions) -> Result<
     Ok(format!("{}{}", QR_PNG_DATA_URL_PREFIX, b64))
 }
 
-pub fn write_qr_png_temp_file(
-    input: &str,
-    opts: &QrPngTempFileOptions,
-) -> Result<QrPngTempFile, String> {
-    let dir_prefix = resolve_qr_temp_path_segment("dirPrefix", &opts.dir_prefix)?;
-    let file_name = resolve_qr_temp_path_segment("fileName", opts.file_name.as_deref().unwrap_or("qr.png"))?;
-    let png = render_qr_png_buffer(input, &opts.render_options)?;
-
-    let dir_name = format!("{}_{}", dir_prefix, Uuid::new_v4().simple());
-    let dir_path = opts.tmp_root.join(dir_name);
-    std::fs::create_dir_all(&dir_path).map_err(|e| format!("Failed to create temp dir {}: {e}", dir_path.display()))?;
-
-    let file_path = dir_path.join(&file_name);
-    std::fs::write(&file_path, png).map_err(|e| {
-        let _ = std::fs::remove_dir_all(&dir_path);
-        format!("Failed to write PNG file {}: {e}", file_path.display())
-    })?;
-
-    let dir_str = dir_path.to_string_lossy().to_string();
-    Ok(QrPngTempFile {
-        file_path: file_path.to_string_lossy().to_string(),
-        dir_path: dir_str.clone(),
-        media_local_roots: vec![dir_str],
-    })
-}
 
 pub fn convert_bmp_to_png(buffer: &[u8]) -> Result<Vec<u8>, String> {
     if buffer.len() < 54 {

@@ -26,12 +26,6 @@ impl TabResidency {
         matches!(self, Self::Waking)
     }
 
-    pub fn hidden_since(self) -> Option<Instant> {
-        match self {
-            Self::Hidden { since } => Some(since),
-            _ => None,
-        }
-    }
 
     pub fn inactive_since(self) -> Option<Instant> {
         match self {

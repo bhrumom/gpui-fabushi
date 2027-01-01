@@ -1504,10 +1504,6 @@ impl CdpBrowserBackend {
         Ok(backend)
     }
 
-    pub fn with_navigate_settle_timeout(mut self, timeout: Duration) -> Self {
-        self.navigate_settle_timeout = timeout;
-        self
-    }
 
     pub fn with_origin_policy(self, config: browser_policy::OriginPolicyConfig) -> Self {
         *self.origin_policy.write() = Some(config);
@@ -1908,24 +1904,11 @@ impl CdpBrowserBackend {
         &self.bridge
     }
 
-    pub fn record_step_metric(&self, metric: StepTimingMetric) {
-        self.telemetry.lock().record(metric);
-    }
 
     pub fn reset_metrics(&self) {
         self.telemetry.lock().reset();
     }
 
-    pub async fn read_locator_text(
-        &self,
-        locator: &SemanticLocator,
-    ) -> Result<Option<String>, BotBrowserError> {
-        match self.extract_text_locator(locator).await {
-            Ok(txt) => Ok(Some(txt)),
-            Err(BotBrowserError::LocatorNotFound(_)) => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
 
     fn record_op(
         &self,
@@ -1953,16 +1936,7 @@ impl CdpBrowserBackend {
         &self.ref_registry
     }
 
-    pub fn page_ref_registry_state(&self) -> Option<PageRefState> {
-        self.ref_registry.lock().export_state("main")
-    }
 
-    pub fn restore_page_ref_registry_state(
-        &self,
-        state: PageRefState,
-    ) -> Result<(), BotBrowserError> {
-        self.ref_registry.lock().restore("main", state)
-    }
 
     /// Invalidates all tracked page refs on `target_id` (e.g. after navigation or reload).
     pub fn invalidate_page_refs(&self, target_id: &str) {

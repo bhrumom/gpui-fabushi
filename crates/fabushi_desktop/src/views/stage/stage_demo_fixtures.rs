@@ -24,30 +24,6 @@ impl ConversationStage {
         stage
     }
 
-    pub fn populate_stress_messages(&mut self, count: usize) {
-        self.messages.clear();
-        for i in 0..count {
-            self.messages.push(MessageItemModel {
-                id: (i + 1) as u64,
-                sender_id: if i % 2 == 0 { 1 } else { 2 },
-                sender_name: if i % 2 == 0 { "Alice".to_string() } else { "Bob".to_string() },
-                avatar_initials: if i % 2 == 0 { "AS".to_string() } else { "BB".to_string() },
-                avatar_color: 0x2AABEE,
-                direction: if i % 2 == 0 { MessageDirection::Incoming } else { MessageDirection::Outgoing },
-                timestamp: format!("{:02}:{:02}", (i / 60) % 24, i % 60),
-                delivery_status: DeliveryStatus::Read,
-                reply_to: None,
-                reactions: vec![],
-                content: MessageContent::Text {
-                    text: format!("Stress message index #{} with some arbitrary payload content to simulate variable text line wrapping in conversation history.", i),
-                    is_edited: false,
-                },
-                bot_keyboard: None,
-                is_pinned: false,
-            });
-        }
-        self.row_height_cache.mark_dirty();
-    }
 
     fn populate_demo_messages(&mut self) {
         // 1. Service Message: Date divider

@@ -924,28 +924,6 @@ impl KeepAliveStore {
         Ok(())
     }
 
-    /// Merges updated states for `profile_id` without disturbing other profiles' tracked sites.
-    pub fn replace_profile_sites(
-        &self,
-        profile_id: &str,
-        profile_sites: Vec<KeepAliveSiteState>,
-        now_ms: i64,
-    ) -> std::io::Result<KeepAliveStoreSnapshot> {
-        let mut snap = self.load();
-        snap.sites.retain(|s| s.profile_id != profile_id);
-        snap.sites.extend(profile_sites);
-        snap.sites.sort_by(|a, b| {
-            let a_def = a.profile_id == "default";
-            let b_def = b.profile_id == "default";
-            b_def
-                .cmp(&a_def)
-                .then_with(|| a.profile_id.cmp(&b.profile_id))
-                .then_with(|| a.site_domain.cmp(&b.site_domain))
-        });
-        snap.updated_at_ms = now_ms;
-        self.save(&snap)?;
-        Ok(snap)
-    }
 }
 
 #[cfg(test)]

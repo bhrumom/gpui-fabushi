@@ -332,10 +332,6 @@ impl CompiledOverlayStack {
         &self.paint_order
     }
 
-    /// Returns the full compiled key-dispatch order (highest priority -> lowest).
-    pub fn all_key_dispatch_order(&self) -> &[String] {
-        &self.key_dispatch_order
-    }
 
     /// Returns the full compiled Escape order (highest priority -> lowest).
     pub fn all_escape_order(&self) -> &[String] {
@@ -421,11 +417,4 @@ impl CompiledOverlayStack {
             .collect()
     }
 
-    /// Returns the active paint targets (lowest -> highest) in `O(A)`.
-    pub fn active_paint_order(&self) -> Vec<&str> {
-        self.active_paint
-            .iter()
-            .map(|&r| self.paint_order[r].as_str())
-            .collect()
-    }
 }

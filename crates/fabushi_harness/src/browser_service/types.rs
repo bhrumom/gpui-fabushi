@@ -141,14 +141,6 @@ impl BrowserRpcContext {
         }
     }
 
-    pub fn with_requester(mut self, requester_id: impl Into<String>) -> Self {
-        let raw = requester_id.into();
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            self.requester_id = Some(trimmed.to_string());
-        }
-        self
-    }
 
     pub fn effective_member_id<'a>(&'a self, fallback: &'a str) -> &'a str {
         let trimmed = self.member_id.trim();
@@ -248,13 +240,6 @@ impl LiveBrowserRpcConfig {
         self
     }
 
-    pub fn with_browser_instance_id(mut self, instance_id: impl Into<String>) -> Self {
-        let raw = instance_id.into();
-        if !raw.trim().is_empty() {
-            self.browser_instance_id = Some(raw.trim().to_string());
-        }
-        self
-    }
 }
 
 /// Lifecycle state of an Agent TaskSpace tracked by `LiveBrowserRpcService`.

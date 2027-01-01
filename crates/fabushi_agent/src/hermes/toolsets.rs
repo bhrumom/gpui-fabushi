@@ -1290,14 +1290,6 @@ pub struct SubagentDelegationOutcome {
     pub duration_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ClarifyPrompt {
-    pub prompt_id: String,
-    pub question: String,
-    pub options: Vec<String>,
-    pub allow_free_text: bool,
-    pub multi_select: bool,
-}
 
 /// Decoupled async bridge allowing `hermes-runtime` to wire `HermesStateStore`,
 /// `MemoryManager`, `SkillsManager`, real subagents, and UI event sinks into tools

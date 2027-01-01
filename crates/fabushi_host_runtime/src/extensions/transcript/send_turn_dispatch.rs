@@ -14,82 +14,6 @@ use super::send_message_shaping::build_composed_offline_note;
 use super::send_pipeline::PersistedSendContext;
 use super::workflow_commands::expand_workflow_references;
 
-pub fn prepare_direct_turn_runner_args(
-    workers: Arc<ProductionSessionWorkers>,
-    agent_id: &str,
-    args: &Value,
-    persisted: &PersistedSendContext,
-) -> Result<Value, String> {
-    let mut shaped = args.as_object().cloned().unwrap_or_else(Map::new);
-    let raw_prompt = shaped
-        .get("prompt")
-        .or_else(|| shaped.get("text"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let rich_text = shaped.get("richText").and_then(Value::as_str);
-
-    let expanded = expand_workflow_references(Arc::clone(&workers), agent_id, &raw_prompt, rich_text)
-        .map_err(|error| error.to_string())?;
-    let expanded = with_mentioned_agents_context(workers.as_ref(), agent_id, &raw_prompt, &expanded)?;
-    let composed_note = shaped
-        .get("composedAtMs")
-        .and_then(Value::as_f64)
-        .map(build_composed_offline_note)
-        .unwrap_or_default();
-    let prompt_for_run = if composed_note.is_empty() {
-        expanded
-    } else if expanded.is_empty() {
-        composed_note
-    } else {
-        format!("{composed_note}\n{expanded}")
-    };
-    shaped.insert("prompt".into(), Value::String(prompt_for_run));
-
-    if let Some(message_id) = persisted
-        .user_message_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        shaped.insert("messageId".into(), Value::String(message_id.to_string()));
-        let recent = workers
-            .read_agent_transcript_entries(agent_id)?
-            .into_iter()
-            .filter(|entry| {
-                entry.get("kind").and_then(Value::as_str) == Some("message")
-                    && entry.get("role").and_then(Value::as_str) == Some("user")
-                    && entry.get("fromAgent").is_none_or(Value::is_null)
-                    && entry.get("channel").is_none_or(Value::is_null)
-            })
-            .filter_map(|entry| {
-                let id = entry.get("id").and_then(Value::as_str)?.trim().to_string();
-                if id.is_empty() {
-                    return None;
-                }
-                let mut message = Map::new();
-                message.insert("id".into(), Value::String(id));
-                message.insert(
-                    "text".into(),
-                    Value::String(
-                        entry
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                    ),
-                );
-                if let Some(rich_text) = entry.get("richText").filter(|value| !value.is_null()) {
-                    message.insert("richText".into(), rich_text.clone());
-                }
-                Some(Value::Object(message))
-            })
-            .collect::<Vec<_>>();
-        shaped.insert("recentUserMessages".into(), Value::Array(recent));
-    }
-
-    Ok(Value::Object(shaped))
-}
 
 fn with_mentioned_agents_context(
     workers: &ProductionSessionWorkers,
@@ -262,23 +186,6 @@ impl ProductionTurnDispatch {
         ))
     }
 
-    pub fn enqueue_user_turn(
-        &mut self,
-        agent_id: &str,
-        client_nonce: Option<&str>,
-        accepted_at_ms: u64,
-        now_ms: u64,
-    ) -> Result<(UserTurnTicket, QueueAccepted), &'static str> {
-        self.enqueue_turn(
-            agent_id,
-            client_nonce,
-            accepted_at_ms,
-            now_ms,
-            RunLane::User,
-            "turn",
-            None,
-        )
-    }
 
     pub fn active_generation_for(&self, ticket: &UserTurnTicket) -> Option<u64> {
         let active = self.scheduler.active(&ticket.agent_id)?;

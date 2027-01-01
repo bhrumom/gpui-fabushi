@@ -145,17 +145,6 @@ impl GatewayHostSupervisor {
         Ok(())
     }
 
-    pub fn fail_connection_attempt(
-        &mut self,
-        attempt: ConnectionAttempt,
-    ) -> Result<(), GatewayConnectResolveAbandonedError> {
-        if attempt.health_epoch != self.health_epoch || self.latest_attempt != Some(attempt) {
-            return Err(GatewayConnectResolveAbandonedError);
-        }
-        self.latest_attempt = None;
-        self.reachability = GatewayReachability::Unreachable;
-        Ok(())
-    }
 
     pub fn invalidate(&mut self) {
         self.health_epoch = self.health_epoch.saturating_add(1);

@@ -585,7 +585,6 @@ impl ShapeSafeStateId {
     }
 }
 
-pub const SHAPE_SAFE_STATES: [ShapeSafeStateId; 5] = ShapeSafeStateId::ALL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

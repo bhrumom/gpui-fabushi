@@ -350,9 +350,6 @@ pub fn read_host_attachment_image_with_root(
     })
 }
 
-pub fn read_host_attachment_image(file_path: &Path) -> Option<HostAttachmentImage> {
-    read_host_attachment_image_with_root(&get_sand_root_dir(), file_path)
-}
 
 pub fn read_host_attachment_video_bytes_with_root(
     sand_root: &Path,
@@ -372,9 +369,6 @@ pub fn read_host_attachment_video_bytes_with_root(
     .ok()
 }
 
-pub fn read_host_attachment_video_bytes(file_path: &Path) -> Option<Vec<u8>> {
-    read_host_attachment_video_bytes_with_root(&get_sand_root_dir(), file_path)
-}
 
 fn read_chunk_file(
     path: &Path,
@@ -481,9 +475,6 @@ pub fn resolve_attachment_owner_dir_with_root(
     Some(agents_root.join(agent_id))
 }
 
-pub fn resolve_attachment_owner_dir(file_path: &Path) -> Option<PathBuf> {
-    resolve_attachment_owner_dir_with_root(&get_sand_root_dir(), file_path)
-}
 
 fn is_text_previewable_name(path: &Path) -> bool {
     let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
@@ -1362,12 +1353,6 @@ impl AttachmentsService {
         &self.sand_root
     }
 
-    pub fn set_fallback_agent_id(&self, agent_id: Option<String>) {
-        *self
-            .fallback_agent_id
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = agent_id;
-    }
 
     fn resolve_dir(&self, agent_id: Option<&str>) -> Result<PathBuf, SandAttachmentError> {
         let fallback = self
@@ -1504,18 +1489,7 @@ impl AttachmentsService {
         ingest_attachment(agent_dir, source_path)
     }
 
-    pub fn ingest_bytes(
-        &self,
-        agent_dir: &Path,
-        filename: &str,
-        data: &[u8],
-    ) -> Result<IngestedAttachment, SandAttachmentError> {
-        ingest_attachment_bytes(agent_dir, filename, data)
-    }
 
-    pub fn read_video_bytes(&self, path: &Path) -> Option<Vec<u8>> {
-        read_host_attachment_video_bytes_with_root(&self.sand_root, path)
-    }
 
     pub fn resolve_channel_attachment(
         &self,
@@ -1528,45 +1502,8 @@ impl AttachmentsService {
         resolve_attachment_owner_dir_with_root(&self.sand_root, path)
     }
 
-    pub fn create_generate_image_resource_accessor(
-        &self,
-        agent_dir: &Path,
-    ) -> SandGenerateImageResourceAccessor {
-        SandGenerateImageResourceAccessor::new(agent_dir)
-    }
 
-    pub fn create_generate_image_service(
-        &self,
-        persist: PersistGeneratedImage,
-        on_request_id: Option<GenerateImageRequestIdObserver>,
-    ) -> Result<SandGenerateImageService, String> {
-        let mut options = CursorGenerateImageOptions::production(Arc::clone(&self.auth))?;
-        options.on_request_id = on_request_id;
-        Ok(SandGenerateImageService::new(
-            create_cursor_generate_image_backend(options),
-            persist,
-        ))
-    }
 
-    pub fn stage_into_box(
-        &self,
-        agent_id: &str,
-        paths: &[PathBuf],
-    ) -> BTreeMap<PathBuf, String> {
-        let adapter = BoxStateAdapter(self.box_.as_ref());
-        stage_attachments_into_box(
-            &adapter,
-            &|path| self.resolve_owner_dir(path),
-            &|id, files: &[BoxStagedUpload]| {
-                for file in files {
-                    self.box_.upload_file(id, &file.box_path, &file.data)?;
-                }
-                Ok(())
-            },
-            agent_id,
-            paths,
-        )
-    }
 
     pub fn fetch_link_metadata(&self, agent_id: &str, raw_url: &str) -> Option<LinkMetadata> {
         self.resolve_dir(Some(agent_id))
@@ -1582,24 +1519,6 @@ impl AttachmentsService {
         read_media_dimensions_with_root(&self.sand_root, path)
     }
 
-    pub fn resolve_media_reference(
-        &self,
-        source: &str,
-    ) -> Result<PathBuf, crate::extensions::attachments::media_reference::MediaReferenceError> {
-        let media_dir = self.sand_root.join("media");
-        let info = crate::extensions::attachments::media_reference::resolve_media_reference_local_path_info(
-            source,
-            &media_dir,
-        )?;
-        match info {
-            crate::extensions::attachments::media_reference::MediaReferenceLocalPathInfo::Inbound { path, .. } => {
-                Ok(path)
-            }
-            crate::extensions::attachments::media_reference::MediaReferenceLocalPathInfo::Local { path } => {
-                Ok(path)
-            }
-        }
-    }
 
     pub fn parse_inbound_media_uri(
         &self,
@@ -1608,9 +1527,6 @@ impl AttachmentsService {
         crate::extensions::attachments::media_reference::parse_inbound_media_uri(source)
     }
 
-    pub fn canonicalize_user_message_media(&self, message: &mut serde_json::Value) -> Result<bool, String> {
-        crate::extensions::attachments::media_facts::canonicalize_persisted_user_message_media(message)
-    }
 
     pub fn persist_image_bytes(
         &self,

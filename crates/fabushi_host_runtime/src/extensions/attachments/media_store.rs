@@ -130,16 +130,6 @@ pub fn get_media_dir() -> PathBuf {
     get_sand_root_dir().join("media")
 }
 
-pub fn ensure_media_dir() -> Result<PathBuf, io::Error> {
-    let dir = get_media_dir();
-    fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    }
-    Ok(dir)
-}
 
 pub fn resolve_media_subdir(subdir: &str, caller: &str) -> Result<String, String> {
     if subdir.is_empty() || subdir == "." {
@@ -521,87 +511,6 @@ pub fn save_media_buffer(
     })
 }
 
-pub fn save_media_source(
-    source: &str,
-    headers: Option<&BTreeMap<String, String>>,
-    subdir: &str,
-    max_bytes: u64,
-    base_dir: Option<&Path>,
-    workspace_root: Option<&Path>,
-) -> Result<SavedMedia, SaveMediaSourceError> {
-    if source.starts_with("http://") || source.starts_with("https://") {
-        return save_remote_media_for_store(source, headers, subdir, max_bytes, base_dir);
-    }
-
-    let source_path = Path::new(source);
-    let meta = match fs::symlink_metadata(source_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(SaveMediaSourceError::new(
-                SaveMediaSourceErrorCode::NotFound,
-                "Media path does not exist",
-            ));
-        }
-        Err(e) => {
-            return Err(SaveMediaSourceError::new(
-                SaveMediaSourceErrorCode::InvalidPath,
-                format!("Media path access error: {e}"),
-            ));
-        }
-    };
-
-    if meta.file_type().is_symlink() {
-        return Err(SaveMediaSourceError::new(
-            SaveMediaSourceErrorCode::InvalidPath,
-            "Media path must not be a symlink",
-        ));
-    }
-
-    if meta.is_dir() {
-        return Err(SaveMediaSourceError::new(
-            SaveMediaSourceErrorCode::NotFile,
-            "Media path is not a file",
-        ));
-    }
-
-    if meta.len() > max_bytes {
-        return Err(SaveMediaSourceError::too_large(max_bytes));
-    }
-
-    if let Some(ws) = workspace_root {
-        let canonical_src = source_path.canonicalize().map_err(|e| {
-            SaveMediaSourceError::new(
-                SaveMediaSourceErrorCode::InvalidPath,
-                format!("Failed to canonicalize path: {e}"),
-            )
-        })?;
-        let canonical_ws = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
-        if !canonical_src.starts_with(&canonical_ws) {
-            return Err(SaveMediaSourceError::new(
-                SaveMediaSourceErrorCode::InvalidPath,
-                "Media path is outside workspace root",
-            ));
-        }
-    }
-
-    let bytes = read_media_source_bytes(source_path, max_bytes).map_err(|e| {
-        SaveMediaSourceError::new(
-            SaveMediaSourceErrorCode::InvalidPath,
-            format!("Failed to read source file: {e}"),
-        )
-    })?;
-
-    let original_filename = source_path.file_name().and_then(|n| n.to_str());
-    save_media_buffer(
-        &bytes,
-        None,
-        subdir,
-        max_bytes,
-        original_filename,
-        Some(source),
-        base_dir,
-    )
-}
 
 fn read_media_source_bytes(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let mut options = OpenOptions::new();
@@ -1037,34 +946,4 @@ impl Drop for StoreRemoteFixtureScope {
     }
 }
 
-/// Verifies that all active test fixtures have joined and completed.
-pub fn check_active_remote_fixtures_empty() -> Result<(), String> {
-    let count = ACTIVE_REMOTE_FIXTURE_SCOPES.load(Ordering::SeqCst);
-    if count != 0 {
-        Err(format!("Store remote fixtures are still active: {count}"))
-    } else {
-        Ok(())
-    }
-}
 
-/// Helper asserting original filename patterns from `store-filename.test-support.ts`.
-pub fn expect_saved_original_filename_case(
-    saved: &SavedMedia,
-    expected_original_filename: Option<&str>,
-    expect_uuid_only: bool,
-) -> Result<(), String> {
-    if expect_uuid_only {
-        if saved.id.contains("---") {
-            return Err(format!("Expected UUID-only ID, got: {}", saved.id));
-        }
-    }
-    if let Some(expected) = expected_original_filename {
-        let extracted = extract_original_filename(&saved.path);
-        if extracted != expected {
-            return Err(format!(
-                "Original filename mismatch: expected '{expected}', extracted '{extracted}'"
-            ));
-        }
-    }
-    Ok(())
-}

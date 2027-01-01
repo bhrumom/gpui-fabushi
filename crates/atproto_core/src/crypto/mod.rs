@@ -83,10 +83,6 @@ impl SigningKey {
         ))
     }
 
-    /// Generates a new signing key on the default ATProto curve (`KeyCurve::K256`).
-    pub fn generate_default() -> Result<Self> {
-        Self::generate(KeyCurve::K256)
-    }
 
     /// Parses a raw 32-byte big-endian private scalar for `curve`.
     pub fn from_bytes(curve: KeyCurve, raw_32b: &[u8]) -> Result<Self> {
@@ -187,15 +183,6 @@ impl VerifyingKey {
         out
     }
 
-    /// Exports the 65-byte uncompressed SEC1 point (`0x04 || x || y`).
-    pub fn to_uncompressed_bytes(&self) -> [u8; 65] {
-        let mut out = [0u8; 65];
-        match self {
-            Self::K256(vk) => out.copy_from_slice(vk.to_encoded_point(false).as_bytes()),
-            Self::P256(vk) => out.copy_from_slice(vk.to_encoded_point(false).as_bytes()),
-        }
-        out
-    }
 
     /// Strictly verifies a compact 64-byte `r || s` ECDSA signature over SHA-256(msg).
     ///

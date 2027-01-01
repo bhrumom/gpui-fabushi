@@ -174,25 +174,6 @@ impl UsageDialogView {
         self.provider_rings = rings;
     }
 
-    /// Merges raw OpenCode Go `/zen/go/v1/usage` JSON into live provider rings using
-    /// `provider_usage_poller::parse_opencode_go_usage_json`.
-    pub fn ingest_opencode_go_ring_json(&mut self, payload: &Value, account_label: Option<String>) {
-        let windows = parse_opencode_go_usage_json(payload);
-        if windows.is_empty() {
-            return;
-        }
-        let metric = UsageRingMetric::from_live_windows(
-            fabushi_ui_specs::contracts::providers::AgentProviderId::OpenCode,
-            "OpenCode Go",
-            "opencode",
-            account_label,
-            windows,
-            false,
-        );
-        self.provider_rings
-            .retain(|r| r.provider_icon_key != "opencode");
-        self.provider_rings.push(metric);
-    }
 
     /// Refreshes live limits via `GET /api/v1/billing/usage/limits` (falling back to
     /// `/api/experimental/usage/limits` if needed).

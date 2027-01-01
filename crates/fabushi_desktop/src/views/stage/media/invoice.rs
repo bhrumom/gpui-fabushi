@@ -8,7 +8,6 @@ use gpui::*;
 use gpui::prelude::FluentBuilder;
 
 pub const K_CREDITS_CURRENCY: &str = "XTR"; // Telegram Stars
-pub const K_DESC_MAX_LINES: usize = 4096;
 
 /// Upstream IsOrdinaryUnpaidCreditsInvoice from `history_view_invoice.cpp:L26-L31`
 pub fn is_ordinary_unpaid_credits_invoice(

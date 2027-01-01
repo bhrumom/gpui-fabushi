@@ -181,11 +181,6 @@ pub fn render_spend_guard_answer_ack(answer: SpendGuardAnswer) -> String {
     .join("\n")
 }
 
-pub fn is_spend_guard_card(widget: &SpendGuardWidget, value: &str) -> bool {
-    let known_prompt = widget.prompt == build_spend_guard_nudge_widget().prompt
-        || widget.prompt == build_spend_guard_paused_widget().prompt;
-    known_prompt && widget.options.iter().any(|option| option.value == value)
-}
 
 pub fn render_spend_guard_nudge_reminder(
     input: SpendGuardEvaluation,

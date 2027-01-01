@@ -114,63 +114,7 @@ impl MediaTransferQueue {
         }
     }
 
-    pub fn acknowledge_chunk(
-        &mut self,
-        id: &TransferId,
-        offset: u64,
-        length: u32,
-        now_ms: i64,
-    ) -> Result<(), MediaError> {
-        let transfer = self.require_mut(id)?;
-        if transfer.state != TransferState::Transferring {
-            return Err(MediaError::InvalidTransition {
-                from: transfer.state,
-                to: TransferState::Transferring,
-            });
-        }
-        if offset != transfer.transferred_bytes {
-            return Err(MediaError::UnexpectedOffset {
-                expected: transfer.transferred_bytes,
-                actual: offset,
-            });
-        }
-        transfer.transferred_bytes = transfer
-            .transferred_bytes
-            .saturating_add(u64::from(length))
-            .min(transfer.media.size_bytes);
-        transfer.updated_at_ms = now_ms;
-        if transfer.transferred_bytes == transfer.media.size_bytes {
-            transfer.state = TransferState::Verifying;
-        }
-        Ok(())
-    }
 
-    pub fn complete_verification(
-        &mut self,
-        id: &TransferId,
-        verified_bytes: u64,
-        remote_locator: Option<String>,
-        now_ms: i64,
-    ) -> Result<(), MediaError> {
-        let transfer = self.require_mut(id)?;
-        if transfer.state != TransferState::Verifying {
-            return Err(MediaError::InvalidTransition {
-                from: transfer.state,
-                to: TransferState::Completed,
-            });
-        }
-        if verified_bytes != transfer.media.size_bytes {
-            return Err(MediaError::VerificationMismatch {
-                expected: transfer.media.size_bytes,
-                actual: verified_bytes,
-            });
-        }
-        transfer.verified_bytes = verified_bytes;
-        transfer.remote_locator = remote_locator.or_else(|| transfer.remote_locator.clone());
-        transfer.state = TransferState::Completed;
-        transfer.updated_at_ms = now_ms;
-        Ok(())
-    }
 
     pub fn pause(&mut self, id: &TransferId, now_ms: i64) -> Result<(), MediaError> {
         let transfer = self.require_mut(id)?;

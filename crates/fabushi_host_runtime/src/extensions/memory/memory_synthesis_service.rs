@@ -8,9 +8,6 @@ use super::memory_service::{
     SynthesisSnapshot, normalize_memory_content,
 };
 
-pub const MEMORY_SYNTHESIS_PROMPT_MARKER: &str = "<<SAND_MEMORY_SYNTHESIS_V1>>";
-pub const MEMORY_SYNTHESIS_VERIFICATION_PROMPT_MARKER: &str =
-    "<<SAND_MEMORY_SYNTHESIS_VERIFICATION_V1>>";
 pub const MEMORY_SYNTHESIS_DEBOUNCE_MS: u64 = 15_000;
 pub const MEMORY_SYNTHESIS_DEADLINE_MS: u64 = 90_000;
 pub const MEMORY_SYNTHESIS_POLL_INTERVAL_MS: u64 = 3_600_000;
@@ -420,24 +417,6 @@ pub fn protects_explicit_memories(snapshot: &SynthesisSnapshot, changes: &[Memor
     })
 }
 
-pub fn apply_verified_changes(
-    snapshot: &SynthesisSnapshot,
-    changes: &[MemoryChange],
-    apply: impl FnOnce(&SynthesisSnapshot, &[SynthesisChange]) -> SynthesisApplyResult,
-) -> SynthesisOutcome {
-    if !protects_explicit_memories(snapshot, changes) {
-        return SynthesisOutcome::Rejected;
-    }
-    let store_changes = changes
-        .iter()
-        .map(MemoryChange::to_store_change)
-        .collect::<Vec<_>>();
-    match apply(snapshot, &store_changes) {
-        SynthesisApplyResult::Committed => SynthesisOutcome::Committed,
-        SynthesisApplyResult::Stale => SynthesisOutcome::Stale,
-        SynthesisApplyResult::Invalid => SynthesisOutcome::InvalidOutput,
-    }
-}
 
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{self, JoinHandle};

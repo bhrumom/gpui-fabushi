@@ -720,19 +720,6 @@ pub fn composite_shanhaijing_pose(
     if (eff_sat - 1.0).abs() > 1e-4 { Some(desaturate_rgba_image(&out, eff_sat)) } else { Some(out) }
 }
 
-/// Composites a `PlushFrameSample` via the《山海经》engine when its assets are present on disk.
-pub fn try_composite_shanhaijing_from_plush(
-    sample: &PlushFrameSample,
-    pixel_size: u32,
-    saturation: f64,
-) -> Option<image::RgbaImage> {
-    let assets = ShanhaijingAssets::global();
-    if !assets.is_available() {
-        return None;
-    }
-    let pose = sample_shanhaijing_pose(&ShanhaijingMotionInput::from_plush_sample(sample, pixel_size));
-    composite_shanhaijing_pose(&pose, pixel_size, saturation, assets)
-}
 
 /// Composites a live《山海经》frame from explicit motion parameters (`live_avatar.rs` fast path).
 pub fn composite_shanhaijing_live(

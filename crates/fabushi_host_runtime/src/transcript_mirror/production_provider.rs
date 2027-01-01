@@ -43,9 +43,6 @@ impl ProductionTranscriptCheckpoint {
         Ok(Self::from_decoded_state_with_bytes(state, bytes.to_vec()))
     }
 
-    pub fn from_decoded_state(state: TranscriptMirrorConversationState) -> Self {
-        Self::from_decoded_state_with_bytes(state, Vec::new())
-    }
 
     fn from_decoded_state_with_bytes(
         state: TranscriptMirrorConversationState,
@@ -382,43 +379,4 @@ where
         &self.transcripts_dir
     }
 
-    pub fn route_for_session(
-        &self,
-        blob_store: Arc<ProductionWorkerBlobStore>,
-        prior_state_bytes: &[u8],
-        is_journal_enabled: JournalEnabledReader,
-    ) -> Result<ProductionRoutedTranscriptMirror, String> {
-        let prior = ProductionTranscriptCheckpoint::from_state_bytes(
-            prior_state_bytes,
-        )?;
-        let mut blob_db_paths = vec![blob_store.blob_db_path.clone()];
-        if let Some(legacy) = blob_store.legacy_blob_db_path.clone() {
-            blob_db_paths.push(legacy);
-        }
-        let legacy = Arc::new(OffloadingTranscriptMirror::for_transcripts_dir(
-            Arc::clone(&self.offload_pool),
-            OffloadingTranscriptMirrorOptions {
-                blob_db_paths,
-                transcripts_dir: self.transcripts_dir.clone(),
-            },
-            prior.root_prompt_count(),
-        ));
-        let journal: Arc<
-            dyn TranscriptJournalPort<
-                ProductionTranscriptCheckpoint,
-                Arc<ProductionWorkerBlobStore>,
-            >,
-        > = Arc::new(ProductionJournalAdapter::new(Arc::clone(&self.journal)));
-        let legacy: Arc<
-            dyn LegacyTranscriptMirrorPort<
-                ProductionTranscriptCheckpoint,
-                Arc<ProductionWorkerBlobStore>,
-            >,
-        > = Arc::new(ProductionLegacyAdapter::new(legacy));
-        Ok(RoutedTranscriptMirror::new(
-            journal,
-            legacy,
-            is_journal_enabled,
-        ))
-    }
 }

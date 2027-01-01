@@ -2926,30 +2926,6 @@ impl AppShell {
         }
     }
 
-    /// Bridges a `ClientDomainEvent::CommunityEvent` directly into `AppShell`.
-    pub fn handle_community_domain_event(&mut self, ev: ClientDomainEvent, cx: &mut Context<Self>) {
-        if let ClientDomainEvent::CommunityEvent {
-            event_kind,
-            community_id,
-            post_id,
-            comment_id,
-            actor_id,
-            payload_json,
-            timestamp_ms,
-        } = ev
-        {
-            self.handle_community_ws_event(
-                event_kind,
-                community_id,
-                post_id,
-                comment_id,
-                actor_id,
-                payload_json,
-                timestamp_ms,
-                cx,
-            );
-        }
-    }
 
     /// Dispatches cross-app Fabushi bridge actions emitted by [`CommunityWorkspace`].
     pub fn handle_community_action(

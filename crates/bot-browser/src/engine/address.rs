@@ -1,8 +1,6 @@
 //! Address bar input resolution and canonical RFC 3492 punycode left-elided host display
 //! matching OpenCode (`address.rs`, `host-display.ts`).
 
-/// Maximum host characters named as text in prompts, bars, and lists.
-pub const HOST_MAX: usize = 64;
 
 /// Configurable default web search engine for the built-in browser address bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

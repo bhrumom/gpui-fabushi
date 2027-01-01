@@ -42,14 +42,6 @@ impl HistoryMessageViews {
         }
     }
 
-    pub fn add_replier(&mut self, peer_id: i64) {
-        if !self.recent_repliers.contains(&peer_id) {
-            if self.recent_repliers.len() >= K_MAX_RECENT_REPLIERS {
-                self.recent_repliers.remove(0);
-            }
-            self.recent_repliers.push(peer_id);
-        }
-    }
 }
 
 /// Upstream `history_item_components.h:L129-L135`: `HistoryMessageSigned`

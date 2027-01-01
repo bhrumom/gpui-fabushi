@@ -173,21 +173,6 @@ impl FabushiScheduler {
         )
     }
 
-    /// Updates an existing scheduled job; fails with [`SchedulerError::JobNotFound`] if absent.
-    pub fn update_job(
-        &self,
-        job_id: &str,
-        name: impl Into<String>,
-        schedule: ScheduleSpec,
-        payload: &Value,
-        misfire_policy: MisfirePolicy,
-        enabled: bool,
-    ) -> Result<ScheduledJob, SchedulerError> {
-        if self.store.get_job(job_id)?.is_none() {
-            return Err(SchedulerError::JobNotFound(job_id.to_string()));
-        }
-        self.upsert_job(job_id, name, schedule, payload, misfire_policy, enabled)
-    }
 
     /// Pauses (disables) a scheduled job and wakes the timing wheel.
     pub fn pause_job(&self, job_id: &str) -> Result<bool, SchedulerError> {

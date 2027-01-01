@@ -84,9 +84,6 @@ impl PromptQueueBar {
         }
     }
 
-    pub fn set_session_id(&mut self, session_id: impl Into<String>) {
-        self.session_id = session_id.into();
-    }
 
     /// Maps keyboard submit modifiers while an agent turn is running:
     /// - `Mod+Enter` (`Cmd+Enter` / `Ctrl+Enter`) -> [`Delivery::Steer`]

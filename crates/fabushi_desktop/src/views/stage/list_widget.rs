@@ -93,16 +93,7 @@ impl VirtualListGeometry {
             .min(self.content_height)
     }
 
-    /// Check if background prefetch should be triggered
-    /// Upstream: `visibleAreaUpdated` with `kPreloadIfLessThanScreens = 2`
-    pub fn should_preload_top(&self) -> bool {
-        self.viewport_top < (K_PRELOAD_IF_LESS_THAN_SCREENS as f32 * self.viewport_height)
-    }
 
-    pub fn should_preload_bottom(&self) -> bool {
-        (self.content_height - self.viewport_bottom())
-            < (K_PRELOAD_IF_LESS_THAN_SCREENS as f32 * self.viewport_height)
-    }
 
     /// Binary search for visible slice `[start_idx, end_idx)` within item list
     pub fn calculate_visible_range(&self, items: &[VirtualMessageItem]) -> (usize, usize) {
@@ -155,21 +146,7 @@ impl StickyDateBadgeState {
         }
     }
 
-    pub fn update_date(&mut self, text: String, now: Instant) {
-        if self.date_text != text {
-            self.date_text = text;
-            self.is_visible = true;
-            self.last_shown = Some(now);
-        }
-    }
 
-    pub fn check_timeout(&mut self, now: Instant) {
-        if let Some(shown) = self.last_shown {
-            if now.duration_since(shown) >= K_SCROLL_DATE_HIDE_ON_DAY_CROSSING_TIMEOUT {
-                self.is_visible = false;
-            }
-        }
-    }
 }
 
 /// Message selection manager in history list

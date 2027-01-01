@@ -25,61 +25,9 @@ pub struct ToolCallIdentity {
 }
 
 impl ToolCallIdentity {
-    pub fn record_model_tool_name(
-        &mut self,
-        id: impl Into<String>,
-        name: impl Into<String>,
-    ) -> Option<ToolSurfaceUpdate> {
-        let id = id.into();
-        let name = name.into();
-        self.insert_name(id.clone(), name.clone());
-        self.held.remove(&id).map(|update| {
-            self.held_order.retain(|key| key != &id);
-            update.with_name(name)
-        })
-    }
 
-    pub fn resolve_model_tool_name(
-        &mut self,
-        event: &str,
-        id: &str,
-        outline: &str,
-    ) -> String {
-        let resolved = self
-            .names
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| outline.to_string());
-        if event == "toolCallCompleted" {
-            self.names.remove(id);
-            self.held.remove(id);
-            self.name_order.retain(|key| key != id);
-            self.held_order.retain(|key| key != id);
-        }
-        resolved
-    }
 
-    pub fn stash_surface_unresolved_pending(
-        &mut self,
-        id: impl Into<String>,
-        update: ToolSurfaceUpdate,
-    ) {
-        let id = id.into();
-        if !self.held.contains_key(&id) {
-            self.held_order.push_back(id.clone());
-        }
-        self.held.insert(id.clone(), update);
-        while self.held.len() > TOOL_CALL_IDENTITY_CAP {
-            let Some(oldest) = self.held_order.pop_front() else {
-                break;
-            };
-            self.held.remove(&oldest);
-        }
-    }
 
-    pub fn name_count(&self) -> usize {
-        self.names.len()
-    }
 
     pub fn held_count(&self) -> usize {
         self.held.len()

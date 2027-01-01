@@ -244,69 +244,7 @@ pub struct TurnSubagentLaunchReviewBindings {
     pub classify: TurnSubagentLaunchClassifier,
 }
 
-/// Builds the per-turn subagent launch reviewer from raw Host services.
-///
-/// The Host supplies authentication-backed classifier I/O and the shared
-/// approval controller, while the Runner composition owns target construction,
-/// policy mode lookup, cancellation, approval semantics and result mapping.
-/// This mirrors the frozen Grok owner boundary without creating a second
-/// Auto-review policy implementation in the Host entrypoint.
-pub fn create_turn_subagent_task_review(
-    bindings: TurnSubagentLaunchReviewBindings,
-) -> SubagentTaskReviewCallback {
-    Arc::new(move |prompt: &str, subagent_type: &str, tool_call_id: &str| {
-        let Some(target) = build_sand_subagent_launch_review_target(
-            prompt,
-            Some(subagent_type),
-        ) else {
-            return Ok(Some("Task requires a non-empty prompt.".into()));
-        };
-        (bindings.assert_no_pending_approval)()?;
-        let mode = (bindings.mode)();
-        let outcome = review_sand_subagent_action(
-            mode,
-            &target,
-            Some(bindings.controller.as_ref()),
-            &bindings.request_source,
-            || (bindings.should_cancel)(),
-            |risk_target, classifier_mode| {
-                (bindings.classify)(risk_target, tool_call_id, classifier_mode)
-            },
-        )
-        .map_err(|error| ProviderSessionError::Tool(format!("{error:?}")))?;
-        Ok(match outcome {
-            SubagentReviewOutcome::Allowed => None,
-            SubagentReviewOutcome::Blocked(reason) => Some(reason),
-            SubagentReviewOutcome::Cancelled => {
-                Some("The subagent launch was cancelled.".into())
-            }
-        })
-    })
-}
 
-pub fn build_turn_subagent_types(
-    is_subagent_runner: bool,
-    multitask_enabled: bool,
-    remote_box_available: bool,
-    remote_box_has_desktop: bool,
-    browser_use_enabled: bool,
-) -> Option<Vec<String>> {
-    if is_subagent_runner {
-        return None;
-    }
-    let mut types = vec![if multitask_enabled {
-        EXECUTOR_SUBAGENT_TYPE.to_string()
-    } else {
-        GENERAL_PURPOSE_SUBAGENT_TYPE.to_string()
-    }];
-    if remote_box_available && remote_box_has_desktop {
-        types.push(COMPUTER_USE_SUBAGENT_TYPE.to_string());
-        if browser_use_enabled {
-            types.push(BROWSER_USE_SUBAGENT_TYPE.to_string());
-        }
-    }
-    Some(types)
-}
 
 /// Shipping Runner composition for one provider-backed turn.
 ///
@@ -439,18 +377,7 @@ impl TurnAgentComposition {
         }
     }
 
-    pub fn with_cursor_auth(
-        mut self,
-        cursor_auth: Arc<dyn CursorInferenceAuth>,
-    ) -> Self {
-        self.cursor_auth = Some(cursor_auth);
-        self
-    }
 
-    pub fn with_silence_allowed(mut self, allowed: bool) -> Self {
-        self.is_silence_allowed = allowed;
-        self
-    }
 
     pub fn with_max_steps(mut self, max_steps: usize) -> Self {
         self.max_steps = max_steps.max(1);
@@ -470,21 +397,7 @@ impl TurnAgentComposition {
         self.max_steps
     }
 
-    pub fn with_retry_sink(
-        mut self,
-        sink: Arc<dyn Fn(&ProviderRetryEvent) + Send + Sync>,
-    ) -> Self {
-        self.retry_sink = Some(sink);
-        self
-    }
 
-    pub fn with_retry_report_sink(
-        mut self,
-        sink: Arc<dyn Fn(&ProviderRetryReport) + Send + Sync>,
-    ) -> Self {
-        self.retry_report_sink = Some(sink);
-        self
-    }
 
     pub fn with_stream_attempt_runtime(
         mut self,
@@ -494,229 +407,47 @@ impl TurnAgentComposition {
         self
     }
 
-    pub fn with_usage_sink(
-        mut self,
-        sink: Arc<dyn Fn(ProviderTokenUsage) + Send + Sync>,
-    ) -> Self {
-        self.usage_sink = Some(sink);
-        self
-    }
 
-    pub fn with_box_resources(
-        mut self,
-        box_resources: Arc<dyn RunnerBoxResourcePort>,
-    ) -> Self {
-        self.box_resources = Some(box_resources);
-        self
-    }
 
-    pub fn has_box_resources(&self) -> bool {
-        self.box_resources.is_some()
-    }
 
-    pub fn with_box_shell_review(mut self, review: BoxShellAutoReviewCallback) -> Self {
-        self.box_shell_review = Some(review);
-        self
-    }
 
-    pub fn has_box_shell_review(&self) -> bool {
-        self.box_shell_review.is_some()
-    }
 
-    pub fn with_browser_executor(
-        mut self,
-        executor: Arc<dyn BrowserToolExecutor>,
-    ) -> Self {
-        self.browser_executor = Some(executor);
-        self
-    }
 
-    pub fn has_browser_executor(&self) -> bool {
-        self.browser_executor.is_some()
-    }
 
-    pub fn with_web_executor(mut self, executor: Arc<dyn WebToolExecutor>) -> Self {
-        self.web_executor = Some(executor);
-        self
-    }
 
-    pub fn has_web_executor(&self) -> bool {
-        self.web_executor.is_some()
-    }
 
-    pub fn with_generate_image_executor(
-        mut self,
-        executor: Arc<dyn GenerateImageToolExecutor>,
-    ) -> Self {
-        self.generate_image_executor = Some(executor);
-        self
-    }
 
-    pub fn with_computer_executor(
-        mut self,
-        executor: Arc<dyn ComputerToolExecutor>,
-    ) -> Self {
-        self.computer_executor = Some(executor);
-        self
-    }
 
-    pub fn has_computer_executor(&self) -> bool {
-        self.computer_executor.is_some()
-    }
 
-    pub fn with_computer_exposure(mut self, exposure: ComputerToolExposure) -> Self {
-        self.computer_exposure = exposure;
-        self.is_computer_use_subagent = exposure == ComputerToolExposure::Full;
-        self.mcp_meta_enabled = exposure == ComputerToolExposure::ScreenshotOnly;
-        self
-    }
 
-    pub fn with_toolset_role(mut self, role: TurnToolsetRole) -> Self {
-        self.toolset_role = role;
-        self
-    }
 
     pub fn toolset_role(&self) -> TurnToolsetRole {
         self.toolset_role
     }
 
-    pub fn with_local_tool_permission(
-        mut self,
-        binding: TurnLocalToolPermissionBinding,
-    ) -> Self {
-        self.local_tool_permission = Some(binding);
-        self
-    }
 
 
-    pub fn with_file_transfer_executor(
-        mut self,
-        executor: Arc<dyn FileTransferExecutor>,
-    ) -> Self {
-        self.file_transfer_executor = Some(executor);
-        self
-    }
 
-    pub fn has_file_transfer_executor(&self) -> bool {
-        self.file_transfer_executor.is_some()
-    }
 
-    pub fn with_external_machine_executor(
-        mut self,
-        executor: Arc<dyn ExternalMachineExecutor>,
-    ) -> Self {
-        self.external_machine_executor = Some(executor);
-        self
-    }
 
-    pub fn has_external_machine_executor(&self) -> bool {
-        self.external_machine_executor.is_some()
-    }
 
-    pub fn with_external_shell_review(
-        mut self,
-        review: ExternalShellAutoReviewCallback,
-    ) -> Self {
-        self.external_shell_review = Some(review);
-        self
-    }
 
-    pub fn has_external_shell_review(&self) -> bool {
-        self.external_shell_review.is_some()
-    }
 
-    pub fn with_mcp_management_sink(
-        mut self,
-        sink: Arc<dyn McpManagementSink>,
-    ) -> Self {
-        self.mcp_management_sink = Some(sink);
-        self
-    }
 
-    pub fn has_mcp_management_sink(&self) -> bool {
-        self.mcp_management_sink.is_some()
-    }
 
-    pub fn with_send_message_sink(
-        mut self,
-        sink: Arc<dyn SendMessageSink>,
-    ) -> Self {
-        self.send_message_sink = Some(sink);
-        self
-    }
 
-    pub fn has_send_message_sink(&self) -> bool {
-        self.send_message_sink.is_some()
-    }
 
-    pub fn with_reaction_sink(
-        mut self,
-        sink: Arc<dyn ReactionSink>,
-    ) -> Self {
-        self.reaction_sink = Some(sink);
-        self
-    }
 
-    pub fn has_reaction_sink(&self) -> bool {
-        self.reaction_sink.is_some()
-    }
 
-    pub fn with_agent_management_sink(
-        mut self,
-        sink: Arc<dyn AgentManagementSink>,
-    ) -> Self {
-        self.agent_management_sink = Some(sink);
-        self
-    }
 
-    pub fn has_agent_management_sink(&self) -> bool {
-        self.agent_management_sink.is_some()
-    }
 
-    pub fn with_subagent_task_sink(mut self, sink: Arc<dyn SubagentTaskSink>) -> Self {
-        self.subagent_task_sink = Some(sink);
-        self
-    }
 
-    pub fn has_subagent_task_sink(&self) -> bool {
-        self.subagent_task_sink.is_some()
-    }
 
-    pub fn with_subagent_task_allowed_types(mut self, allowed: Arc<Vec<String>>) -> Self {
-        self.subagent_task_allowed_types = Some(allowed);
-        self
-    }
 
-    pub fn with_subagent_task_review(mut self, review: SubagentTaskReviewCallback) -> Self {
-        self.subagent_task_review = Some(review);
-        self
-    }
 
-    pub fn with_subagent_management(
-        mut self,
-        runtime: Arc<Mutex<SubagentRuntime>>,
-        review: Option<SubagentSteerReviewCallback>,
-    ) -> Self {
-        self.subagent_runtime = Some(runtime);
-        self.subagent_steer_review = review;
-        self
-    }
 
-    pub fn has_subagent_management(&self) -> bool {
-        self.subagent_runtime.is_some()
-    }
 
-    pub fn with_state_writer(
-        mut self,
-        state: Arc<dyn SandStateWriter>,
-    ) -> Self {
-        self.state_writer = Some(state);
-        self
-    }
 
-    pub fn has_state_writer(&self) -> bool {
-        self.state_writer.is_some()
-    }
 
     pub fn with_routine_auto_review(
         mut self,
@@ -726,17 +457,7 @@ impl TurnAgentComposition {
         self
     }
 
-    pub fn has_routine_auto_review(&self) -> bool {
-        self.routine_auto_review.is_some()
-    }
 
-    pub fn with_state_approval_barrier(
-        mut self,
-        barrier: StateApprovalBarrier,
-    ) -> Self {
-        self.state_approval_barrier = Some(barrier);
-        self
-    }
 
     pub fn with_routine_post_write(
         mut self,
@@ -746,72 +467,18 @@ impl TurnAgentComposition {
         self
     }
 
-    pub fn has_routine_post_write(&self) -> bool {
-        self.routine_post_write.is_some()
-    }
 
-    pub fn with_multitask_todo_state(
-        mut self,
-        state: Arc<dyn MultitaskTodoState>,
-    ) -> Self {
-        self.multitask_todo_state = Some(state);
-        self
-    }
 
-    pub fn has_multitask_todo_state(&self) -> bool {
-        self.multitask_todo_state.is_some()
-    }
 
-    pub fn with_cloud_agent_tool(
-        mut self,
-        deps: CloudAgentToolDependencies,
-    ) -> Self {
-        self.cloud_agent_tool = Some(deps);
-        self
-    }
 
-    pub fn has_cloud_agent_tool(&self) -> bool {
-        self.cloud_agent_tool.is_some()
-    }
 
-    pub fn with_multitask_enabled(mut self, enabled: bool) -> Self {
-        self.multitask_enabled = enabled;
-        self
-    }
 
-    pub fn has_multitask_enabled(&self) -> bool {
-        self.multitask_enabled
-    }
 
-    pub fn with_spotlight_enabled(mut self, enabled: bool) -> Self {
-        self.spotlight_enabled = enabled;
-        self
-    }
 
-    pub fn has_spotlight_enabled(&self) -> bool {
-        self.spotlight_enabled
-    }
 
-    pub fn with_action_audit(mut self, config: RoutedMcpAuditConfig) -> Self {
-        self.action_audit = Some(config);
-        self
-    }
 
-    pub fn has_action_audit(&self) -> bool {
-        self.action_audit.is_some()
-    }
 
-    pub fn with_observation(
-        mut self,
-        observation: TurnObservationHandle,
-    ) -> Self {
-        self.observation = Some(observation);
-        self
-    }
 
-    pub fn has_observation(&self) -> bool {
-        self.observation.is_some()
-    }
 
     /// Execute the canonical per-turn MCP state projection from the exact
     /// shipping routed-tool bridge already owned by this Runner composition.
@@ -824,26 +491,6 @@ impl TurnAgentComposition {
         })
     }
 
-    pub fn snapshot_mcp_tools(&self) -> Result<Vec<RoutedToolDefinition>, ProviderSessionError> {
-        if let Some(projected_tools) = self.projected_mcp_tools.as_ref() {
-            return Ok(projected_tools.as_ref().clone());
-        }
-        let McpStateExecResult::Success(state) = self.execute_mcp_state().map_err(|error| {
-            ProviderSessionError::Tool(format!("MCP state projection failed: {error}"))
-        })?;
-        Ok(state
-            .servers
-            .into_iter()
-            .flat_map(|server| server.tools)
-            .map(|tool| RoutedToolDefinition {
-                name: tool.name,
-                provider_identifier: tool.provider_identifier,
-                tool_name: tool.tool_name,
-                description: tool.description,
-                input_schema: tool.input_schema,
-            })
-            .collect())
-    }
 
     pub fn snapshot_mcp_projection(
         &self,
@@ -895,14 +542,6 @@ impl TurnAgentComposition {
         self
     }
 
-    pub fn snapshot_mcp_meta_tools(
-        &self,
-    ) -> Result<Vec<RoutedMcpMetaToolDefinition>, ProviderSessionError> {
-        if let Some(projected_tools) = self.projected_mcp_meta_tools.as_ref() {
-            return Ok(projected_tools.as_ref().clone());
-        }
-        self.bridge.list_mcp_meta_tools()
-    }
 
     pub fn with_projected_mcp_meta_tools(
         mut self,

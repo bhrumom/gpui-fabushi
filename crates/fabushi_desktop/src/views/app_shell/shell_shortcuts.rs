@@ -53,15 +53,7 @@ pub fn shell_key_to_opencode_chord(
     Some(KeyChord::new(mods, key_code).normalize_for_os(os))
 }
 
-/// Builds the default per-OS [`Keymap`] for shell shortcut lookup and formatting.
-pub fn default_shell_keymap() -> Keymap {
-    Keymap::for_os(HostOs::current())
-}
 
-/// Validates an [`OverlayStack`] configuration for shortcut priority checks.
-pub fn shell_keymap_overlay_stack_probe() -> OverlayStack {
-    OverlayStack::new()
-}
 
 fn map_shell_key_to_openbot_code(key_lower: &str) -> Option<&'static str> {
     match key_lower {
@@ -1280,22 +1272,6 @@ impl AppShell {
         }
     }
 
-    /// Resolves a desktop keystroke against `self.keymap` while honoring terminal pane scoping.
-    pub fn resolve_opencode_keybind(
-        &self,
-        key: &str,
-        shift: bool,
-        ctrl: bool,
-        alt: bool,
-        platform: bool,
-        in_terminal: bool,
-    ) -> Option<KeyBind> {
-        let chord = shell_key_to_opencode_chord(key, shift, ctrl, alt, platform, self.keymap.os())?;
-        self.keymap
-            .lookup(&chord)
-            .into_iter()
-            .find(|&bind| self.keymap.takes_from_pane(bind, in_terminal))
-    }
 
     /// Opens or toggles the unified Fabushi `⌘K` / `⌘P` Command Palette (`cmd_k` / `cmd_p`).
     pub fn trigger_cmd_k_command_palette(&mut self, scope: PaletteScope, cx: &mut Context<Self>) {
@@ -1368,52 +1344,7 @@ impl AppShell {
         stage_detached || self.try_background_active_work(can_background, cx)
     }
 
-    /// Handles `Mod`-key release (cancels the 400ms `1..=9` tab hints cleanly if released early).
-    pub fn reset_mod_hold_tab_hints(&mut self, cx: &mut Context<Self>) -> bool {
-        let _delay_ms = MOD_HOLD_TAB_HINT_DELAY_MS;
-        self.cancel_tab_hints(cx)
-    }
 
-    /// Dispatches `KeyBind` actions resolved via `opencode_core::Keymap`.
-    pub fn dispatch_opencode_keybind(
-        &mut self,
-        bind: KeyBind,
-        can_background: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        match bind {
-            KeyBind::CommandPalette => {
-                self.trigger_cmd_k_command_palette(PaletteScope::All, cx);
-                true
-            }
-            KeyBind::QuickOpen => {
-                self.trigger_cmd_k_command_palette(PaletteScope::QuickOpen, cx);
-                true
-            }
-            KeyBind::ConnectProvider => {
-                self.trigger_cmd_k_command_palette(PaletteScope::Providers, cx);
-                true
-            }
-            KeyBind::AutoAcceptToggle => {
-                self.toggle_auto_accept_shortcut(cx);
-                true
-            }
-            KeyBind::AgentCycle => {
-                let _ = self.cycle_agent_mode_shortcut(false, cx);
-                true
-            }
-            KeyBind::AgentCycleBack => {
-                let _ = self.cycle_agent_mode_shortcut(true, cx);
-                true
-            }
-            KeyBind::BackgroundTask => self.handle_ctrl_b_background_task(can_background, cx),
-            KeyBind::Settings => {
-                self.navigate_settings_to(SettingsSectionType::Main, cx);
-                true
-            }
-            _ => false,
-        }
-    }
 }
 
 #[cfg(test)]

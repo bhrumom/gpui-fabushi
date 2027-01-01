@@ -4,7 +4,6 @@
 
 use gpui::*;
 
-pub const K_INPUT_CURSOR_BLINK_INTERVAL_MS: u64 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputFieldMode {
@@ -49,20 +48,12 @@ impl InputField {
         }
     }
 
-    pub fn with_placeholder(mut self, ph: impl Into<String>) -> Self {
-        self.placeholder = ph.into();
-        self
-    }
 
     pub fn with_mode(mut self, mode: InputFieldMode) -> Self {
         self.mode = mode;
         self
     }
 
-    pub fn with_max_length(mut self, max: usize) -> Self {
-        self.max_length = Some(max);
-        self
-    }
 
     pub fn set_text(&mut self, text: impl Into<String>) {
         let mut t = text.into();
@@ -76,18 +67,6 @@ impl InputField {
         self.selection_range = None;
     }
 
-    pub fn insert_char(&mut self, ch: char) {
-        if self.is_disabled {
-            return;
-        }
-        if let Some(max) = self.max_length {
-            if self.text.len() >= max {
-                return;
-            }
-        }
-        self.text.insert(self.cursor_pos, ch);
-        self.cursor_pos += 1;
-    }
 
     pub fn backspace(&mut self) -> bool {
         if self.is_disabled || self.cursor_pos == 0 {

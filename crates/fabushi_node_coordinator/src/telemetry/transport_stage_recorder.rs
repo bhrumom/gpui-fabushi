@@ -83,23 +83,6 @@ impl SendTrace {
         }
     }
 
-    pub fn mark_stage(
-        &self,
-        stage: impl Into<String>,
-        attempt: u32,
-        now_epoch_ms: u64,
-    ) -> TransportStageReport {
-        TransportStageReport {
-            account_slot: self.account_slot.clone(),
-            client_nonce: self.client_nonce.clone(),
-            stage: stage.into(),
-            attempt,
-            traceparent: self.traceparent.clone(),
-            start_epoch_ms: now_epoch_ms,
-            duration_ms: 0,
-            is_error: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

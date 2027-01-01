@@ -97,13 +97,6 @@ pub enum ImmersiveFeedFilter {
 }
 
 impl ImmersiveFeedFilter {
-    pub const ALL_FILTERS: [Self; 5] = [
-        Self::All,
-        Self::CodeScenes,
-        Self::Games,
-        Self::Books,
-        Self::Moments,
-    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -585,19 +578,6 @@ impl ImmersiveFeedItem {
         }
     }
 
-    pub fn hosted_launch_url(&self) -> Option<&str> {
-        match &self.payload {
-            ImmersiveItemPayload::UiPlugin {
-                distribution_kind: AppDistributionKind::HostedUrl,
-                launch_url,
-                ..
-            } => launch_url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            ImmersiveItemPayload::Game { launch_url, .. } => {
-                launch_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            }
-            _ => None,
-        }
-    }
 
     /// Returns `true` for EVERY UI plugin, 3D world, game, 2D animation, and Code Scene —
     /// eliminating static "▶ Play" gate cards so all swipe items render live immediately.
@@ -1907,14 +1887,6 @@ impl ScenesWorkspaceState {
         out
     }
 
-    /// Returns `(item_id, app_id)` pairs for `[N, N+1, ..., N+lookahead]` whose declared relative
-    /// `cover_asset` can be prefetched from `/api/v1/fabushi/apps/packages/{app_id}/cover`.
-    pub fn cover_prefetch_targets(&self, lookahead: usize) -> Vec<(String, String)> {
-        self.cover_prefetch_targets_with_paths(lookahead)
-            .into_iter()
-            .map(|(item_id, app_id, _)| (item_id, app_id))
-            .collect()
-    }
 
     /// Returns the next uninstalled `FappBundle` plugin (`active_index + 1`) eligible for
     /// background prefetching so swiping down feels instantaneous.
@@ -2144,9 +2116,6 @@ impl ScenesWorkspaceState {
         self.effective_capability() == Some("passive_cinema")
     }
 
-    pub fn mark_plugin_ram_mounted(&mut self, app_id: &str) {
-        self.mark_plugin_ram_mounted_with_sha(app_id, None);
-    }
 
     /// Marks `app_id` as RAM-mounted and records its verified package SHA-256 so future catalog
     /// refreshes detect updated `.fapp` content even when `version == "1.0.0"` is unchanged.

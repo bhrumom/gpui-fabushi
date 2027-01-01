@@ -20,7 +20,6 @@ use crate::extensions::attachments::media_reference::read_outbound_media_file_bo
 use crate::extensions::attachments::media_store::extract_original_filename;
 use crate::extensions::attachments::media_store_shared::format_media_size;
 
-pub const IMAGE_OPTIMIZE_HEADROOM_FACTOR: usize = 4;
 pub const DEFAULT_VISION_MAX_SIDE: u32 = 2048;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

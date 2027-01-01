@@ -25,15 +25,4 @@ pub fn validate_storage_key(key: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Portable storage prefix validation equivalent to OpenClaw validateStoragePrefix.
-pub fn validate_storage_prefix(prefix: &str) -> Result<(), &'static str> {
-    if prefix.is_empty() {
-        return Ok(());
-    }
-    if prefix.len() > 512 {
-        return Err("Storage prefixes must be at most 512 bytes");
-    }
-    let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
-    validate_storage_key(trimmed)
-}
 

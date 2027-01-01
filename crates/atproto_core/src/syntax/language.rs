@@ -196,10 +196,6 @@ impl Language {
         &self.0
     }
 
-    /// Returns the primary (first) subtag slice.
-    pub fn primary_subtag(&self) -> &str {
-        self.0.split('-').next().unwrap_or(&self.0)
-    }
 }
 
 fn is_ascii_alpha_len(s: &str, len: usize) -> bool {

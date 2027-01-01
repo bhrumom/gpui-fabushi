@@ -993,16 +993,6 @@ impl MarketplaceHubState {
         self.all_apps().into_iter().find(|a| a.id() == app_id)
     }
 
-    /// Returns connected apps & custom MCP servers surfaced under `你的应用` (`Your apps`) in sidebar.
-    pub fn your_connected_apps(&self) -> Vec<MarketplaceAppEntry> {
-        self.all_apps()
-            .into_iter()
-            .filter(|a| match a {
-                MarketplaceAppEntry::Custom(_) => true,
-                other => self.is_app_connected(&other.id()),
-            })
-            .collect()
-    }
 
     pub fn filtered_apps(&self, lang: &str) -> Vec<MarketplaceAppEntry> {
         let q = self.search.text.trim().to_lowercase();

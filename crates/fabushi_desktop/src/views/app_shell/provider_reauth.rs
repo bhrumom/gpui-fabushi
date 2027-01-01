@@ -1853,14 +1853,6 @@ pub async fn run_interactive_subscription_reauth_in_dir(
     }
 }
 
-/// Runs the native in-app OAuth/Device Flow re-authentication for `kind` in the default home directory.
-pub async fn run_interactive_subscription_reauth(
-    kind: SubscriptionKind,
-    home: &Path,
-    cancel_rx: watch::Receiver<bool>,
-) -> Result<ReauthSuccess, ReauthError> {
-    run_interactive_subscription_reauth_in_dir(kind, home, None, None, cancel_rx).await
-}
 
 #[cfg(test)]
 mod fabushi_zero_setup_tests {

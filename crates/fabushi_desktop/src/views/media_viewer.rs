@@ -241,9 +241,6 @@ impl MediaViewer {
         self
     }
 
-    pub fn set_no_forwards(&mut self, no_forwards: bool) {
-        self.no_forwards = no_forwards;
-    }
 
     pub fn can_save(&self) -> bool {
         !self.no_forwards
@@ -293,13 +290,6 @@ impl MediaViewer {
         }
     }
 
-    pub fn load_video_bytes(&mut self, bytes: &[u8]) -> bool {
-        let Ok(player) = VideoFramePlayer::open_bytes(bytes, 960) else {
-            return false;
-        };
-        self.install_video_player(player);
-        true
-    }
 
     pub fn load_video_file(&mut self, path: &Path) -> bool {
         let Ok(player) = VideoFramePlayer::open_file(path, 960) else {

@@ -227,20 +227,6 @@ impl McpHostService {
             .map(|servers| to_installed_servers(&servers))
     }
 
-    pub fn transport_for_server_identifier(
-        &self,
-        server_identifier: &str,
-    ) -> Result<String, String> {
-        let transport = self
-            .backend
-            .list_servers()?
-            .into_iter()
-            .find(|server| server.server_identifier == server_identifier)
-            .map(|server| server.transport)
-            .filter(|transport| !transport.trim().is_empty())
-            .unwrap_or_else(|| "unknown".to_string());
-        Ok(transport)
-    }
 
     pub fn list_plugins(&self) -> Result<Vec<Value>, String> {
         let views = self.backend.list_catalog(false)?;
@@ -430,19 +416,7 @@ impl McpHostService {
             .map(|servers| to_installed_servers(&servers))
     }
 
-    pub fn sync_plugin_skills(&self) -> Result<Vec<Value>, String> {
-        self.plugin_skills
-            .as_ref()
-            .map(|skills| skills.sync("desktop"))
-            .unwrap_or_else(|| Ok(Vec::new()))
-    }
 
-    pub fn plugin_sync_status(&self) -> Value {
-        self.plugin_skills
-            .as_ref()
-            .map(|skills| skills.status())
-            .unwrap_or_else(|| json!({"authBlocked":[]}))
-    }
 
     pub fn list_box_servers(&self, ids: &[String]) -> Result<Vec<BoxServerStatus>, String> {
         let servers = self.backend.list_box_servers(ids, true)?;
@@ -450,34 +424,6 @@ impl McpHostService {
         Ok(servers)
     }
 
-    pub fn run_status_followup(&self, server_id: &str) -> Result<(), String> {
-        let should_run = {
-            let state = self.state.lock().expect("mcp service state poisoned");
-            !state.disposed && state.status_followups.contains(server_id)
-        };
-        if !should_run {
-            return Ok(());
-        }
-        let result = self
-            .backend
-            .list_box_servers(&[server_id.to_string()], false);
-        let listeners = {
-            let mut state = self.state.lock().expect("mcp service state poisoned");
-            state.status_followups.remove(server_id);
-            if state.disposed {
-                Vec::new()
-            } else {
-                state.server_listeners.values().cloned().collect::<Vec<_>>()
-            }
-        };
-        let servers = result?;
-        if let Some(updated) = servers.first().cloned() {
-            for listener in listeners {
-                listener(vec![updated.clone()]);
-            }
-        }
-        Ok(())
-    }
 
     fn schedule_status_followups(&self, servers: &[BoxServerStatus]) {
         let mut state = self.state.lock().expect("mcp service state poisoned");
@@ -493,59 +439,9 @@ impl McpHostService {
         }
     }
 
-    pub fn subscribe_to_auth_completion(&self, listener: AuthListener) -> Box<dyn FnOnce() + Send> {
-        let id = {
-            let mut state = self.state.lock().expect("mcp service state poisoned");
-            let id = state.next_listener_id;
-            state.next_listener_id += 1;
-            state.auth_listeners.insert(id, listener);
-            id
-        };
-        let listener_id = Arc::new(Mutex::new(Some(id)));
-        let service_state = Arc::clone(&self.state);
-        Box::new(move || {
-            if let Some(id) = listener_id
-                .lock()
-                .expect("unsubscribe state poisoned")
-                .take()
-            {
-                service_state
-                    .lock()
-                    .expect("mcp service state poisoned")
-                    .auth_listeners
-                    .remove(&id);
-            }
-        })
-    }
 
-    pub fn emit_auth_completion(&self, event: Value) {
-        let listeners = {
-            let state = self.state.lock().expect("mcp service state poisoned");
-            if state.disposed {
-                return;
-            }
-            state.auth_listeners.values().cloned().collect::<Vec<_>>()
-        };
-        for listener in listeners {
-            listener(event.clone());
-        }
-    }
 
-    pub fn subscribe_to_servers_updated(&self, listener: ServersListener) -> u64 {
-        let mut state = self.state.lock().expect("mcp service state poisoned");
-        let id = state.next_listener_id;
-        state.next_listener_id += 1;
-        state.server_listeners.insert(id, listener);
-        id
-    }
 
-    pub fn unsubscribe_servers_updated(&self, id: u64) {
-        self.state
-            .lock()
-            .expect("mcp service state poisoned")
-            .server_listeners
-            .remove(&id);
-    }
 
     pub fn note_auth_completed_elsewhere(&self, server_id: &str, account_key: &str) {
         self.backend

@@ -89,14 +89,6 @@ impl DeveloperSigningKeyStore {
         })
     }
 
-    /// Opens a store trying OS Keyring first and falling back to an explicit `0600` directory.
-    pub fn with_fallback_keys_dir(keys_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            os_keyring: OsKeyringProvider::new(),
-            use_os_keyring: true,
-            fallback_keys_dir: Some(keys_dir.into()),
-        }
-    }
 
     /// Opens a store strictly using an explicit `0600` owner-only keyfile directory (no host keyring call).
     pub fn with_isolated_keyfile_dir(keys_dir: impl Into<PathBuf>) -> Self {

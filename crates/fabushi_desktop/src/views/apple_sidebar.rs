@@ -632,16 +632,6 @@ impl AppleAppSidebar {
         }
     }
 
-    pub fn set_usage_ring_metric(&mut self, metric: UsageRingMetric) {
-        self.usage_ring_metric = metric.clone();
-        if metric.windows.is_empty() && metric.primary_ratio.is_none() && metric.unavailable {
-            self.usage_ring_metrics.clear();
-        } else if self.usage_ring_metrics.is_empty() {
-            self.usage_ring_metrics.push(metric);
-        } else {
-            self.usage_ring_metrics[0] = metric;
-        }
-    }
 
     pub fn set_usage_ring_metrics(&mut self, metrics: Vec<UsageRingMetric>) {
         if let Some(first) = metrics.first() {
@@ -865,9 +855,6 @@ impl AppleAppSidebar {
         self.creations_drawer_open = open;
     }
 
-    pub fn set_creation_kind_filter(&mut self, filter: Option<CreationKind>) {
-        self.active_creation_kind_filter = filter;
-    }
 
     pub fn set_badges(
         &mut self,
@@ -923,13 +910,6 @@ impl AppleAppSidebar {
         cx.notify();
     }
 
-    pub fn toggle_creations_drawer(&mut self, cx: &mut Context<Self>) {
-        self.creations_drawer_open = !self.creations_drawer_open;
-        cx.emit(AppleSidebarEvent::ToggleCreationsDrawer(
-            self.creations_drawer_open,
-        ));
-        cx.notify();
-    }
 }
 
 impl AppleAppSidebar {

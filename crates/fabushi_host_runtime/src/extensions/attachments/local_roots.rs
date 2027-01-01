@@ -139,15 +139,6 @@ pub fn filter_shared_media_local_roots(
     filtered
 }
 
-/// Default local media roots with shared isolation parents removed.
-pub fn get_session_safe_default_media_local_roots(
-    state_dir: &Path,
-    config_dir: &Path,
-    session_workspace_dir: Option<&Path>,
-) -> Vec<PathBuf> {
-    let defaults = get_default_media_local_roots(state_dir, config_dir);
-    filter_shared_media_local_roots(&defaults, state_dir, session_workspace_dir)
-}
 
 /// Adds exact agent/session workspaces without exposing shared agent or sandbox roots.
 pub fn get_agent_scoped_media_local_roots(

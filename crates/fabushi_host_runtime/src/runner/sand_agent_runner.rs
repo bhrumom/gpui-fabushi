@@ -50,31 +50,11 @@ impl SandAgentRunner {
         }
     }
 
-    pub fn with_generated_agent_runtime(
-        mut self,
-        runtime: Arc<Mutex<SubagentRuntime>>,
-    ) -> Self {
-        self.generated_agent_runtime = Some(runtime);
-        self
-    }
 
     pub fn generated_agent_runtime(&self) -> Option<Arc<Mutex<SubagentRuntime>>> {
         self.generated_agent_runtime.as_ref().map(Arc::clone)
     }
 
-    pub fn with_runtime_services(
-        mut self,
-        observation: Option<TurnObservationHandle>,
-        cloud_agent_watches: Option<Arc<RunnerCloudAgentWatches>>,
-        background_shell_watches: Option<Arc<RunnerBackgroundShellWatches>>,
-        computer_use: Option<Arc<Mutex<ComputerUseCoordination>>>,
-    ) -> Self {
-        self.observation = observation;
-        self.cloud_agent_watches = cloud_agent_watches;
-        self.background_shell_watches = background_shell_watches;
-        self.computer_use = computer_use;
-        self
-    }
 
     pub fn list_async_tasks(&self) -> Result<Vec<AsyncTask>, String> {
         let Some(observation) = self.observation.as_ref() else {
@@ -86,32 +66,8 @@ impl SandAgentRunner {
             .map(|observation| observation.list_async_tasks())
     }
 
-    pub fn get_activity_snapshot(&self) -> Result<Vec<String>, String> {
-        let Some(observation) = self.observation.as_ref() else {
-            return Ok(Vec::new());
-        };
-        observation
-            .lock()
-            .map_err(|_| "turn observation lock poisoned".to_string())
-            .map(|observation| observation.recent_activity())
-    }
 
-    pub fn get_observed_tool_call_count(&self) -> Result<u64, String> {
-        let Some(observation) = self.observation.as_ref() else {
-            return Ok(0);
-        };
-        observation
-            .lock()
-            .map_err(|_| "turn observation lock poisoned".to_string())
-            .map(|observation| observation.observed_tool_call_count())
-    }
 
-    pub fn get_pending_cloud_agent_watch_ids(&self, parent_agent_id: &str) -> Vec<String> {
-        self.cloud_agent_watches
-            .as_ref()
-            .map(|watches| watches.pending_cloud_agent_watch_ids(parent_agent_id))
-            .unwrap_or_default()
-    }
 
     pub fn watch_cloud_agent(
         &self,
@@ -155,12 +111,6 @@ impl SandAgentRunner {
             .is_some_and(|watches| watches.has_running_background_shell_work())
     }
 
-    pub fn get_pending_shell_rewatch_ids(&self, parent_agent_id: &str) -> Vec<String> {
-        self.background_shell_watches
-            .as_ref()
-            .map(|watches| watches.pending_shell_rewatch_ids(parent_agent_id))
-            .unwrap_or_default()
-    }
 
     pub fn cancel_background_shell_rewatches(&self, parent_agent_id: &str) -> usize {
         self.background_shell_watches
@@ -169,27 +119,7 @@ impl SandAgentRunner {
             .unwrap_or_default()
     }
 
-    pub fn get_computer_use_usage_snapshot(&self) -> Option<ComputerUseUsageSnapshot> {
-        self.computer_use.as_ref().map(|owner| {
-            owner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .usage_snapshot()
-        })
-    }
 
-    pub fn get_computer_use_audit_action_counts(&self) -> HashMap<String, u64> {
-        self.computer_use
-            .as_ref()
-            .map(|owner| {
-                owner
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .audit_action_counts()
-                    .clone()
-            })
-            .unwrap_or_default()
-    }
 
     pub fn request_quiesce_for_upgrade(&self) {
         self.owner.request_quiesce_for_upgrade();
@@ -220,29 +150,6 @@ impl SandAgentRunner {
         )
     }
 
-    pub fn begin_generated_subagent(
-        &self,
-        parent_agent_id: &str,
-        box_id: &str,
-        subagent_agent_id: &str,
-        subagent_type: &str,
-        tool_call_id: &str,
-        prompt: &str,
-        lineage: Option<SubagentLineage>,
-        now_ms: u64,
-    ) -> Result<Option<PendingWake>, String> {
-        self.begin_generated_subagent_with_lifecycle(
-            parent_agent_id,
-            box_id,
-            subagent_agent_id,
-            subagent_type,
-            tool_call_id,
-            prompt,
-            lineage,
-            "",
-            now_ms,
-        )
-    }
 
     pub fn begin_generated_subagent_with_lifecycle(
         &self,
@@ -280,22 +187,6 @@ impl SandAgentRunner {
         ))
     }
 
-    pub fn settle_generated_subagent(
-        &self,
-        subagent_agent_id: &str,
-        outcome: RunOutcome,
-        now_ms: u64,
-    ) -> Result<SettleResult, String> {
-        let Some(runtime) = self.generated_agent_runtime.as_ref() else {
-            return Ok(SettleResult::default());
-        };
-        runtime
-            .lock()
-            .map_err(|_| "generated Agent runtime lock poisoned".to_string())
-            .map(|mut runtime| {
-                runtime.settle_background_subagent_turn(subagent_agent_id, outcome, now_ms)
-            })
-    }
 
     pub fn list_subagents(&self) -> Result<Vec<(String, SubagentRecord)>, String> {
         let Some(runtime) = self.generated_agent_runtime.as_ref() else {

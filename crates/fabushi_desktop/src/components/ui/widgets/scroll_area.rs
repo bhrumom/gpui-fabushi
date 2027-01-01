@@ -42,9 +42,6 @@ impl ScrollArea {
         self.clamp_scroll();
     }
 
-    pub fn scroll_to_top(&mut self) {
-        self.scroll_top = 0.0;
-    }
 
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_top = self.max_scroll();

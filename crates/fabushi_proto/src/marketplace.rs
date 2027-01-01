@@ -439,10 +439,3 @@ pub struct ConnectorOAuthAttemptStatusResponse {
     pub local_access_token: Option<String>,
 }
 
-/// Summary of a connected GitHub repository shown in the OpenBot GitHub connector detail panel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubRepoSummaryDto {
-    pub full_name: String,
-    pub private: bool,
-}

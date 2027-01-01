@@ -360,11 +360,6 @@ impl FrameHistory {
         self.entries.push_back(entry);
     }
 
-    pub fn mark_verified(&mut self, now_ms: u64) {
-        if let Some(last) = self.entries.back_mut() {
-            last.verified_t_ms = last.verified_t_ms.max(now_ms);
-        }
-    }
 
     pub fn latest(&self) -> Option<&FrameHistoryEntry> {
         self.entries.back()

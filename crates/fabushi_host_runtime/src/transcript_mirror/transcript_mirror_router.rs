@@ -330,10 +330,4 @@ where
             })
     }
 
-    pub fn legacy_pending_count(&self) -> usize {
-        self.legacy_pending
-            .lock()
-            .map(|pending| pending.len())
-            .unwrap_or_default()
-    }
 }

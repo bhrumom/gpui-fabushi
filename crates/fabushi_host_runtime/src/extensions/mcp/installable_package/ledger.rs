@@ -490,13 +490,6 @@ pub fn cached_native_account(
     }
 }
 
-pub fn clear_cached_native_account(db: &Connection) -> Result<(), InstallError> {
-    db.execute(
-        "DELETE FROM host_miniapp_native_account WHERE singleton=1",
-        [],
-    )?;
-    Ok(())
-}
 
 pub fn set_quarantined(
     db: &Connection,

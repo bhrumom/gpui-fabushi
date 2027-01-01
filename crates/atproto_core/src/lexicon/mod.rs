@@ -188,7 +188,3 @@ pub(crate) fn validate_blob(
     Ok(())
 }
 
-/// Helper to validate `CidV1` string-or-link usage inside lexicon types (re-exported for convenience).
-pub fn is_valid_cid_str(s: &str) -> bool {
-    s.parse::<CidV1>().is_ok()
-}

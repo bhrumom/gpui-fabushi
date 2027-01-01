@@ -344,10 +344,6 @@ impl WebRtcCallEngine {
         self.peer_transport = Some(Arc::new(Mutex::new(transport)));
     }
 
-    pub fn with_peer_transport(mut self, transport: WebRtcPeerTransport) -> Self {
-        self.attach_peer_transport(transport);
-        self
-    }
 
     pub fn start_outgoing(&mut self, call_id: i64, local_user: UserId, remote_user: UserId, is_video: bool) {
         self.instance.start_outgoing_call(call_id, remote_user.raw(), is_video);

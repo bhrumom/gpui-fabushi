@@ -143,10 +143,6 @@ impl TextInputController {
         (committed, self.ime_preedit.clone())
     }
 
-    pub fn selected_utf16_range(&self, committed: &str) -> Option<Range<usize>> {
-        let total_utf16 = utf16_len(committed) + self.ime_preedit.as_deref().map_or(0, utf16_len);
-        Some(total_utf16..total_utf16)
-    }
 
     pub fn marked_utf16_range(&self, committed: &str) -> Option<Range<usize>> {
         let preedit = self.ime_preedit.as_deref().filter(|p| !p.is_empty())?;

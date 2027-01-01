@@ -25,8 +25,6 @@ pub const MAX_SCENE_TAGS: usize = 8;
 pub const MAX_SCENE_TAG_CHARS: usize = 32;
 /// Maximum tech stack entries per scene.
 pub const MAX_SCENE_TECH_STACK: usize = 8;
-/// Maximum raw HTML bundle payload size in bytes (2 MiB).
-pub const MAX_SCENE_HTML_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum comment body length.
 pub const MAX_SCENE_COMMENT_CHARS: usize = 500;
 /// Default scene aspect ratio (`4:5`).

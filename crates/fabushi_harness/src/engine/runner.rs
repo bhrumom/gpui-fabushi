@@ -187,10 +187,6 @@ impl FabushiAgentEngine {
         self.with_session(session_id, |ctx| ctx.fence.start_turn(signals))
     }
 
-    /// Stops an active turn and invalidates all outstanding tickets for `session_id`.
-    pub fn stop_session_turn(&self, session_id: &str, now_ms: u64) -> bool {
-        self.with_session(session_id, |ctx| ctx.fence.request_stop(now_ms))
-    }
 
     /// Returns the authoritative [`SessionRunState`] for `session_id` without mutating state.
     pub fn session_state(&self, session_id: &str) -> SessionRunState {

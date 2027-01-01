@@ -270,18 +270,6 @@ impl StorySiblingMediaState {
     }
 }
 
-/// Derived projection cache key for participant header (avatar + display name) in story
-/// sibling previews. Invalidates whenever participant identity, display name, avatar,
-/// available width, or device pixel ratio changes.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StorySiblingHeaderCacheKey {
-    pub owner_id: ActorId,
-    pub display_name: String,
-    pub avatar_url: Option<String>,
-    pub available_width_px: u32,
-    pub device_pixel_ratio_milli: u32,
-}
 
 /// Formats a video share-at-time offset in seconds as `M:SS` or `H:MM:SS`
 /// (`FormatShareAtTime` in `media_stories_share.h`).

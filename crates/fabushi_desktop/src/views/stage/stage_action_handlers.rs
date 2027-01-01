@@ -1375,9 +1375,6 @@ impl ConversationStage {
         }
     }
 
-    pub fn is_reaction_overlay_visible(&self, msg_id: u64) -> bool {
-        self.reaction_overlay_mode(msg_id).is_some()
-    }
 
     pub fn handle_bubble_action(&mut self, action: BubbleUiAction, cx: &mut Context<Self>) {
         let hover_leave_candidate = match &action {

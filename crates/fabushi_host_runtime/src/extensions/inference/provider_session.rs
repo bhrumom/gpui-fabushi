@@ -115,26 +115,6 @@ impl From<CodexDirectUsage> for ProviderTokenUsage {
     }
 }
 
-pub fn merge_provider_token_usage(
-    current: Option<ProviderTokenUsage>,
-    next: ProviderTokenUsage,
-) -> ProviderTokenUsage {
-    match current {
-        None => next,
-        Some(current) => ProviderTokenUsage {
-            input_tokens: current.input_tokens.saturating_add(next.input_tokens),
-            output_tokens: current.output_tokens.saturating_add(next.output_tokens),
-            cache_read_tokens: current.cache_read_tokens.saturating_add(next.cache_read_tokens),
-            cache_write_tokens: current.cache_write_tokens.saturating_add(next.cache_write_tokens),
-            reasoning_tokens: match (current.reasoning_tokens, next.reasoning_tokens) {
-                (None, None) => None,
-                (left, right) => Some(
-                    left.unwrap_or_default().saturating_add(right.unwrap_or_default()),
-                ),
-            },
-        },
-    }
-}
 
 pub fn provider_token_usage_from_openrouter_event(
     event: &Value,
@@ -453,18 +433,6 @@ fn toml_string_setting(config: &str, key: &str) -> Option<String> {
     })
 }
 
-pub fn configured_routed_provider(settings_path: &Path) -> Option<RoutedProvider> {
-    let value: Value =
-        serde_json::from_str(&fs::read_to_string(settings_path).ok()?).ok()?;
-    [
-        value.get("inferenceProvider"),
-        value.get("inference_provider"),
-        value.get("router").and_then(|router| router.get("provider")),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|value| value.as_str().and_then(RoutedProvider::parse))
-}
 
 fn required_token(
     tokens: Option<&Map<String, Value>>,
@@ -749,30 +717,6 @@ where
     Ok(())
 }
 
-pub fn decode_sse_stream<R, F>(
-    reader: R,
-    mut on_event: F,
-) -> Result<(), ProviderSessionError>
-where
-    R: Read,
-    F: FnMut(Value) -> Result<(), ProviderSessionError>,
-{
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    let mut data = Vec::<String>::new();
-
-    loop {
-        line.clear();
-        let count = reader
-            .read_line(&mut line)
-            .map_err(|error| ProviderSessionError::Transport(error.to_string()))?;
-        if count == 0 {
-            break;
-        }
-        push_sse_line(&line, &mut data, &mut on_event)?;
-    }
-    flush_sse_data(&mut data, &mut on_event)
-}
 
 async fn decode_async_sse_stream<F>(
     mut response: AsyncResponse,
@@ -1171,29 +1115,6 @@ fn responses_input_for_turn(
     Ok(input)
 }
 
-pub fn run_codex_provider_text(
-    messages: &[ProviderMessage],
-    tools: &[RoutedToolDefinition],
-    execute_tool: &mut dyn FnMut(
-        &RoutedToolDefinition,
-        Value,
-        &str,
-    ) -> Result<Value, ProviderSessionError>,
-    on_text_delta: &mut dyn FnMut(&str, &str),
-    should_cancel: &dyn Fn() -> bool,
-) -> Result<String, ProviderSessionError> {
-    let mut ignore_checkpoint =
-        |_checkpoint: &CodexDirectCheckpoint| Ok(());
-    run_codex_provider_text_with_lifecycle(
-        messages,
-        tools,
-        execute_tool,
-        on_text_delta,
-        should_cancel,
-        None,
-        &mut ignore_checkpoint,
-    )
-}
 
 pub fn run_codex_provider_text_with_lifecycle(
     messages: &[ProviderMessage],
@@ -1350,40 +1271,6 @@ fn run_codex_provider_text_with_lifecycle_reporting_usage_with_max_steps_and_rep
     Ok(result.text)
 }
 
-
-fn run_fabushi_provider_text_with_lifecycle_reporting_usage_with_max_steps(
-    messages: &[ProviderMessage],
-    tools: &[RoutedToolDefinition],
-    execute_tool: &mut dyn FnMut(
-        &RoutedToolDefinition,
-        Value,
-        &str,
-    ) -> Result<Value, ProviderSessionError>,
-    on_text_delta: &mut dyn FnMut(&str, &str),
-    should_cancel: &dyn Fn() -> bool,
-    resume_from: Option<&CodexDirectCheckpoint>,
-    on_checkpoint: &mut dyn FnMut(
-        &CodexDirectCheckpoint,
-    ) -> Result<(), ProviderSessionError>,
-    on_usage: &mut dyn FnMut(ProviderTokenUsage),
-    max_steps: usize,
-    tool_step_reminder: Option<&ProviderToolStepReminderHook>,
-) -> Result<String, ProviderSessionError> {
-    run_fabushi_provider_text_with_lifecycle_reporting_usage_with_max_steps_and_replay(
-        messages,
-        None,
-        tools,
-        execute_tool,
-        on_text_delta,
-        should_cancel,
-        resume_from,
-        on_checkpoint,
-        on_usage,
-        max_steps,
-        tool_step_reminder,
-    )
-}
-
 fn run_fabushi_provider_text_with_lifecycle_reporting_usage_with_max_steps_and_replay(
     messages: &[ProviderMessage],
     typed_replay: Option<&[TypedReplayEntry]>,
@@ -1468,21 +1355,6 @@ pub struct RoutedProviderOptions<'a> {
     pub should_cancel: &'a dyn Fn() -> bool,
 }
 
-pub fn run_routed_provider_text(
-    provider: RoutedProvider,
-    messages: &[ProviderMessage],
-    options: &mut RoutedProviderOptions<'_>,
-) -> Result<String, ProviderSessionError> {
-    let mut ignore_checkpoint =
-        |_checkpoint: &RoutedProviderCheckpoint| Ok(());
-    run_routed_provider_text_with_lifecycle(
-        provider,
-        messages,
-        options,
-        None,
-        &mut ignore_checkpoint,
-    )
-}
 
 pub fn run_routed_provider_text_with_lifecycle(
     provider: RoutedProvider,
@@ -1890,37 +1762,6 @@ impl OpenRouterTransport for OpenRouterHttpTransport {
     }
 }
 
-pub fn run_openrouter_with_transport(
-    transport: &mut dyn OpenRouterTransport,
-    model: &str,
-    messages: &[ProviderMessage],
-    tools: &[RoutedToolDefinition],
-    execute_tool: &mut dyn FnMut(
-        &RoutedToolDefinition,
-        Value,
-        &str,
-    ) -> Result<Value, ProviderSessionError>,
-    on_text_delta: &mut dyn FnMut(&str, &str),
-    should_cancel: &dyn Fn() -> bool,
-    resume_from: Option<&OpenRouterCheckpoint>,
-    on_checkpoint: &mut dyn FnMut(
-        &OpenRouterCheckpoint,
-    ) -> Result<(), ProviderSessionError>,
-) -> Result<String, ProviderSessionError> {
-    let mut ignore_usage = |_usage: ProviderTokenUsage| {};
-    run_openrouter_with_transport_reporting_usage(
-        transport,
-        model,
-        messages,
-        tools,
-        execute_tool,
-        on_text_delta,
-        should_cancel,
-        resume_from,
-        on_checkpoint,
-        &mut ignore_usage,
-    )
-}
 
 pub fn run_openrouter_with_transport_reporting_usage(
     transport: &mut dyn OpenRouterTransport,
@@ -2291,20 +2132,6 @@ pub fn run_openrouter_with_transport_reporting_usage_and_partials_with_initial_c
     Err(ProviderSessionError::Protocol(format!(
         "OpenRouter exceeded Fabushi's {max_steps}-step tool limit."
     )))
-}
-
-fn run_openrouter_provider_text(
-    messages: &[ProviderMessage],
-    options: &mut RoutedProviderOptions<'_>,
-) -> Result<String, ProviderSessionError> {
-    let mut ignore_checkpoint =
-        |_checkpoint: &OpenRouterCheckpoint| Ok(());
-    run_openrouter_provider_text_with_lifecycle(
-        messages,
-        options,
-        None,
-        &mut ignore_checkpoint,
-    )
 }
 
 fn run_openrouter_provider_text_with_lifecycle(

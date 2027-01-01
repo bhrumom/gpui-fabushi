@@ -184,25 +184,4 @@ impl ClientSideToolV2Producer {
 static PRODUCTION_CLIENT_SIDE_TOOL_V2_PRODUCER: OnceLock<Mutex<ClientSideToolV2Producer>> =
     OnceLock::new();
 
-pub fn publish_production_client_side_tool_v2(
-    agent_id: &str,
-    produced: ClientSideToolV2ProducedValue,
-) -> Option<ClientSideToolV2TransportEvent> {
-    let producer = PRODUCTION_CLIENT_SIDE_TOOL_V2_PRODUCER
-        .get_or_init(|| Mutex::new(ClientSideToolV2Producer::new()));
-    producer
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .publish(agent_id, produced)
-}
 
-pub fn reset_production_client_side_tool_v2(
-    agent_id: &str,
-) -> Option<ClientSideToolV2TransportEvent> {
-    let producer = PRODUCTION_CLIENT_SIDE_TOOL_V2_PRODUCER
-        .get_or_init(|| Mutex::new(ClientSideToolV2Producer::new()));
-    producer
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .reset(agent_id)
-}

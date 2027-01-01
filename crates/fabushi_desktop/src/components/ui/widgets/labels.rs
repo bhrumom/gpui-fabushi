@@ -42,20 +42,12 @@ impl FlatLabel {
         self
     }
 
-    pub fn with_bold(mut self, bold: bool) -> Self {
-        self.is_bold = bold;
-        self
-    }
 
     pub fn with_color(mut self, color: u32) -> Self {
         self.text_color = color;
         self
     }
 
-    pub fn with_selectable(mut self, selectable: bool) -> Self {
-        self.is_selectable = selectable;
-        self
-    }
 
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.text = text.into();

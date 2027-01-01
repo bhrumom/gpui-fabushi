@@ -245,41 +245,7 @@ where
     ping_box_transport_classified(ctx, &transport, create_control_client, timeout_ms)
 }
 
-pub fn ping_box_transport<Ctx, Transport, Client, Factory>(
-    ctx: &Ctx,
-    transport: &Transport,
-    create_control_client: Factory,
-    timeout_ms: u64,
-) -> bool
-where
-    Client: BoxPingControlClient<Ctx>,
-    Factory: FnOnce(&Transport) -> Client,
-{
-    ping_box_transport_classified(ctx, transport, create_control_client, timeout_ms).outcome == "ok"
-}
 
-pub fn ping_box<Ctx, Transport, Client, TransportFactory, ClientFactory>(
-    ctx: &Ctx,
-    endpoint: &BoxEndpoint,
-    create_transport: TransportFactory,
-    create_control_client: ClientFactory,
-    timeout_ms: u64,
-) -> bool
-where
-    Client: BoxPingControlClient<Ctx>,
-    TransportFactory: FnOnce(BoxTransportOptions) -> Transport,
-    ClientFactory: FnOnce(&Transport) -> Client,
-{
-    ping_box_classified(
-        ctx,
-        endpoint,
-        create_transport,
-        create_control_client,
-        timeout_ms,
-    )
-    .outcome
-        == "ok"
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxRemoteExecControlMessage {
@@ -393,9 +359,6 @@ impl<Client> BoxRemoteExecManager<Client> {
         Ok(output)
     }
 
-    pub fn into_client(self) -> Client {
-        self.client
-    }
 }
 
 pub fn create_box_remote_resource_accessor_from_transport<
@@ -416,27 +379,3 @@ where
     create_resource_accessor(BoxRemoteExecManager::new(create_exec_client(transport)))
 }
 
-pub fn create_box_remote_resource_accessor<
-    Transport,
-    Client,
-    Accessor,
-    TransportFactory,
-    CreateClient,
-    CreateAccessor,
->(
-    endpoint: &BoxEndpoint,
-    create_transport: TransportFactory,
-    create_exec_client: CreateClient,
-    create_resource_accessor: CreateAccessor,
-) -> Accessor
-where
-    TransportFactory: FnOnce(BoxTransportOptions) -> Transport,
-    CreateClient: FnOnce(Transport) -> Client,
-    CreateAccessor: FnOnce(BoxRemoteExecManager<Client>) -> Accessor,
-{
-    create_box_remote_resource_accessor_from_transport(
-        create_box_transport(endpoint, create_transport),
-        create_exec_client,
-        create_resource_accessor,
-    )
-}

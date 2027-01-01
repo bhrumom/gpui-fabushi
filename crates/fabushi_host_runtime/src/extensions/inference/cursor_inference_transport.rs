@@ -573,34 +573,7 @@ fn encode_cursor_conversation_request(
     Ok(encode_connect_envelope(&payload))
 }
 
-pub fn encode_cursor_inference_request(
-    messages: &[ProviderMessage],
-    tools: &[RoutedToolDefinition],
-) -> Result<Vec<u8>, ProviderSessionError> {
-    let conversation = messages
-        .iter()
-        .map(provider_message_to_checkpoint)
-        .collect::<Vec<_>>();
-    let selection = sand_default_model_selection();
-    let model = RequestedModel {
-        model_id: selection.model_id,
-        max_mode: Some(selection.max_mode),
-        parameters: selection.parameters,
-    };
-    encode_cursor_conversation_request(&conversation, tools, &model, None, None)
-}
 
-pub fn encode_cursor_inference_request_with_model(
-    messages: &[ProviderMessage],
-    tools: &[RoutedToolDefinition],
-    model: &RequestedModel,
-) -> Result<Vec<u8>, ProviderSessionError> {
-    let conversation = messages
-        .iter()
-        .map(provider_message_to_checkpoint)
-        .collect::<Vec<_>>();
-    encode_cursor_conversation_request(&conversation, tools, model, None, None)
-}
 
 pub trait CursorInferenceStreamTransport {
     fn stream_conversation(
@@ -807,27 +780,6 @@ fn cursor_tool_call_key(
     format!("ordinal:{ordinal}")
 }
 
-pub fn run_cursor_with_transport_reporting_usage(
-    transport: &dyn CursorInferenceStreamTransport,
-    messages: &[ProviderMessage],
-    tools: &[RoutedToolDefinition],
-    execute_tool: &mut dyn FnMut(
-        &RoutedToolDefinition,
-        Value,
-        &str,
-    ) -> Result<Value, ProviderSessionError>,
-    on_text_delta: &mut dyn FnMut(&str, &str),
-    should_cancel: &dyn Fn() -> bool,
-    resume_from: Option<&CursorCheckpoint>,
-    on_checkpoint: &mut dyn FnMut(&CursorCheckpoint) -> Result<(), ProviderSessionError>,
-    on_usage: &mut dyn FnMut(ProviderTokenUsage),
-) -> Result<String, ProviderSessionError> {
-    let mut ignore_partial = |_partial: ProviderPartialToolCall| Ok(());
-    run_cursor_with_transport_reporting_usage_and_partials(
-        transport, messages, tools, execute_tool, on_text_delta, should_cancel,
-        resume_from, on_checkpoint, on_usage, &mut ignore_partial,
-    )
-}
 
 pub fn run_cursor_with_transport_reporting_usage_and_partials(
     transport: &dyn CursorInferenceStreamTransport,
@@ -1104,80 +1056,4 @@ pub fn run_cursor_with_transport_reporting_usage_and_partials_with_initial_conve
     )))
 }
 
-pub fn cursor_tool_result_message(
-    tool_call_id: impl Into<String>,
-    tool_name: impl Into<String>,
-    result: &Value,
-    is_error: bool,
-) -> Vec<u8> {
-    let message = InferenceCoreMessage {
-        role: 3,
-        content: Some(inference_core_message::Content::ToolContent(
-            InferenceToolResultContent {
-                parts: vec![InferenceToolResultPart {
-                    tool_call_id: tool_call_id.into(),
-                    tool_name: tool_name.into(),
-                    result: Some(json_to_proto(result)),
-                    is_error,
-                }],
-            },
-        )),
-        tool_calls: Vec::new(),
-    };
-    message.encode_to_vec()
-}
 
-#[doc(hidden)]
-pub fn encode_test_response(event: CursorInferenceEvent) -> Vec<u8> {
-    use inference_stream_response::Response;
-
-    let response = match event {
-        CursorInferenceEvent::ModelCallIdentity(_) => {
-            panic!("model-call identity is transport metadata, not a provider frame")
-        }
-        CursorInferenceEvent::TextDelta(text) => InferenceStreamResponse {
-            response: Some(Response::TextPart(InferenceTextStreamPart {
-                text,
-                is_final: false,
-            })),
-        },
-        CursorInferenceEvent::ThinkingDelta { text, signature } => InferenceStreamResponse {
-            response: Some(Response::ThinkingPart(InferenceThinkingStreamPart {
-                text,
-                signature,
-                is_final: false,
-            })),
-        },
-        CursorInferenceEvent::ToolCall {
-            tool_call_id,
-            tool_name,
-            args,
-            complete,
-            tool_index,
-        } => InferenceStreamResponse {
-            response: Some(Response::ToolCallPart(InferenceToolCallStreamPart {
-                tool_call_id,
-                tool_name,
-                args,
-                is_complete: complete,
-                tool_index,
-            })),
-        },
-        CursorInferenceEvent::Usage(usage) => InferenceStreamResponse {
-            response: Some(Response::ExtendedUsage(InferenceExtendedUsageInfo {
-                input_tokens: i32::try_from(usage.input_tokens).unwrap_or(i32::MAX),
-                output_tokens: i32::try_from(usage.output_tokens).unwrap_or(i32::MAX),
-                cache_read_tokens: i32::try_from(usage.cache_read_tokens).unwrap_or(i32::MAX),
-                cache_write_tokens: i32::try_from(usage.cache_write_tokens).unwrap_or(i32::MAX),
-                max_tokens: 0,
-            })),
-        },
-        CursorInferenceEvent::Finished => InferenceStreamResponse {
-            response: Some(Response::TextPart(InferenceTextStreamPart {
-                text: String::new(),
-                is_final: true,
-            })),
-        },
-    };
-    encode_connect_envelope(&response.encode_to_vec())
-}

@@ -162,30 +162,3 @@ pub fn plan_accepted_send_echoes(
     }
 }
 
-pub fn emit_accepted_send_echoes(
-    events: &SandHostEventBus,
-    roster: &ProductionRosterEmit,
-    active_agent_id: Option<&str>,
-    agent_id: &str,
-    direct_addressed_acceptance: bool,
-    context: &PersistedSendContext,
-) -> Result<AcceptedSendEchoPlan, String> {
-    let plan = plan_accepted_send_echoes(
-        agent_id,
-        active_agent_id == Some(agent_id),
-        direct_addressed_acceptance,
-        context,
-    );
-    for event in &plan.events {
-        events.publish(event.clone());
-    }
-    if plan.needs_roster_refresh {
-        roster.emit_agent_update(agent_id)?;
-    }
-    if plan.has_offscreen_entries {
-        eprintln!(
-            "[sand] send raced a chat switch away from {agent_id}: entries persisted to the addressed store off screen"
-        );
-    }
-    Ok(plan)
-}

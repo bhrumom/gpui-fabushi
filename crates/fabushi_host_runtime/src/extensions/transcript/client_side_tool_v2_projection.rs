@@ -64,16 +64,6 @@ impl ProjectedClientSideToolV2 {
         }
     }
 
-    pub fn into_produced_value(self) -> ClientSideToolV2ProducedValue {
-        match self {
-            Self::Call { tool_call_id, protobuf_bytes, .. } => {
-                ClientSideToolV2ProducedValue::call(tool_call_id, protobuf_bytes)
-            }
-            Self::Result { tool_call_id, protobuf_bytes, .. } => {
-                ClientSideToolV2ProducedValue::result(tool_call_id, protobuf_bytes)
-            }
-        }
-    }
 }
 
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/generated/client_side_tool_v2_schema.rs"));
@@ -997,42 +987,4 @@ pub fn project_routed_tool_partial_raw(
     override_call_raw_args(projected, raw_arguments)
 }
 
-pub fn project_basic_tool_call(
-    phase: ToolProjectionPhase,
-    call_id: &str,
-    name: &str,
-    raw_args: &str,
-    model_call_id: &str,
-    result: Option<Result<&str, &str>>,
-) -> Option<ProjectedClientSideToolV2> {
-    if call_id.is_empty() || name.is_empty() {
-        return None;
-    }
-    let args = serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| Value::Object(Map::new()));
-    match phase {
-        ToolProjectionPhase::Started | ToolProjectionPhase::Partial => call_message(
-            0,
-            call_id,
-            name,
-            args,
-            model_call_id,
-            phase == ToolProjectionPhase::Partial,
-            None,
-        ),
-        ToolProjectionPhase::Completed => match result? {
-            Ok(output) => {
-                let mut projected = result_message(0, call_id, name, None, Some(output.to_string()))?;
-                if let ProjectedClientSideToolV2::Result { error, output: stored, .. } = &mut projected {
-                    *stored = output.to_string();
-                    *error = None;
-                }
-                Some(projected)
-            }
-            Err(error) => result_message(0, call_id, name, None, Some(error.to_string())),
-        },
-    }
-}
 
-pub fn projection_error(error: &ProviderSessionError) -> String {
-    error.to_string()
-}

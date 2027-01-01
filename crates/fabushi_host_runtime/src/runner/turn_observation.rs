@@ -193,13 +193,7 @@ impl TurnObservation {
         Arc::new(Mutex::new(Self::new(conversation_id, event_sink)))
     }
 
-    pub fn set_tool_call_telemetry_handler(&mut self, sink: ToolCallTelemetrySink) {
-        self.tool_call_telemetry_sink = Some(sink);
-    }
 
-    pub fn set_client_side_tool_v2_handler(&mut self, sink: ClientSideToolV2ProjectionSink) {
-        self.client_side_tool_v2_sink = Some(sink);
-    }
 
     fn emit_client_side_tool_v2(&self, projected: ProjectedClientSideToolV2) {
         if let Some(sink) = self.client_side_tool_v2_sink.as_ref() {
@@ -230,13 +224,7 @@ impl TurnObservation {
         }
     }
 
-    pub fn set_async_tasks_provider(&mut self, provider: AsyncTasksProvider) {
-        self.async_tasks_provider = Some(provider);
-    }
 
-    pub fn set_async_tasks_event_handler(&mut self, handler: TurnObservationEventSink) {
-        self.async_tasks_sink = Some(handler);
-    }
 
     pub fn list_async_tasks(&self) -> Vec<AsyncTask> {
         let mut tasks = self
@@ -488,53 +476,6 @@ impl TurnObservation {
         )
     }
 
-    pub fn observe_send_dispatch(
-        &mut self,
-        host_receipt_perf_ms: f64,
-        dispatch_perf_ms: f64,
-        enter_epoch_ms: Option<f64>,
-        dispatch_epoch_ms: f64,
-        is_fork: bool,
-        model_id: &str,
-    ) {
-        self.first_output_dispatch_started = Some(Instant::now());
-        self.first_output_model_id =
-            (!model_id.trim().is_empty()).then(|| model_id.to_string());
-        self.first_output_is_fork = is_fork;
-        let host_dispatch_ms = (dispatch_perf_ms - host_receipt_perf_ms)
-            .max(0.0)
-            .round() as u64;
-        let mut event = json!({
-            "type": "send-dispatch",
-            "agentId": self.conversation_id,
-            "hostDispatchMs": host_dispatch_ms,
-            "isFork": is_fork,
-            "modelId": model_id,
-        });
-        if let Some(enter) = enter_epoch_ms.filter(|value| value.is_finite()) {
-            let raw = dispatch_epoch_ms - enter;
-            match sanitize_cross_clock_duration_ms(
-                raw,
-                SEND_DISPATCH_MAX_PLAUSIBLE_MS as f64,
-            ) {
-                SanitizedCrossClockDuration::Millis(ms) => {
-                    event["dispatchMs"] = json!(ms);
-                    event["skew"] = Value::Bool(false);
-                }
-                SanitizedCrossClockDuration::Skew(reason) => {
-                    event["skew"] = Value::Bool(true);
-                    event["skewReason"] =
-                        Value::String(format!("{reason:?}"));
-                    event["skewBucket"] =
-                        Value::String(bucket_clock_skew_delta_ms(raw).into());
-                }
-            }
-        }
-        if let Some(sink) = self.send_dispatch_sink.as_ref() {
-            sink(event.clone());
-        }
-        self.emit(event);
-    }
 
     pub fn report_turn_retry(&self, event: Value) {
         self.emit(json!({
@@ -544,17 +485,8 @@ impl TurnObservation {
         }));
     }
 
-    pub fn set_turn_await_handler(&mut self, handler: TurnObservationEventSink) {
-        self.turn_await_sink = Some(handler);
-    }
 
-    pub fn set_first_token_handler(&mut self, handler: TurnObservationEventSink) {
-        self.first_token_sink = Some(handler);
-    }
 
-    pub fn set_send_dispatch_handler(&mut self, handler: TurnObservationEventSink) {
-        self.send_dispatch_sink = Some(handler);
-    }
 
     pub fn observe_communicate_tool_call(
         &self,
@@ -632,31 +564,6 @@ impl TurnObservation {
         }));
     }
 
-    pub fn flush_pending_awaits_on_unwind(
-        &mut self,
-        interrupted: bool,
-    ) {
-        let outcome = if interrupted { "aborted" } else { "clean_stop" };
-        let pending = self.pending_awaits.drain().collect::<Vec<_>>();
-        for (_, item) in pending {
-            let observation = json!({
-                "awaitIndex": item.index,
-                "blockUntilMs": item.block_until_ms,
-                "outcome": outcome,
-            });
-            if let Some(sink) = self.turn_await_sink.as_ref() {
-                sink(observation.clone());
-            }
-            self.emit(json!({
-                "type": "turn-await",
-                "agentId": self.conversation_id,
-                "awaitIndex": item.index,
-                "blockUntilMs": item.block_until_ms,
-                "outcome": outcome,
-            }));
-        }
-        self.await_observation_count = 0;
-    }
 
     pub fn snapshot(&self, at_ms: u64) -> TurnObservationSnapshot {
         TurnObservationSnapshot {
@@ -914,9 +821,6 @@ fn dual_surface_tool_surface(tool_name: &str) -> Option<&'static str> {
     }
 }
 
-pub fn mcp_tool_call_outline_name() -> &'static str {
-    MCP_TOOL_CALL_OUTLINE_NAME
-}
 
 fn now_ms() -> u64 {
     SystemTime::now()

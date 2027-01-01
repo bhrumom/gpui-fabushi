@@ -77,22 +77,8 @@ static CONTRACT_REGISTRY: LazyLock<Mutex<HashMap<String, Arc<dyn ChannelMediaCon
 static INITIALIZATION_FAILURES: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub fn register_channel_contract<T: ChannelMediaContractApi + 'static>(channel_id: &str, contract: T) {
-    let mut reg = CONTRACT_REGISTRY.lock().unwrap();
-    reg.insert(channel_id.to_ascii_lowercase(), Arc::new(contract));
-}
 
-pub fn register_channel_initialization_failure(channel_id: &str, error_message: &str) {
-    let mut failures = INITIALIZATION_FAILURES.lock().unwrap();
-    failures.insert(channel_id.to_ascii_lowercase(), error_message.to_string());
-}
 
-pub fn clear_channel_contract_registry() {
-    let mut reg = CONTRACT_REGISTRY.lock().unwrap();
-    reg.clear();
-    let mut failures = INITIALIZATION_FAILURES.lock().unwrap();
-    failures.clear();
-}
 
 fn find_bundled_contract_file(bundled_dir: &Path, channel_id: &str) -> Option<PathBuf> {
     let channel_dir = bundled_dir.join(channel_id);
@@ -172,78 +158,4 @@ pub fn resolve_channel_inbound_attachment_roots_for_channel(
     Ok(None)
 }
 
-/// Resolves remote staging roots for inbound channel attachments.
-pub fn resolve_channel_remote_inbound_attachment_roots(
-    cfg: &ChannelInboundRootsConfig,
-    installed_manifests: &[ChannelPluginManifest],
-    ctx: &ChannelMsgContext,
-) -> Result<Option<Vec<String>>, String> {
-    let channel_id = ctx.surface.as_deref().or(ctx.provider.as_deref());
-    let channel = match channel_id {
-        Some(c) if !c.trim().is_empty() => c.trim().to_ascii_lowercase(),
-        _ => return Ok(None),
-    };
 
-    if let Some(err) = INITIALIZATION_FAILURES.lock().unwrap().get(&channel) {
-        return Err(err.clone());
-    }
-
-    if let Some(ref bundled_dir) = cfg.bundled_plugins_dir {
-        if let Some(contract_file) = find_bundled_contract_file(bundled_dir, &channel) {
-            if let Ok(content) = std::fs::read_to_string(&contract_file) {
-                if content.contains("throw new Error(") {
-                    let msg = content
-                        .split("throw new Error(")
-                        .nth(1)
-                        .and_then(|s| s.split(')').next())
-                        .map(|s| s.trim_matches(|c| c == '"' || c == '\''))
-                        .unwrap_or("Channel contract initialization failure");
-                    return Err(msg.to_string());
-                }
-            }
-        }
-    }
-
-    // 2. Check policy gates for installed/registered plugins
-    if !cfg.plugins.enabled {
-        return Ok(None);
-    }
-    if cfg.plugins.deny.iter().any(|d| d.eq_ignore_ascii_case(&channel)) {
-        return Ok(None);
-    }
-
-    if let Some(contract) = CONTRACT_REGISTRY.lock().unwrap().get(&channel) {
-        if let Some(roots) = contract.resolve_remote_inbound_attachment_roots(ctx.account_id.as_deref()) {
-            return Ok(Some(roots));
-        }
-    }
-
-    for manifest in installed_manifests {
-        if manifest.origin == "global"
-            && manifest.trusted_official_install
-            && manifest.channels.iter().any(|c| c.eq_ignore_ascii_case(&channel))
-        {
-            if let Some(contract) = CONTRACT_REGISTRY.lock().unwrap().get(&manifest.id.to_ascii_lowercase()) {
-                if let Some(roots) = contract.resolve_remote_inbound_attachment_roots(ctx.account_id.as_deref()) {
-                    return Ok(Some(roots));
-                }
-            }
-        }
-    }
-
-    Ok(None)
-}
-
-/// Resolves local inbound attachment roots from a message context.
-pub fn resolve_channel_inbound_attachment_roots(
-    cfg: &ChannelInboundRootsConfig,
-    installed_manifests: &[ChannelPluginManifest],
-    ctx: &ChannelMsgContext,
-) -> Result<Option<Vec<String>>, String> {
-    resolve_channel_inbound_attachment_roots_for_channel(
-        cfg,
-        installed_manifests,
-        ctx.surface.as_deref().or(ctx.provider.as_deref()),
-        ctx.account_id.as_deref(),
-    )
-}

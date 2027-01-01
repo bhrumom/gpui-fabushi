@@ -135,9 +135,6 @@ impl GlobalAudioPlayerBar {
         self.playback_error = Some(error.into());
     }
 
-    pub fn clear_playback_error(&mut self) {
-        self.playback_error = None;
-    }
 
     pub fn sync_progress(&mut self, position_ms: i64, duration_ms: i64, is_playing: bool) {
         if !self.speed.is_finite() || self.speed <= 0.0 {
@@ -207,15 +204,6 @@ impl GlobalAudioPlayerBar {
         }
     }
 
-    pub fn emit_jump_to_source(&mut self) -> Option<AudioPlayerBarAction> {
-        let track = self.current_track()?;
-        let act = AudioPlayerBarAction::JumpToSource {
-            chat_id: track.chat_id,
-            msg_id: track.msg_id,
-        };
-        self.pending_action = Some(act.clone());
-        Some(act)
-    }
 
     pub fn take_action(&mut self) -> Option<AudioPlayerBarAction> {
         self.pending_action.take()

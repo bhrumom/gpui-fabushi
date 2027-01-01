@@ -11,11 +11,7 @@ use super::secrets_service::{
     BoxSecretsLog, BoxSecretsSetError, BoxSecretsStatus,
 };
 
-pub const SECRETS_DEPENDENCIES: &[HostExtensionId] = &[HostExtensionId::ForeverBox];
 
-pub fn secrets_extension_id() -> HostExtensionId {
-    HostExtensionId::Secrets
-}
 
 pub struct HostSecretsExtension {
     service: BoxSecretsApplier,
@@ -75,55 +71,4 @@ fn decode_secrets(args: &Value) -> Result<BTreeMap<String, String>, SecretsGatew
     Ok(decoded)
 }
 
-/// Frozen Grok Host gateway surface for the Secrets extension.
-///
-/// The service remains Host-owned and this boundary only decodes/encodes the
-/// public command contract. Unknown methods are deliberately not claimed so
-/// the wider Host gateway can continue normal dispatch.
-pub fn dispatch_secrets_gateway_call(
-    extension: &HostSecretsExtension,
-    method: &str,
-    args: &Value,
-) -> Option<Result<Value, SecretsGatewayError>> {
-    match method {
-        "setBoxSecrets" => {
-            let secrets = match decode_secrets(args) {
-                Ok(secrets) => secrets,
-                Err(error) => return Some(Err(error)),
-            };
-            Some(
-                extension
-                    .set_secrets(secrets)
-                    .map(status_json)
-                    .map_err(|error| match error {
-                        BoxSecretsSetError::Validation(message) => {
-                            SecretsGatewayError::BadRequest(message)
-                        }
-                        BoxSecretsSetError::Io(error) => {
-                            SecretsGatewayError::Internal(error.to_string())
-                        }
-                    }),
-            )
-        }
-        "getBoxSecretsStatus" => Some(Ok(status_json(extension.get_status()))),
-        _ => None,
-    }
-}
 
-pub fn start_secrets_extension(
-    box_service: Arc<ForeverBoxService>,
-    log: BoxSecretsLog,
-) -> HostSecretsExtension {
-    let apply_box = Arc::clone(&box_service);
-    let mut options = BoxSecretsApplierOptions::new(Arc::new(move |update| {
-        apply_box
-            .apply_environment(update)
-            .map_err(|error| BoxSecretsApplyError::Retryable(error.to_string()))
-    }));
-    options.log = log;
-    let service = BoxSecretsApplier::new(options);
-    if let Err(error) = service.apply_persisted() {
-        eprintln!("box secrets: failed to load persisted secrets: {error}");
-    }
-    HostSecretsExtension::new(service)
-}

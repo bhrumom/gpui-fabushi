@@ -168,13 +168,6 @@ pub fn utf16_to_byte_range(text: &str, offset_utf16: usize, length_utf16: usize)
     Some((s, e))
 }
 
-pub fn byte_to_utf16_offset(text: &str, byte_idx: usize) -> usize {
-    let mut safe = byte_idx.min(text.len());
-    while safe > 0 && !text.is_char_boundary(safe) {
-        safe -= 1;
-    }
-    text[..safe].encode_utf16().count()
-}
 
 pub fn parse_rich_blocks(text: &str, explicit: &[RichEntity]) -> Vec<RichBlock> {
     if !explicit.is_empty() {
@@ -1129,47 +1122,6 @@ pub fn proto_entity_to_rich(e: &fabushi_proto::message::MessageEntity) -> RichEn
     }
 }
 
-/// Converts a desktop `RichEntity` back to a wire/protocol `MessageEntity`.
-pub fn rich_entity_to_proto(e: &RichEntity) -> fabushi_proto::message::MessageEntity {
-    use fabushi_proto::message::{MessageEntity, MessageEntityType as P};
-    let entity_type = match &e.kind {
-        EntityKind::Bold => P::Bold,
-        EntityKind::Italic => P::Italic,
-        EntityKind::Underline => P::Underline,
-        EntityKind::Strikethrough => P::Strikethrough,
-        EntityKind::Spoiler => P::Spoiler,
-        EntityKind::Code => P::Code,
-        EntityKind::Pre { language } => P::Pre {
-            language: (!language.is_empty()).then(|| language.clone()),
-        },
-        EntityKind::Url => P::Url,
-        EntityKind::TextUrl { url } => P::TextUrl { url: url.clone() },
-        EntityKind::Mention => P::Mention,
-        EntityKind::MentionName { user_id } => P::MentionName {
-            user_id: *user_id as i64,
-        },
-        EntityKind::Hashtag => P::Hashtag,
-        EntityKind::BotCommand => P::BotCommand,
-        EntityKind::Cashtag => P::Cashtag,
-        EntityKind::CustomEmoji { document_id } => P::CustomEmoji {
-            document_id: *document_id,
-        },
-        EntityKind::Blockquote { collapsed } => P::Blockquote {
-            collapsed: *collapsed,
-        },
-        EntityKind::Email => P::Email,
-        EntityKind::Phone => P::Phone,
-        EntityKind::BankCard => P::BankCard,
-        EntityKind::FormattedDate { timestamp, format } => P::FormattedDate {
-            timestamp: *timestamp,
-            format: format.clone(),
-        },
-        EntityKind::DiffInsert => P::DiffInsert,
-        EntityKind::DiffDelete => P::DiffDelete,
-        EntityKind::DiffReplace => P::DiffReplace,
-    };
-    MessageEntity::new(e.offset_utf16 as u32, e.length_utf16 as u32, entity_type)
-}
 
 fn push_entity_if_nonempty(
     out_entities: &mut Vec<fabushi_proto::message::MessageEntity>,

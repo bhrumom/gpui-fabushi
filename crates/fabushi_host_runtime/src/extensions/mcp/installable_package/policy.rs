@@ -815,25 +815,9 @@ pub fn descriptor_app_id(value: &Value) -> Option<&str> {
     }
 }
 
-pub fn descriptor_version(value: &Value) -> Option<&str> {
-    string_at(value, &["release", "version"])
-}
 
-pub fn descriptor_display_name(value: &Value) -> Option<&str> {
-    string_at(value, &["displayName"])
-}
 
-pub fn descriptor_publisher(value: &Value) -> Option<&str> {
-    string_at(value, &["publisher", "id"])
-}
 
-pub fn descriptor_identity(value: &Value) -> Option<(&str, &str, &str)> {
-    Some((
-        string_at(value, &["identity", "kind"])?,
-        string_at(value, &["identity", "namespace"])?,
-        string_at(value, &["identity", "name"])?,
-    ))
-}
 
 pub fn descriptor_supports_desktop(value: &Value) -> bool {
     value_at(value, &["release", "platforms"])
@@ -872,10 +856,6 @@ pub fn overlay_trust(
     overlay_cached_trust(proof_snapshot, Some(trust_envelope_json))
 }
 
-pub fn proof_descriptor(raw: &str) -> Result<Value, ProofError> {
-    let proof: InstallProofEnvelope = parse_unique(raw)?;
-    Ok(proof.descriptor)
-}
 
 pub fn trust_feed_not_rolled_back(
     newer: &VerifiedTrustFeed,
@@ -896,25 +876,6 @@ pub fn trust_feed_not_rolled_back(
     ensure_revocations_retained(&previous.payload, &newer.signed_payload)
 }
 
-pub fn ensure_trust_not_rolled_back(
-    proof_snapshot: &str,
-    latest_trust: Option<&str>,
-) -> Result<(), ProofError> {
-    let Some(latest_trust) = latest_trust else {
-        return Ok(());
-    };
-    let proof: InstallProofEnvelope = parse_unique(proof_snapshot)?;
-    let latest: TrustEnvelope = parse_unique(latest_trust)?;
-    if proof.trust.trust_epoch < latest.trust_epoch
-        || (proof.trust.trust_epoch == latest.trust_epoch
-            && (proof.trust.issued_at_ms < latest.issued_at_ms
-                || (proof.trust.issued_at_ms == latest.issued_at_ms
-                    && proof.trust.payload != latest.payload)))
-    {
-        return Err(ProofError::TrustRollback);
-    }
-    ensure_revocations_retained(&latest.payload, &proof.trust.payload)
-}
 
 fn ensure_revocations_retained(
     previous_payload: &str,

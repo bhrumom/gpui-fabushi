@@ -2121,29 +2121,6 @@ pub fn collect_nonempty_profile_dirs(
     out
 }
 
-/// Seals `plaintext` using `key` and uploads it to `/api/v1/user-vault/items/{category}/{item_key}`.
-/// Keeps the AEAD AAD `revision` strictly aligned with the server-assigned `revision`.
-pub async fn seal_and_put_vault_item(
-    client: &fabushi_client::TelegramClient,
-    key: &UnlockedUserVaultKey,
-    user_id: u64,
-    category: UserVaultCategory,
-    item_key: &str,
-    plaintext: &[u8],
-    known_latest_rev: &mut i64,
-) -> Result<i64, String> {
-    seal_and_put_vault_item_with_session(
-        client,
-        None,
-        key,
-        user_id,
-        category,
-        item_key,
-        plaintext,
-        known_latest_rev,
-    )
-    .await
-}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn seal_and_put_vault_item_pinned(
@@ -2224,52 +2201,7 @@ pub(crate) async fn seal_and_put_vault_item_with_session(
     ))
 }
 
-/// Pulls encrypted items since `since_revision`, decrypts locally, and applies passwords,
-/// browser cookie storage directories, and AI OAuth bundles without server-side secrets.
-pub async fn pull_and_apply_user_vault_items(
-    client: &fabushi_client::TelegramClient,
-    key: &UnlockedUserVaultKey,
-    user_id: u64,
-    vault: &CredentialVault,
-    profiles_root: &Path,
-    since_revision: i64,
-) -> Result<VaultPullReport, String> {
-    pull_and_apply_user_vault_items_with_context(
-        client,
-        None,
-        key,
-        user_id,
-        vault,
-        profiles_root,
-        since_revision,
-        None,
-    )
-    .await
-}
 
-#[allow(clippy::too_many_arguments)]
-pub async fn pull_and_apply_user_vault_items_pinned(
-    client: &fabushi_client::TelegramClient,
-    token: &str,
-    expected_epoch: u64,
-    key: &UnlockedUserVaultKey,
-    user_id: u64,
-    vault: &CredentialVault,
-    profiles_root: &Path,
-    since_revision: i64,
-) -> Result<VaultPullReport, String> {
-    pull_and_apply_user_vault_items_with_context(
-        client,
-        Some((token, expected_epoch)),
-        key,
-        user_id,
-        vault,
-        profiles_root,
-        since_revision,
-        None,
-    )
-    .await
-}
 
 /// Pulls encrypted vault items and applies both legacy vault records and full Chrome-style
 /// browser sync domains when `browser_ctx` is provided.
@@ -2473,31 +2405,6 @@ pub async fn pull_and_apply_user_vault_items_with_context(
     Ok(report)
 }
 
-/// Exports all local passwords, built-in browser profile dirs, and optional AI OAuth bundle,
-/// sealing and pushing each item client-side to the encrypted user vault API.
-pub async fn push_all_local_vault_items(
-    client: &fabushi_client::TelegramClient,
-    key: &UnlockedUserVaultKey,
-    user_id: u64,
-    vault: &CredentialVault,
-    profiles_root: &Path,
-    ai_bundle: Option<&AiOauthVaultBundle>,
-    known_latest_rev: &mut i64,
-) -> Result<VaultPushReport, String> {
-    push_all_local_vault_items_with_context(
-        client,
-        None,
-        key,
-        user_id,
-        vault,
-        profiles_root,
-        ai_bundle,
-        known_latest_rev,
-        None,
-        None,
-    )
-    .await
-}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn push_all_local_vault_items_pinned(
@@ -5468,12 +5375,6 @@ impl AppShell {
         ))
     }
 
-    /// Returns the currently attached [`super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioBridge`], if any.
-    pub fn active_miniapp_studio_bridge(
-        &self,
-    ) -> Option<Arc<super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioBridge>> {
-        self.bot_browser.miniapp_studio_bridge.clone()
-    }
 
     /// Resolves the active pending human AI-review quota confirmation prompt (if any), recording
     /// value-bound `ApproveOnce` in `ApprovalLedger` when `approved == true`.
@@ -7742,11 +7643,6 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Bootstraps per-user `CredentialVault`, `BotBrowserOrchestrator`, local `FabushiBotHost`,
-    /// local AI OAuth hydration, and Keychain-backed E2EE cloud sync on session hydration.
-    pub fn bootstrap_local_bot_browser_and_vault(&mut self, cx: &mut Context<Self>) {
-        self.bootstrap_local_bot_browser_and_vault_with_auth(None, cx);
-    }
 
     /// Zero-friction vault & custody bootstrap wired with optional in-memory `PendingAuthVaultBootstrap`.
     /// Silently initializes/unlocks Split-Key V2 or Keychain-Only vaults, upgrades legacy V1 auth,
@@ -18742,26 +18638,6 @@ impl AppShell {
         }
     }
 
-    /// Handles a structured `HermesEvent::BrowserTakeoverRequired` (or converged legacy card):
-    /// updates timeline takeover card with structured `TakeoverReason`, highlights top bar in
-    /// `BrowserWorkspace` / `SideBrowserPaneState`, and auto-slides right-side browser panel.
-    pub fn handle_browser_structured_takeover_requested(
-        &mut self,
-        chat_id_opt: Option<u64>,
-        subagent_session_id: Option<String>,
-        browser_session_id: String,
-        reason: bot_browser::TakeoverReason,
-        cx: &mut Context<Self>,
-    ) {
-        self.handle_browser_structured_takeover_requested_in_thread(
-            chat_id_opt,
-            None,
-            subagent_session_id,
-            browser_session_id,
-            reason,
-            cx,
-        );
-    }
 
     /// Thread-aware handler for `HermesEvent::BrowserTakeoverRequired` (or converged legacy card).
     pub fn handle_browser_structured_takeover_requested_in_thread(
@@ -20157,24 +20033,7 @@ impl AppShell {
         cx.notify();
     }
 
-    pub fn set_browser_backend_for_test(
-        &mut self,
-        backend: Arc<dyn BrowserSessionBackend>,
-        cx: &mut Context<Self>,
-    ) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.set_cdp_backend(backend, wcx);
-        });
-        cx.notify();
-    }
 
-    pub fn browser_control_mode(&self, cx: &App) -> BrowserControlMode {
-        self.browser_workspace
-            .as_ref()
-            .map(|bw| bw.read(cx).control_mode())
-            .unwrap_or(BrowserControlMode::Idle)
-    }
 
     pub fn browser_navigate(&mut self, url: &str, cx: &mut Context<Self>) {
         let bw = self.open_browser_workspace(cx);
@@ -20183,77 +20042,13 @@ impl AppShell {
         });
     }
 
-    pub fn browser_user_takeover(&mut self, cx: &mut Context<Self>) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.user_take_over(wcx);
-        });
-    }
 
-    pub fn browser_resume_ai(&mut self, cx: &mut Context<Self>) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.user_resume_ai(wcx);
-        });
-    }
 
-    pub fn browser_cancel_ai(&mut self, cx: &mut Context<Self>) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.user_cancel_ai(wcx);
-        });
-    }
 
-    pub fn browser_distill_last_trace(
-        &mut self,
-        name: &str,
-        description: &str,
-        category: &str,
-        cx: &mut Context<Self>,
-    ) -> Result<AutomationScriptApp, String> {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.distill_last_trace(name, description, category, wcx)
-        })
-    }
 
-    pub fn browser_run_script_app(
-        &mut self,
-        app: AutomationScriptApp,
-        params: BTreeMap<String, String>,
-        cx: &mut Context<Self>,
-    ) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.replay_script_app(app, params, wcx);
-        });
-    }
 
-    pub fn browser_publish_script_app(&mut self, app: AutomationScriptApp, cx: &mut Context<Self>) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.publish_script_app(app, wcx);
-        });
-    }
 
-    pub fn browser_publish_script_app_with_changelog(
-        &mut self,
-        app: AutomationScriptApp,
-        changelog: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.publish_script_app_with_changelog(app, changelog, wcx);
-        });
-    }
 
-    pub fn browser_install_store_app(&mut self, app_id: &str, cx: &mut Context<Self>) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.install_store_app(app_id, wcx);
-        });
-    }
 
     /// Returns (or initializes) the shared-binary, per-account-profile `CefEngineHost`.
     /// The ~150-300 MB CEF 156 engine binary lives once under `<app_root_dir>/global/browser-engine`

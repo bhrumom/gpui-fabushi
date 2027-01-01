@@ -359,39 +359,7 @@ pub fn to_reported_action(args: &ComputerActionArgs) -> Option<ReportedComputerA
     }
 }
 
-pub fn reported_batch_position(sequence: &[ComputerActionArgs]) -> Option<ReportedComputerAction> {
-    let positions = sequence
-        .iter()
-        .filter_map(to_reported_action)
-        .collect::<Vec<_>>();
-    positions
-        .iter()
-        .find(|position| !matches!(position, ReportedComputerAction::Drag { .. }))
-        .cloned()
-        .or_else(|| positions.first().cloned())
-}
 
-pub fn build_computer_action_sequence(
-    args: &ComputerActionArgs,
-    auto_review_mode: Option<SandAutoReviewMode>,
-) -> Result<Vec<ComputerProtocolAction>, SandComputerToolInputError> {
-    validate_computer_action(args, auto_review_mode)?;
-    let mut sequence = vec![args.clone()];
-    sequence.extend(args.then_actions.clone());
-    let mut actions = sequence
-        .iter()
-        .map(to_action)
-        .collect::<Result<Vec<_>, _>>()?;
-    if sequence
-        .last()
-        .is_none_or(|action| action.action != ComputerActionName::Screenshot)
-    {
-        actions.push(to_action(&ComputerActionArgs::simple(
-            ComputerActionName::Screenshot,
-        ))?);
-    }
-    Ok(actions)
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputerUseSuccess {
@@ -436,37 +404,8 @@ pub fn describe_outcome(result: &ComputerUseResult, screenshot: bool) -> String 
     lines.join("\n")
 }
 
-pub fn persist_computer_screenshot<Persist>(
-    result: &mut ComputerUseResult,
-    mut persist: Option<Persist>,
-) -> Result<(), SandComputerToolInputError>
-where
-    Persist: FnMut(&[u8], &str) -> Option<String>,
-{
-    let ComputerUseResult::Success(success) = result else {
-        return Ok(());
-    };
-    let Some(encoded) = success.screenshot.as_deref().filter(|value| !value.is_empty()) else {
-        return Ok(());
-    };
-    let Some(persist) = persist.as_mut() else {
-        return Ok(());
-    };
-    let bytes = STANDARD.decode(encoded).map_err(|error| {
-        SandComputerToolInputError(format!("invalid screenshot base64: {error}"))
-    })?;
-    if let Some(path) = persist(&bytes, "image/webp") {
-        success.screenshot_path = Some(path);
-    }
-    Ok(())
-}
 
 
-pub type ComputerAutoReviewCallback = Arc<
-    dyn Fn(&ComputerActionArgs, &str) -> Result<(), ProviderSessionError> + Send + Sync,
->;
-pub type ComputerPersistImageCallback =
-    Arc<dyn Fn(&[u8], &str) -> Option<String> + Send + Sync>;
 
 pub trait ComputerToolExecutor: Send + Sync {
     fn execute(
@@ -476,38 +415,6 @@ pub trait ComputerToolExecutor: Send + Sync {
     ) -> Result<ComputerUseResult, ProviderSessionError>;
 }
 
-pub fn to_exact_action_value(args: &ComputerActionArgs) -> Value {
-    let mut object = Map::new();
-    object.insert("action".into(), Value::String(args.action.as_str().into()));
-    if let Some(x) = args.x { object.insert("x".into(), Value::from(x)); }
-    if let Some(y) = args.y { object.insert("y".into(), Value::from(y)); }
-    if let Some(x2) = args.x2 { object.insert("x2".into(), Value::from(x2)); }
-    if let Some(y2) = args.y2 { object.insert("y2".into(), Value::from(y2)); }
-    if !args.path.is_empty() {
-        object.insert("path".into(), Value::Array(args.path.iter()
-            .map(|point| json!({"x":point.x,"y":point.y}))
-            .collect()));
-    }
-    if let Some(text) = args.text.as_ref() { object.insert("text".into(), Value::String(text.clone())); }
-    if let Some(key) = args.key.as_ref() { object.insert("key".into(), Value::String(key.clone())); }
-    if let Some(button) = args.button { object.insert("button".into(), Value::String(button.user_name().into())); }
-    if let Some(count) = args.count { object.insert("count".into(), Value::from(count)); }
-    if let Some(direction) = args.direction {
-        let direction = match direction {
-            ScrollDirectionInput::Up => "up",
-            ScrollDirectionInput::Down => "down",
-            ScrollDirectionInput::Left => "left",
-            ScrollDirectionInput::Right => "right",
-        };
-        object.insert("direction".into(), Value::String(direction.into()));
-    }
-    if let Some(amount) = args.amount { object.insert("amount".into(), Value::from(amount)); }
-    if let Some(duration_ms) = args.duration_ms { object.insert("durationMs".into(), Value::from(duration_ms)); }
-    if let Some(snapshot_generation) = args.snapshot_generation {
-        object.insert("snapshotGeneration".into(), Value::from(snapshot_generation));
-    }
-    Value::Object(object)
-}
 
 fn parse_i64(object: &Map<String, Value>, key: &str) -> Result<Option<i64>, ProviderSessionError> {
     match object.get(key) {
@@ -535,11 +442,6 @@ fn parse_action_name(value: &str) -> Result<ComputerActionName, ProviderSessionE
     }
 }
 
-pub fn parse_remote_computer_action(
-    value: &Value,
-) -> Result<ComputerActionArgs, ProviderSessionError> {
-    parse_computer_action(value, true)
-}
 
 fn parse_computer_action(
     value: &Value,

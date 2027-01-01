@@ -203,9 +203,6 @@ impl AuthWizardView {
         self
     }
 
-    pub fn set_app_root_dir(&mut self, dir: impl Into<PathBuf>) {
-        self.app_root_dir = dir.into();
-    }
 
     /// Takes and clears the strictly in-memory post-auth vault bootstrap payload.
     pub fn take_pending_vault_bootstrap(&mut self) -> Option<PendingAuthVaultBootstrap> {

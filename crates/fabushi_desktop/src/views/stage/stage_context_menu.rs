@@ -533,40 +533,6 @@ pub fn render_hover_reaction_overlay<V: 'static>(
     deferred(zone).with_priority(30).into_any_element()
 }
 
-pub fn render_hover_reaction_pill<V: 'static>(
-    msg_id: u64,
-    is_outgoing: bool,
-    palette: &TdesktopThemePalette,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, ContextMenuAction, &mut Context<V>) + Clone + 'static,
-) -> AnyElement {
-    let layout = ReactionOverlayLayout::compute(
-        false,
-        240.0,
-        280.0,
-        600.0,
-        240.0,
-        720.0,
-        is_outgoing,
-        !is_outgoing,
-    );
-    render_hover_reaction_overlay(
-        msg_id,
-        is_outgoing,
-        layout,
-        ReactionOverlayMode::QuickStrip,
-        &[],
-        palette,
-        "en",
-        cx,
-        |_, _, _| {},
-        |_, _, _| {},
-        |_, _| {},
-        move |this, emoji, cx| {
-            on_action(this, ContextMenuAction::React(msg_id, emoji), cx);
-        },
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_message_context_menu<V: 'static>(

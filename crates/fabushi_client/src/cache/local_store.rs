@@ -1899,14 +1899,6 @@ impl LocalStore {
         self.state.read().local_chat_messages.clone()
     }
 
-    pub fn max_local_chat_message_id(&self) -> Option<u64> {
-        self.state
-            .read()
-            .local_chat_messages
-            .values()
-            .flat_map(|v| v.iter().map(|m| m.local_msg_id))
-            .max()
-    }
 
     pub fn delete_local_chat_message(&self, chat_id: u64, local_msg_id: u64) {
         if chat_id == 0 || local_msg_id == 0 {

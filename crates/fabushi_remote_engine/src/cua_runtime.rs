@@ -361,9 +361,6 @@ impl FabushiCuaRuntime {
         *self.pacing.read()
     }
 
-    pub fn set_pacing_config(&self, cfg: InputPacingConfig) {
-        *self.pacing.write() = cfg.clamped();
-    }
 
     pub fn clipboard(&self) -> &Arc<ClipboardSyncEngine> {
         &self.clipboard
@@ -769,13 +766,6 @@ impl FabushiCuaRuntime {
         }
     }
 
-    /// Updates local click-through Agent cursor overlay configuration.
-    pub fn set_cursor_overlay_config(
-        &self,
-        config: NativeCursorOverlayConfigDto,
-    ) -> EngineResult<NativeCursorOverlayConfigDto> {
-        self.cursor_overlay.set_config(config)
-    }
 
     /// Lists all recorded CUA trajectories held in bounded ring memory.
     pub fn list_trajectories(&self) -> Vec<CuaTrajectoryDto> {

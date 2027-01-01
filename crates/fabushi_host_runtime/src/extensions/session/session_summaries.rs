@@ -378,6 +378,3 @@ fn non_empty(value: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-pub fn agent_dir_from_db_path(db_path: &Path) -> PathBuf {
-    db_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
-}

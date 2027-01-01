@@ -725,32 +725,7 @@ pub fn shared_lsp_manager() -> Arc<Mutex<LspManager>> {
     Arc::clone(SHARED_LSP_MANAGER.get_or_init(|| Arc::new(Mutex::new(LspManager::new()))))
 }
 
-/// Collects fail-soft LSP diagnostics using the process-wide cached [`LspManager`] and schedules
-/// a demand-driven exact-deadline idle reaper (180s TTL, zero idle wakeups when no servers run).
-pub async fn cached_diagnostics_for_file(
-    workspace_root: &Path,
-    file_path: &Path,
-    content: &str,
-) -> Vec<LspDiagnostic> {
-    let mgr_arc = shared_lsp_manager();
-    let mgr = mgr_arc.lock().await.clone();
-    let diags = mgr
-        .diagnostics_for_file(workspace_root, file_path, content)
-        .await;
-    if mgr.active_client_count().await > 0 {
-        ensure_shared_lsp_reaper(mgr);
-    }
-    diags
-}
 
-/// Gracefully shuts down all language servers cached in [`shared_lsp_manager`].
-pub async fn shutdown_shared_lsp_clients() {
-    if let Some(mgr_arc) = SHARED_LSP_MANAGER.get() {
-        let mgr = mgr_arc.lock().await.clone();
-        mgr.shutdown_all().await;
-        shared_lsp_notify().notify_one();
-    }
-}
 
 fn ensure_shared_lsp_reaper(mgr: LspManager) {
     let notify = shared_lsp_notify();

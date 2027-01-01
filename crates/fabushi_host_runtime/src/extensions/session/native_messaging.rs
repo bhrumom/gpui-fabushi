@@ -412,56 +412,8 @@ impl FabushiNativeMessagingClient {
         ))
     }
 
-    /// Read only the existing private credential owner and produce a bounded
-    /// local claim. The bearer token and raw sessionId remain private here.
-    pub fn credential_claim(&self) -> Result<FabushiNativeCredentialClaim, String> {
-        let credentials = self.read_bound_credentials()?;
-        credential_claim_from(&credentials)
-    }
 
-    /// Confirm the private credential's userId with Fabushi's authenticated
-    /// identity endpoint; never trust a caller-provided account identifier.
-    pub fn verify_account_identity(&self) -> Result<FabushiNativeCredentialClaim, FabushiIdentityVerificationError> {
-        let credentials = read_credentials(&self.credential_path)
-            .map_err(|_| FabushiIdentityVerificationError::Unauthenticated)?;
-        let claim = credential_claim_from(&credentials)
-            .map_err(|_| FabushiIdentityVerificationError::Unauthenticated)?;
-        if !issuer_matches_base(&claim.issuer, &self.base_url) {
-            return Err(FabushiIdentityVerificationError::Rejected);
-        }
-        let response = self.client.get(self.endpoint("/api/auth/user-info")
-                .map_err(|_| FabushiIdentityVerificationError::Rejected)?)
-            .bearer_auth(required_trimmed(&credentials.access_token, "accessToken")
-                .map_err(|_| FabushiIdentityVerificationError::Unauthenticated)?)
-            .header("accept", "application/json")
-            .send()
-            .map_err(|_| FabushiIdentityVerificationError::Network)?;
-        classify_identity_http_status(response.status())?;
-        let mut limited = response.take(1024 * 1024 + 1);
-        let mut bytes = Vec::new();
-        limited.read_to_end(&mut bytes).map_err(|_| FabushiIdentityVerificationError::Network)?;
-        if bytes.len() > 1024 * 1024 { return Err(FabushiIdentityVerificationError::Rejected); }
-        let payload: Value = serde_json::from_slice(&bytes).map_err(|_| FabushiIdentityVerificationError::Rejected)?;
-        let data = payload.get("data").unwrap_or(&payload);
-        let user = data.get("user");
-        let remote_id = [data.get("userId"), data.get("user_id"), data.get("userNo"), data.get("user_no"), data.get("id"),
-            user.and_then(|value| value.get("userId")), user.and_then(|value| value.get("user_id")),
-            user.and_then(|value| value.get("userNo")), user.and_then(|value| value.get("user_no")),
-            user.and_then(|value| value.get("id"))]
-            .into_iter().flatten().find_map(|value| fabushi_identity_text(value).ok());
-        if remote_id.as_deref() != Some(claim.user_id.as_str()) {
-            return Err(FabushiIdentityVerificationError::IdentityMismatch);
-        }
-        Ok(claim)
-    }
 
-    pub fn upload_direct_message_resource(
-        &self,
-        path: &Path,
-        name: &str,
-    ) -> Result<FabushiRemoteHumanAttachment, String> {
-        self.upload_direct_message_resource_bound(path, name, None)
-    }
 
     pub(super) fn upload_direct_message_resource_for_user(
         &self,
@@ -542,13 +494,6 @@ impl FabushiNativeMessagingClient {
             .ok_or_else(|| "Fabushi Human attachment response omitted the persisted resource.".to_string())
     }
 
-    pub fn download_direct_message_resource(
-        &self,
-        resource_id: &str,
-        expected_size: u64,
-    ) -> Result<Vec<u8>, String> {
-        self.download_direct_message_resource_bound(resource_id, expected_size, None)
-    }
 
     pub fn download_direct_message_resource_for_user(
         &self,
@@ -621,20 +566,6 @@ impl FabushiNativeMessagingClient {
         Ok(bytes)
     }
 
-    pub fn send_direct_message(
-        &self,
-        peer_human_id: &str,
-        text: &str,
-        client_request_id: &str,
-        reply_to_message_id: Option<&str>,
-        attachments: &[FabushiRemoteHumanAttachment],
-    ) -> Result<FabushiRemoteHumanMessage, String> {
-        let expected_user_id = self.identity()?.user_id;
-        self.send_direct_message_for_settlement(
-            peer_human_id, text, client_request_id, reply_to_message_id, attachments,
-            &expected_user_id,
-        ).map_err(FabushiHumanSendError::into_message)
-    }
 
     pub(super) fn send_direct_message_for_settlement(
         &self,
@@ -718,27 +649,7 @@ impl FabushiNativeMessagingClient {
             .ok_or_else(|| FabushiHumanSendError::Rejected("Fabushi Human message response omitted the persisted message.".to_string()))
     }
 
-    pub fn set_direct_message_reaction(
-        &self,
-        message_id: &str,
-        emoji: &str,
-        active: bool,
-    ) -> Result<Vec<FabushiRemoteHumanReaction>, String> {
-        self.set_direct_message_reaction_bound(message_id, emoji, active, None)
-            .map_err(FabushiHumanReactionError::into_message)
-    }
 
-    pub fn set_direct_message_reaction_for_user(
-        &self,
-        message_id: &str,
-        emoji: &str,
-        active: bool,
-        expected_user_id: &str,
-    ) -> Result<Vec<FabushiRemoteHumanReaction>, String> {
-        self.set_direct_message_reaction_for_user_classified(
-            message_id, emoji, active, expected_user_id,
-        ).map_err(FabushiHumanReactionError::into_message)
-    }
 
     pub(super) fn set_direct_message_reaction_for_user_classified(
         &self,
@@ -839,9 +750,6 @@ impl FabushiNativeMessagingClient {
         })?)
     }
 
-    pub fn list_friends(&self) -> Result<Vec<FabushiRemoteHumanContact>, String> {
-        self.list_friends_bound(None)
-    }
 
     pub fn list_friends_for_user(
         &self,
@@ -891,26 +799,7 @@ impl FabushiNativeMessagingClient {
         Ok(envelope.data.map(|data| data.friends).unwrap_or_default())
     }
 
-    pub fn list_direct_messages(
-        &self,
-        peer_human_id: &str,
-        before: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<FabushiRemoteHumanMessage>, String> {
-        self.list_direct_messages_window(peer_human_id, before, None, limit, None)
-    }
 
-    pub fn list_direct_messages_after(
-        &self,
-        peer_human_id: &str,
-        after_id: u64,
-        limit: usize,
-    ) -> Result<Vec<FabushiRemoteHumanMessage>, String> {
-        if after_id > 9_007_199_254_740_991 {
-            return Err("Fabushi Human sync afterId is not a safe integer".into());
-        }
-        self.list_direct_messages_window(peer_human_id, None, Some(after_id), limit, None)
-    }
 
     /// Pair queries bind the credential read to the active Human owner.
     pub fn list_direct_messages_after_for_user(

@@ -93,10 +93,6 @@ impl TelegramApp {
         self.window_runtime.apply_viewport_width(width_px);
     }
 
-    /// Computes responsive column widths for NavRail, ChatSidebar, Stage, and ContextInspector.
-    pub fn column_metrics(&self, viewport_width_px: f32, inspector_open: bool, has_active_chat: bool) -> ShellColumnMetrics {
-        compute_shell_column_metrics(viewport_width_px, inspector_open, has_active_chat)
-    }
 
     /// Binds an authenticated user session into the domain and window controllers.
     pub fn bind_authenticated_session(

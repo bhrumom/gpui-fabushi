@@ -9,8 +9,6 @@
 use gpui::*;
 use gpui::prelude::FluentBuilder;
 
-pub const K_OUTLINE_RATIO: f64 = 0.85;
-pub const K_READ_OUTLINE_ALPHA: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GiftType {

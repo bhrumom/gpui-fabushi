@@ -889,47 +889,6 @@ fn build_download_http_client(
         .map_err(|e| format!("Failed to construct download HTTP client: {e}"))
 }
 
-fn is_safe_release_segment(seg: &str, max_len: usize) -> bool {
-    !seg.is_empty()
-        && seg.len() <= max_len
-        && !seg.contains("..")
-        && seg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn extract_github_release_coords<'a>(
-    asset_url: &'a str,
-    base_override: Option<&str>,
-) -> Option<(&'a str, &'a str)> {
-    let raw_prefix = base_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("https://github.com/bhrumom/gpui-fabushi/releases/download/");
-    let trimmed = asset_url.trim();
-    let rest = if let Some(r) = trimmed.strip_prefix(raw_prefix) {
-        r.trim_start_matches('/')
-    } else {
-        return None;
-    };
-    let (tag, filename) = rest.split_once('/')?;
-    if filename.contains('/')
-        || !is_safe_release_segment(tag, 64)
-        || !is_safe_release_segment(filename, 128)
-    {
-        return None;
-    }
-    Some((tag, filename))
-}
-
-fn valid_http_base_url(server_url: Option<&str>) -> Option<String> {
-    let trimmed = server_url.map(str::trim).filter(|s| !s.is_empty())?;
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        Some(trimmed.trim_end_matches('/').to_string())
-    } else {
-        None
-    }
-}
 
 fn resolve_download_candidates(
     info: &AvailableUpdateInfo,

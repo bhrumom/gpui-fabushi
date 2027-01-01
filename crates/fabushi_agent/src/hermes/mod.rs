@@ -361,10 +361,6 @@ impl HermesTurnRequest {
         self
     }
 
-    pub fn with_structured_context_sections(mut self, sections: Vec<String>) -> Self {
-        self.structured_context_sections = sections;
-        self
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -775,13 +771,6 @@ impl MessageQueueManager {
         }
     }
 
-    pub fn clear_active_turn(&self, session_id: &str) {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.active_cancellations.remove(session_id);
-        drop(state);
-        self.cancel_notify.notify_waiters();
-        broadcast_cancel_signal();
-    }
 
     pub fn clear_active_turn_if_same(&self, session_id: &str, cancel: &Arc<AtomicBool>) {
         let removed = {

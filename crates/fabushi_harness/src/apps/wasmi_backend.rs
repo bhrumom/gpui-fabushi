@@ -190,9 +190,6 @@ impl WasmiSandboxBackend {
         }
     }
 
-    pub fn with_cache(cache: Arc<WasmiModuleCache>) -> Self {
-        Self { cache }
-    }
 
     pub fn cache(&self) -> &Arc<WasmiModuleCache> {
         &self.cache

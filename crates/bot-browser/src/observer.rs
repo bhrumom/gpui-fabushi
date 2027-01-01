@@ -990,9 +990,6 @@ pub struct PostActionProbe {
 }
 
 impl PostActionProbe {
-    pub fn has_error_or_warning_event(&self) -> bool {
-        self.events.iter().any(BrowserTransientEvent::is_error_or_warning)
-    }
 }
 
 /// Pre-action baseline captured cheaply before executing a browser action so post-action

@@ -174,14 +174,6 @@ pub fn trigger_schedule(trigger:&Value)->Option<String>{
         (member.get("type").and_then(Value::as_str)==Some("cron")).then(||member.get("schedule").and_then(Value::as_str).map(ToOwned::to_owned)).flatten()
     })
 }
-pub fn trigger_listener_platforms(trigger:&Value)->Vec<String>{
-    let mut out=Vec::new();
-    for member in trigger_members(trigger){
-        let Some(ty)=member.get("type").and_then(Value::as_str) else {continue};
-        if matches!(ty,"github"|"slack")&&!out.iter().any(|v|v==ty){out.push(ty.to_string());}
-    }
-    out
-}
 pub fn trigger_identity(trigger:&Value)->String{
     if trigger.get("type").and_then(Value::as_str)==Some("cron"){
         format!("cron:{}",trigger.get("schedule").and_then(Value::as_str).unwrap_or_default())
@@ -441,17 +433,6 @@ pub fn listener_matches_event(
     }
 }
 
-pub fn trigger_matches_event(
-    trigger: &Value,
-    event: &Value,
-    platform_matched: bool,
-    admit_missing_subject: bool,
-) -> bool {
-    trigger_members(trigger).iter().any(|listener| {
-        listener.get("type").and_then(Value::as_str) != Some("cron")
-            && listener_matches_event(listener, event, platform_matched, admit_missing_subject)
-    })
-}
 
 fn event_line(value: Option<&Value>) -> String {
     value.and_then(Value::as_str).unwrap_or_default()

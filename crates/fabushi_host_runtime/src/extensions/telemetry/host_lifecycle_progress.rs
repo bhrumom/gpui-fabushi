@@ -59,26 +59,6 @@ impl Disposable for ProductionLifecycleWatchdog {
     }
 }
 
-pub fn production_host_lifecycle_watchdog() -> WatchdogArm {
-    Arc::new(|listener| {
-        let (stop_tx, stop_rx) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("sand-host-lifecycle-watchdog".into())
-            .spawn(move || {
-                if matches!(
-                    stop_rx.recv_timeout(Duration::from_millis(HOST_LIFECYCLE_STUCK_MS)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    listener();
-                }
-            })
-            .ok();
-        Box::new(ProductionLifecycleWatchdog {
-            stop: Some(stop_tx),
-            worker,
-        })
-    })
-}
 
 pub type WatchdogArm = Arc<dyn Fn(Box<dyn Fn() + Send + Sync>) -> Box<dyn Disposable> + Send + Sync>;
 pub type ReportFn = Arc<dyn Fn(HostLifecycleReport) + Send + Sync>;

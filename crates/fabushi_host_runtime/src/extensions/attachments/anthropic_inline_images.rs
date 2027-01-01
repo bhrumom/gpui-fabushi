@@ -17,7 +17,6 @@ pub const ANTHROPIC_SUPPORTED_IMAGE_MIMES: &[&str] = &[
 ];
 
 pub const ANTHROPIC_INLINE_IMAGE_DECODE_SAFETY_BYTES: usize = 10 * 1024 * 1024;
-pub const FILE_TYPE_SNIFF_MAX_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]

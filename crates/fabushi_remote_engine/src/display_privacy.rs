@@ -50,47 +50,7 @@ impl DisplayPrivacyManager {
         self.privacy_message.lock().clone()
     }
 
-    pub fn create_virtual_display(
-        &self,
-        width: u32,
-        height: u32,
-        refresh_hz: u32,
-    ) -> EngineResult<DisplayInfoDto> {
-        if !is_headless_test_env() {
-            return Err(RemoteEngineError::Unavailable(
-                "OS virtual display driver (CGVirtualDisplay / IDD) is not active on this host"
-                    .to_string(),
-            ));
-        }
-        let mut list = self.virtual_displays.lock();
-        let id = 1000 + list.len() as u32;
-        let w = width.max(640);
-        let h = height.max(480);
-        let dto = DisplayInfoDto {
-            display_id: id,
-            name: format!("Fabushi Virtual Display {id}"),
-            width: w,
-            height: h,
-            scale_factor_x100: 100,
-            is_primary: false,
-            is_virtual: true,
-            refresh_hz: refresh_hz.max(30),
-            origin_x: (list.len() as i32 + 1) * 1920,
-            origin_y: 0,
-            logical_width: w,
-            logical_height: h,
-            native_display_id: id,
-        };
-        list.push(dto.clone());
-        Ok(dto)
-    }
 
-    pub fn remove_virtual_display(&self, display_id: u32) -> bool {
-        let mut list = self.virtual_displays.lock();
-        let before = list.len();
-        list.retain(|d| d.display_id != display_id);
-        list.len() < before
-    }
 
     pub fn virtual_displays(&self) -> Vec<DisplayInfoDto> {
         self.virtual_displays.lock().clone()

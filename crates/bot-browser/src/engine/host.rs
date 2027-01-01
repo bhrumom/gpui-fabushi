@@ -250,10 +250,6 @@ impl OpenTabOptions {
         self.opener_tab_id = Some(opener_tab_id);
         self
     }
-    pub fn with_from_address(mut self, from_address: bool) -> Self {
-        self.from_address = from_address;
-        self
-    }
 
     pub fn with_agent_driven(mut self, agent_driven: bool) -> Self {
         self.agent_driven = agent_driven;
@@ -304,10 +300,6 @@ impl OpenTabOptions {
         self
     }
 
-    pub fn with_allow_extension_pages(mut self, allow: bool) -> Self {
-        self.allow_extension_pages = allow;
-        self
-    }
 }
 
 impl CefTabState {

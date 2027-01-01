@@ -49,12 +49,6 @@ pub const CHANNEL_STORED_INSTRUCTIONS_MAX_LEN: usize = INPUT_LIMITS.stored_chann
 pub const CHANNEL_MEMBERS_MIN: usize = 1;
 /// Maximum channel members permitted in a single channel (`100`).
 pub const CHANNEL_MEMBERS_MAX: usize = INPUT_LIMITS.agents;
-/// Maximum channel-scoped memories (`32`).
-pub const CHANNEL_MEMORIES_MAX: usize = INPUT_LIMITS.channel_memories;
-/// Maximum UTF-16 length of a single channel memory entry (`500`).
-pub const CHANNEL_MEMORY_TEXT_MAX: usize = INPUT_LIMITS.agent_memory_text;
-/// Maximum linked folders on a channel (`8`).
-pub const CHANNEL_FOLDERS_MAX: usize = CHANNEL_FOLDER_LIMIT;
 /// Members inside `ChannelEditor` stay strictly in insertion order (drag-reorder is unsupported).
 pub const MEMBER_DRAG_REORDER_SUPPORTED: bool = false;
 
@@ -114,16 +108,6 @@ pub struct ChannelEditorAgentOption {
 }
 
 impl ChannelEditorAgentOption {
-    /// Builds a `ChannelAgentBrief` for M2 `render_channel_avatar`.
-    pub fn to_agent_brief(&self) -> ChannelAgentBrief {
-        ChannelAgentBrief {
-            id: self.id.clone(),
-            avatar_seed: self.avatar_seed.clone(),
-            avatar_hue: self.avatar_hue,
-            avatar_color: self.avatar_color.clone(),
-            avatar_url: self.avatar_url.clone(),
-        }
-    }
 }
 
 impl MentionableAgent for ChannelEditorAgentOption {
@@ -238,26 +222,7 @@ impl fmt::Display for ChannelEditorValidationError {
 
 impl std::error::Error for ChannelEditorValidationError {}
 
-/// Compact summary of a scheduled or webhook routine bound to a channel (`ChannelSettingsPane`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChannelRoutineSummary {
-    pub id: String,
-    pub name: String,
-    pub schedule_label: String,
-    pub enabled: bool,
-    pub last_run_status: Option<String>,
-    pub next_run_at: Option<String>,
-}
 
-/// Action triggers exposed in `ChannelSettingsPane` conversation & lifecycle section.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ChannelSettingsDangerAction {
-    StartNewConversation,
-    CompactContext,
-    DeleteHistory,
-    ArchiveChannel,
-    RestoreChannel,
-}
 
 /// Editable channel draft & member/lead/picture state shared between `ChannelCreateDialog` and `ChannelSettingsPane`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,9 +333,6 @@ impl ChannelEditorState {
         self.validation_error = None;
     }
 
-    pub fn set_member_search_query(&mut self, query: impl Into<String>) {
-        self.member_search_query = query.into();
-    }
 
     /// Filters and ranks candidate agents via NFD diacritic-folded `rank_agent_mentions`.
     pub fn filtered_agents(
@@ -442,17 +404,6 @@ impl ChannelEditorState {
         }
     }
 
-    /// Promotes an existing member to `lead_agent_id` (gold `Crown` button).
-    pub fn promote_lead(&mut self, agent_id: &str) -> Result<(), ChannelEditorValidationError> {
-        if !self.is_member(agent_id) {
-            return Err(ChannelEditorValidationError::LeadNotMember(
-                agent_id.to_string(),
-            ));
-        }
-        self.lead_agent_id = Some(agent_id.to_string());
-        self.validation_error = None;
-        Ok(())
-    }
 
     /// Explicitly rejects member drag-reorder (`MEMBER_DRAG_REORDER_SUPPORTED == false`).
     pub fn attempt_member_drag_reorder(
@@ -475,17 +426,6 @@ impl ChannelEditorState {
         self.picture_editor.select_hue(hue)
     }
 
-    /// Applies an uploaded image URL and clears any selected icon tile (mutually exclusive).
-    pub fn set_uploaded_image_url(&mut self, url: impl Into<String>) {
-        let trimmed = url.into().trim().to_string();
-        if trimmed.is_empty() {
-            self.picture_editor.image_url = None;
-        } else {
-            self.picture_editor.icon = None;
-            self.picture_editor.image_url = Some(trimmed);
-            self.image_failed = false;
-        }
-    }
 
     /// Normalizes and attaches an uploaded image (`<= 10 MiB` -> `512px <= 512 KiB` WebP), clearing icon.
     pub fn upload_image_bytes(
@@ -504,15 +444,7 @@ impl ChannelEditorState {
         self.image_failed = true;
     }
 
-    /// Resets both uploaded image and icon tile so the channel reverts to its member face cluster.
-    pub fn reset_picture(&mut self) {
-        self.picture_editor.reset();
-        self.image_failed = false;
-    }
 
-    pub fn toggle_picture_popover(&mut self) {
-        self.picture_editor.open = !self.picture_editor.open;
-    }
 
     pub fn resolved_icon(&self) -> Option<(ChannelIconName, AvatarHue)> {
         if self.picture_editor.has_image() && !self.image_failed {

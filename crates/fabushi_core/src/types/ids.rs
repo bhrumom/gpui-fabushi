@@ -240,9 +240,6 @@ impl PeerId {
         }
     }
 
-    pub fn to_raw_u64(&self) -> u64 {
-        self.to_raw()
-    }
 
     pub fn from_raw(raw: u64) -> Self {
         let shift = ((raw >> 48) & 0xFF) as u8;
@@ -255,9 +252,6 @@ impl PeerId {
         }
     }
 
-    pub fn from_raw_u64(raw: u64) -> Self {
-        Self::from_raw(raw)
-    }
 
     pub fn is_user(&self) -> bool {
         matches!(self, PeerId::User(_))

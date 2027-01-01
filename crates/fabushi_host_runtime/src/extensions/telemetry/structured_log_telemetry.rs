@@ -208,20 +208,6 @@ impl ProductionStructuredLogTransport {
         )
     }
 
-    pub fn start_with_policy(
-        backend: Arc<dyn StructuredLogBackend>,
-        hold_for_identity: bool,
-        flush_interval: Duration,
-        identity_hold_backstop: Duration,
-    ) -> Arc<Self> {
-        Self::start_with_policy_and_tick(
-            backend,
-            hold_for_identity,
-            flush_interval,
-            identity_hold_backstop,
-            None,
-        )
-    }
 
     pub fn start_with_policy_and_tick(
         backend: Arc<dyn StructuredLogBackend>,

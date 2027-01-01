@@ -28,16 +28,5 @@ impl IvLayoutCache {
         self.is_valid = false;
     }
 
-    pub fn insert_block_geometry(&mut self, block_index: usize, geom: BlockGeometry) {
-        let bottom = geom.y + geom.height;
-        if bottom > self.total_document_height {
-            self.total_document_height = bottom;
-        }
-        self.cached_geometries.insert(block_index, geom);
-        self.is_valid = true;
-    }
 
-    pub fn get_block_geometry(&self, block_index: usize) -> Option<&BlockGeometry> {
-        self.cached_geometries.get(&block_index)
-    }
 }

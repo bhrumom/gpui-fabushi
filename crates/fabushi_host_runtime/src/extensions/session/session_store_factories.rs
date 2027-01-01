@@ -61,7 +61,6 @@ impl NoSessionMemory {
     }
 }
 
-pub const NO_SESSION_MEMORY: NoSessionMemory = NoSessionMemory;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowStoreLocations {
@@ -73,13 +72,7 @@ fn agent_dir_for_db_path(db_path: &Path) -> &Path {
     db_path.parent().unwrap_or_else(|| Path::new(""))
 }
 
-pub fn automation_store_location_for_db_path(db_path: &Path) -> PathBuf {
-    agent_dir_for_db_path(db_path).join(AUTOMATIONS_DIRNAME)
-}
 
-pub fn automation_store_for_db_path(db_path: &Path) -> FileAutomationStore {
-    automation_store_for_db_path_with_time_zone_resolver(db_path, std::sync::Arc::new(|| None))
-}
 
 pub fn automation_store_for_db_path_with_time_zone_resolver(
     db_path: &Path,
@@ -104,9 +97,6 @@ pub fn workflow_store_locations_for_db_path(db_path: &Path) -> WorkflowStoreLoca
     }
 }
 
-pub fn workflow_store_for_db_path(db_path: &Path) -> FileWorkflowStore {
-    workflow_store_for_db_path_with_time_zone_resolver(db_path, std::sync::Arc::new(|| None))
-}
 
 pub fn workflow_store_for_db_path_with_time_zone_resolver(
     db_path: &Path,

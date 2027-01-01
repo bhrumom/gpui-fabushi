@@ -2,7 +2,6 @@ use std::collections::{HashMap, VecDeque};
 
 use serde_json::Value;
 
-pub const HOST_CAPABILITIES: [&str; 2] = ["orderedReplicasV1", "sendAcceptanceV1"];
 pub const CREATE_AGENT_NONCE_LEDGER_CAP: usize = 64;
 pub const DISABLE_SEND_ACCEPT_RETURN_ENV: &str = "SAND_DISABLE_SEND_ACCEPT_RETURN";
 
@@ -100,12 +99,6 @@ macro_rules! define_host_gateway_registry {
         /// contracts consume it instead of maintaining parallel string tables.
         pub const FROZEN_HOST_GATEWAY_METHODS: &[&str] = &[
             $($method),+
-        ];
-        pub const FABUSHI_NATIVE_MINIAPP_GATEWAY_METHODS: &[&str] = &[
-            $($native),+
-        ];
-        pub const FABUSHI_CLOUD_WORKERS_GATEWAY_METHODS: &[&str] = &[
-            $($cw),+
         ];
 
         pub fn host_gateway_owner(method: &str) -> Option<HostGatewayOwner> {
@@ -271,27 +264,6 @@ pub fn sanitize_template_id(value: &str) -> Option<&str> {
     (valid_len && valid_chars).then_some(value)
 }
 
-pub fn sanitize_create_agent_args(args: &Value) -> Value {
-    let mut projected = args.clone();
-    let Some(object) = projected.as_object_mut() else {
-        return projected;
-    };
-    if object
-        .get("purpose")
-        .and_then(Value::as_str)
-        .is_some_and(|purpose| !is_sand_agent_purpose(purpose))
-    {
-        object.remove("purpose");
-    }
-    if object
-        .get("templateId")
-        .and_then(Value::as_str)
-        .is_some_and(|template_id| sanitize_template_id(template_id).is_none())
-    {
-        object.remove("templateId");
-    }
-    projected
-}
 
 #[derive(Debug, Default)]
 pub struct CreateAgentNonceLedger<T> {

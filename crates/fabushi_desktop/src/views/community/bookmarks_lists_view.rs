@@ -328,17 +328,7 @@ pub enum BskyListPurpose {
 }
 
 impl BskyListPurpose {
-    pub fn lexicon_id(self) -> &'static str {
-        match self {
-            Self::CurateList => BSKY_LIST_PURPOSES[0],
-            Self::ModList => BSKY_LIST_PURPOSES[1],
-            Self::ReferenceList => BSKY_LIST_PURPOSES[2],
-        }
-    }
 
-    pub fn all_lexicon_ids() -> Vec<&'static str> {
-        BSKY_LIST_PURPOSES.to_vec()
-    }
 
     pub fn display_label(self, lang: &str) -> &'static str {
         match self {

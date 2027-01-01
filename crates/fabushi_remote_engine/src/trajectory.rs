@@ -1001,12 +1001,6 @@ impl TrajectoryRecorder {
             .map_err(|e| RemoteEngineError::Other(format!("trajectory JSON export failed: {e}")))
     }
 
-    pub fn clear_trajectory(&self, trajectory_id: &str) -> bool {
-        let tid = trajectory_id.trim();
-        let mut guard = self.inner.write();
-        guard.order.retain(|id| id != tid);
-        guard.trajectories.remove(tid).is_some()
-    }
 
     pub fn clear_all(&self) {
         let mut guard = self.inner.write();

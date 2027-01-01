@@ -56,24 +56,7 @@ impl SessionRuntime {
             .unwrap_or(false)
     }
 
-    pub fn live_session_count(&self) -> usize {
-        self.live_sessions
-            .lock()
-            .map(|sessions| sessions.len())
-            .unwrap_or_default()
-    }
 
-    pub fn mark_agent_deleted(&self, agent_id: &str) {
-        if let Ok(mut deleted) = self.deleted_agent_ids.lock() {
-            deleted.insert(agent_id.to_string());
-        }
-        if let Ok(mut sessions) = self.live_sessions.lock() {
-            sessions.remove(agent_id);
-        }
-        if self.pending_activation_agent_id().as_deref() == Some(agent_id) {
-            self.invalidate_deferred_activation();
-        }
-    }
 
     pub fn pending_activation_agent_id(&self) -> Option<String> {
         self.pending_activation
@@ -82,26 +65,6 @@ impl SessionRuntime {
             .and_then(|claim| claim.as_ref().map(|claim| claim.agent_id.clone()))
     }
 
-    pub fn schedule_deferred_activation(
-        &self,
-        agent_id: &str,
-        shipped_through_id: Option<&str>,
-    ) -> u64 {
-        let generation = self
-            .activation_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        let claim = DeferredActivationClaim {
-            generation,
-            agent_id: agent_id.to_string(),
-            shipped_through_id: shipped_through_id.map(ToOwned::to_owned),
-        };
-        *self
-            .pending_activation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(claim);
-        generation
-    }
 
     pub fn invalidate_deferred_activation(&self) {
         *self
@@ -110,45 +73,8 @@ impl SessionRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
-    pub fn claim_deferred_activation(
-        &self,
-        generation: u64,
-        agent_id: &str,
-    ) -> Option<DeferredActivationClaim> {
-        let mut pending = self
-            .pending_activation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let matches = pending.as_ref().is_some_and(|claim| {
-            claim.generation == generation && claim.agent_id == agent_id
-        });
-        matches.then(|| pending.take()).flatten()
-    }
 
-    pub fn windowed_catch_up(
-        &self,
-        shipped_through_id: Option<&str>,
-        entries: &[TranscriptEntry],
-    ) -> Vec<TranscriptEntry> {
-        let from = match shipped_through_id {
-            None => 0,
-            Some(shipped_through_id) => {
-                let Some(index) = entries.iter().position(|entry| {
-                    entry.get("id").and_then(Value::as_str) == Some(shipped_through_id)
-                }) else {
-                    return Vec::new();
-                };
-                index + 1
-            }
-        };
-        entries[from..].to_vec()
-    }
 
-    pub fn clear_agent_deleted(&self, agent_id: &str) {
-        if let Ok(mut deleted) = self.deleted_agent_ids.lock() {
-            deleted.remove(agent_id);
-        }
-    }
 
     pub fn is_agent_gone(
         &self,
@@ -204,16 +130,6 @@ impl SessionRuntime {
         Ok(())
     }
 
-    pub fn resolve_background_session(
-        &self,
-        sessions: &Arc<ProductionSessionWorkers>,
-        agent_id: &str,
-    ) -> Result<(), String> {
-        if self.is_agent_gone(sessions, agent_id) {
-            return Err(format!("Agent {agent_id} no longer exists"));
-        }
-        self.open_session_once(sessions, agent_id)
-    }
 
     pub fn retire_inactive_session(
         &self,
@@ -248,12 +164,6 @@ impl SessionRuntime {
         }
     }
 
-    pub fn clear_active_transcript(&self, agent_id: Option<&str>) {
-        self.transcript.clear_transcript();
-        if let Ok(mut owner) = self.in_memory_transcript_agent_id.lock() {
-            *owner = agent_id.map(ToOwned::to_owned);
-        }
-    }
 
     pub fn append_entry(&self, entry: TranscriptEntry) {
         self.transcript.append_entry(entry);
@@ -297,13 +207,6 @@ impl SessionRuntime {
             .and_then(|state| state.focused_at_ms)
     }
 
-    pub fn note_desktop_contact(&self, now_ms: f64) {
-        if let Ok(mut state) = self.focus.lock()
-            && state.is_focused
-        {
-            state.focused_at_ms = Some(now_ms);
-        }
-    }
 
     pub fn active_agent_id(
         &self,

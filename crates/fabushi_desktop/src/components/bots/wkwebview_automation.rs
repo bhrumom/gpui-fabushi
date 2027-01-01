@@ -440,24 +440,6 @@ pub struct WkFallbackKeyResult {
     pub active_editable: bool,
 }
 
-/// Result returned by [`build_wk_refocus_for_key_js`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct WkRefocusResult {
-    #[serde(default)]
-    pub focused: bool,
-    #[serde(default)]
-    pub refocused_from_last: bool,
-    #[serde(default)]
-    pub tag: Option<String>,
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub role: Option<String>,
-    #[serde(default)]
-    pub editable: bool,
-    #[serde(default)]
-    pub has_focus: bool,
-}
 
 fn js_str_lit(s: &str) -> String {
     serde_json::to_string(s)

@@ -614,10 +614,6 @@ impl GrokBotAvatarProps {
         self
     }
 
-    pub fn with_emphasis(mut self, emphasis: bool) -> Self {
-        self.emphasis = emphasis;
-        self
-    }
 
     pub fn with_surface_bg(mut self, surface_bg_rgb: u32) -> Self {
         self.surface_bg_rgb = surface_bg_rgb;

@@ -13,7 +13,6 @@ use super::loopback_sand_box::{
 };
 use crate::host_paths::get_sand_root_dir;
 
-pub const BOX_APPLY_ENVIRONMENT_GATEWAY_METHOD: &str = "box.applyEnvironment";
 
 #[derive(Debug, Clone)]
 pub struct ProductionBoxEnvironment {
@@ -108,9 +107,6 @@ impl ProductionBoxEnvironment {
         self.composition.shared_desktop()
     }
 
-    pub fn remote_resource_accessor(&self) -> ProductionBoxResourceAccessor {
-        create_production_box_resource_accessor(&self.transport)
-    }
 
     pub fn ensure_ready(
         &self,

@@ -74,29 +74,12 @@ impl ConfirmDialogState {
         }
     }
 
-    pub fn set_pending(&mut self, pending: bool) {
-        self.pending = pending;
-    }
 
     pub fn backdrop_dismiss_blocked(&self) -> bool {
         self.pending
     }
 
-    pub fn try_dismiss_backdrop(&mut self) -> bool {
-        if !self.open || self.pending {
-            return false;
-        }
-        self.open = false;
-        self.focus_restored_to_opener = true;
-        true
-    }
 
-    pub fn resolve_and_restore_focus(&mut self) -> bool {
-        self.pending = false;
-        self.open = false;
-        self.focus_restored_to_opener = true;
-        true
-    }
 }
 
 /// Single-source-of-truth layout snapshot for OpenBot `ConfirmDialog` (`UI-F19`).

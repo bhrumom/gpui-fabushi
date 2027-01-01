@@ -232,15 +232,6 @@ pub fn local_file_path(input: &str) -> Option<String> {
     }
 }
 
-/// Whether `input` is a local `file://` URL inside `roots`, both lexically (`..` / prefix boundary)
-/// and physically after resolving symlinks/junctions (`policy.ts:32-43`, `#63002` `contained-file.ts`).
-pub fn file_url_within(input: &str, roots: &[String]) -> bool {
-    if roots.is_empty() {
-        return false;
-    }
-    let Some(target) = local_file_path(input) else { return false };
-    roots.iter().any(|root| path_within_root(&target, root))
-}
 
 pub fn allowed_destination(input: &str, _roots: &[String]) -> bool {
     // Raw `file://` URLs are banned unconditionally; local workspace files open exclusively via

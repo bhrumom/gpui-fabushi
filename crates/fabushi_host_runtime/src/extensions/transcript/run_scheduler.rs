@@ -463,13 +463,3 @@ impl RunScheduler {
     }
 }
 
-pub fn take_next_user_task(pending: &mut VecDeque<QueuedRun>) -> Option<QueuedRun> {
-    if pending.is_empty() {
-        return None;
-    }
-    let index = pending
-        .iter()
-        .position(|item| item.source != "group-member")
-        .unwrap_or(0);
-    pending.remove(index)
-}

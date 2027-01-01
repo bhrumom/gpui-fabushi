@@ -355,32 +355,5 @@ impl ClaudeConfigDirRotator {
         &self.dirs
     }
 
-    pub fn mark_rate_limited(&self, dir: &str, cooldown_until_ms: i64) {
-        self.cooldown_until_ms
-            .write()
-            .insert(dir.to_string(), cooldown_until_ms);
-    }
 
-    /// Selects the currently active healthy `configDir` (not in cooldown at `now_ms`).
-    /// If all directories are in cooldown, returns the one whose cooldown expires earliest.
-    pub fn select_active_dir(&self, now_ms: i64) -> Option<String> {
-        if self.dirs.is_empty() {
-            return None;
-        }
-        let cooldowns = self.cooldown_until_ms.read();
-        let start = *self.cursor.read() % self.dirs.len();
-        for offset in 0..self.dirs.len() {
-            let idx = (start + offset) % self.dirs.len();
-            let dir = &self.dirs[idx];
-            let until = cooldowns.get(dir).copied().unwrap_or(0);
-            if until <= now_ms {
-                return Some(dir.clone());
-            }
-        }
-        // All cooled down: pick the directory expiring soonest
-        self.dirs
-            .iter()
-            .min_by_key(|d| cooldowns.get(*d).copied().unwrap_or(0))
-            .cloned()
-    }
 }

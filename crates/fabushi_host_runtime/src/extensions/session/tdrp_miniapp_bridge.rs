@@ -68,68 +68,7 @@ impl std::fmt::Display for MiniAppPostError {
 impl std::error::Error for MiniAppPostError {}
 
 impl ProductionSessionWorkers {
-    pub fn set_mini_app_package_verifier(&self, verifier: MiniAppPackageVerifier) {
-        if let Ok(mut guard) = self.mini_app_package_verifier.lock() {
-            *guard = Some(verifier);
-        }
-    }
 
-    pub fn create_ledger_package_verifier(
-        db: Arc<Mutex<rusqlite::Connection>>,
-        scope_provider: Arc<dyn Fn() -> Result<crate::extensions::mcp::installable_package::ledger::HostInstallScope, String> + Send + Sync>,
-    ) -> MiniAppPackageVerifier {
-        Arc::new(move |app_id: &str, version: Option<&str>, digest: Option<&str>| {
-            let conn = db
-                .lock()
-                .map_err(|_| MiniAppPostError::PersistenceFailed("db lock poisoned".into()))?;
-            let scope = scope_provider().map_err(MiniAppPostError::StaleScope)?;
-            if scope.account_scope.is_empty() || scope.generation == 0 {
-                return Err(MiniAppPostError::StaleScope("invalid account scope or zero generation".into()));
-            }
-            use rusqlite::OptionalExtension;
-            let current_account: Option<(String, i64)> = conn
-                .query_row(
-                    "SELECT account_scope_hash, generation FROM host_miniapp_native_account WHERE singleton=1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| MiniAppPostError::PersistenceFailed(format!("account query error: {e:?}")))?;
-            if let Some((active_scope, active_gen)) = current_account {
-                if active_scope != scope.account_scope || active_gen as u64 != scope.generation {
-                    return Err(MiniAppPostError::StaleScope(format!(
-                        "account generation mismatch: scope generation {}, active account generation {}",
-                        scope.generation, active_gen
-                    )));
-                }
-            }
-            let installed = crate::extensions::mcp::installable_package::ledger::installed(&conn, &scope, app_id)
-                .map_err(|e| MiniAppPostError::PersistenceFailed(format!("ledger query error: {e:?}")))?;
-            let Some(record) = installed else {
-                return Err(MiniAppPostError::AppNotInstalled(app_id.to_string()));
-            };
-            if let Some(reason) = crate::extensions::mcp::installable_package::ledger::quarantine_reason(&conn, &scope, app_id)
-                .map_err(|e| MiniAppPostError::PersistenceFailed(format!("quarantine query error: {e:?}")))?
-            {
-                return Err(MiniAppPostError::AppNotInstalled(format!("{app_id} (quarantined: {reason})")));
-            }
-            if let Some(expected_ver) = version {
-                if record.version != expected_ver {
-                    return Err(MiniAppPostError::PackageDigestMismatch(format!(
-                        "version mismatch: expected {expected_ver}, found {}", record.version
-                    )));
-                }
-            }
-            if let Some(expected_digest) = digest {
-                if record.digest != expected_digest {
-                    return Err(MiniAppPostError::PackageDigestMismatch(format!(
-                        "digest mismatch: expected {expected_digest}, found {}", record.digest
-                    )));
-                }
-            }
-            Ok(())
-        })
-    }
 
     pub fn issue_miniapp_launch_session(
         &self,
@@ -231,52 +170,9 @@ impl ProductionSessionWorkers {
         }))
     }
 
-    pub fn set_miniapp_grant(
-        &self,
-        grant: fabushi_messaging_core::MiniAppGrant,
-    ) -> Result<(), String> {
-        let mut grants = self
-            .miniapp_grants
-            .lock()
-            .map_err(|_| "miniapp_grants lock poisoned".to_string())?;
-        grants.insert(
-            (grant.mini_app_id.clone(), grant.actor_id.as_str().to_string()),
-            grant,
-        );
-        Ok(())
-    }
 
-    pub fn clear_miniapp_launch_sessions_for_test(&self) -> Result<(), String> {
-        let mut sessions = self
-            .miniapp_launch_sessions
-            .lock()
-            .map_err(|_| "miniapp_launch_sessions lock poisoned".to_string())?;
-        sessions.clear();
-        Ok(())
-    }
 
-    pub fn register_miniapp_launch_session_for_test(
-        &self,
-        session: fabushi_messaging_core::MiniAppSession,
-        grant: fabushi_messaging_core::MiniAppGrant,
-    ) -> Result<(), String> {
-        let mut sessions = self
-            .miniapp_launch_sessions
-            .lock()
-            .map_err(|_| "miniapp_launch_sessions lock poisoned".to_string())?;
-        sessions.insert(session.id.clone(), HostMiniAppLaunchSession { session, grant });
-        Ok(())
-    }
 
-    pub fn get_miniapp_service_call(
-        &self,
-        call_id: &str,
-    ) -> Option<fabushi_messaging_core::MiniAppServiceCallSession> {
-        self.miniapp_service_calls
-            .lock()
-            .ok()
-            .and_then(|calls| calls.get(call_id).cloned())
-    }
 
     pub fn post_miniapp_message(
         &self,

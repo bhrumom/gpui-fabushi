@@ -148,8 +148,3 @@ fn read_legacy_stored_avatar(
     read_avatar_within_dir(agent_dir, candidate)
 }
 
-pub fn avatar_basename(path: &Path) -> String {
-    path.file_name()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}

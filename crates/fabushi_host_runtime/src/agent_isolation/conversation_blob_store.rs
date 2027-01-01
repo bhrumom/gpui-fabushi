@@ -420,12 +420,6 @@ impl ConversationBlobWorkerBackend {
         }
     }
 
-    pub fn active_store_count(&self) -> usize {
-        self.stores
-            .lock()
-            .map(|stores| stores.len())
-            .unwrap_or_default()
-    }
 
     pub fn close_store(&self, blob_db_path: &Path) -> Result<(), ConversationBlobStoreError> {
         self.stores

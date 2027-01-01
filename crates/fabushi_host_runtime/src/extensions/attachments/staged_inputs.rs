@@ -15,11 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::extensions::attachments::media_facts::MediaFact;
 use crate::extensions::attachments::media_file_context::sanitize_untrusted_file_name;
 
-/// Existing per-file allowance for staging task inputs (50MB).
-pub const STAGED_INPUT_MAX_BYTES: usize = 50 * 1024 * 1024;
 
 pub const STAGED_INPUT_DIRECTORY_PREFIX: &str = "media/inbound/openclaw-staged-";
-pub const STAGED_INPUT_GIT_PATHSPEC: &str = ":(glob)media/inbound/openclaw-staged-*/**";
 pub const STAGED_INPUT_GITIGNORE: &str =
     "# Raw task inputs remain private; copy outputs into the project to publish.\n*\n";
 
@@ -92,31 +89,11 @@ pub struct StagedManifestEntry {
     pub sha256: Option<String>,
 }
 
-/// Complete manifests bind the regular marker's exact bytes through their file digest.
-pub fn staged_input_directories_from_entries(entries: &[StagedManifestEntry]) -> HashSet<String> {
-    let mut directories = HashSet::new();
-    for entry in entries {
-        if let Some(directory) = staged_input_path_directory(&entry.path) {
-            let expected_ignore = format!("{directory}/.gitignore");
-            if entry.path == expected_ignore
-                && entry.r#type == "file"
-                && entry.size == Some(STAGED_INPUT_GITIGNORE.len())
-                && entry.sha256.as_deref() == Some(STAGED_INPUT_GITIGNORE_SHA256)
-            {
-                directories.insert(directory);
-            }
-        }
-    }
-    directories
-}
 
 pub fn staged_input_directory(identity: &str) -> String {
     format!("{STAGED_INPUT_DIRECTORY_PREFIX}{identity}")
 }
 
-pub fn staged_input_file_name(name: &str) -> String {
-    sanitize_untrusted_file_name(&format!("input-{name}"), "input-attachment")
-}
 
 /// Maps producer-stamped upload handles to exact private paths for the current turn.
 pub fn resolve_staged_input_media_paths(media: Option<&[MediaFact]>) -> HashMap<String, String> {

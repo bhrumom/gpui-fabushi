@@ -493,9 +493,3 @@ fn safe_conversation_id(id: &str) -> Result<&str, LegacyTranscriptMirrorError> {
     }
 }
 
-pub fn transcript_jsonl_path(
-    transcripts_dir: &Path,
-    conversation_id: &str,
-) -> Result<PathBuf, LegacyTranscriptMirrorError> {
-    LegacyFileTranscriptMirror::new(transcripts_dir).jsonl_path_for(conversation_id)
-}

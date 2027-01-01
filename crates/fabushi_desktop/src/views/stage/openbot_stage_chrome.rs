@@ -1789,35 +1789,6 @@ pub fn render_fabushi_plush_avatar_interactive(
     }
 }
 
-/// Renders a Fabushi/OpenBot assistant using M1's 3D tactile felt `render_plush_bot_avatar`.
-pub fn render_fabushi_plush_avatar(
-    fab: Option<&FabushiBotSummaryDto>,
-    fallback_seed: &str,
-    size_px: f32,
-    mood: AvatarMood,
-    activity: Option<AgentStepActivity>,
-) -> Div {
-    let instance_key = format!(
-        "fabushi-plush|{}|{:.1}",
-        fab.map(|f| f.agent_id.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(fallback_seed),
-        size_px
-    );
-    render_fabushi_plush_avatar_interactive(
-        instance_key,
-        None,
-        fab,
-        fallback_seed,
-        size_px,
-        mood,
-        activity,
-        false,
-        crate::components::bloub_avatar::AvatarMotionMode::Hover,
-        false,
-        true,
-    )
-}
 
 /// Maps `bot_activity_state` string to OpenBot `AvatarMood` & optional `AgentStepActivity`.
 /// Generic `"thinking" | "working" | "reviewing"` returns `(Working, None)` so OpenBot renders

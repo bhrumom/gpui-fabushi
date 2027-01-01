@@ -240,26 +240,7 @@ impl TranscriptManager {
         Arc::clone(&self.shared_rooms)
     }
 
-    pub fn publish_client_side_tool_v2(
-        &self,
-        agent_id: &str,
-        produced: ClientSideToolV2ProducedValue,
-    ) -> Option<ClientSideToolV2TransportEvent> {
-        self.client_side_tool_v2
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .publish(agent_id, produced)
-    }
 
-    pub fn reset_client_side_tool_v2(
-        &self,
-        agent_id: &str,
-    ) -> Option<ClientSideToolV2TransportEvent> {
-        self.client_side_tool_v2
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .reset(agent_id)
-    }
 
     pub fn group_chat(&self) -> Arc<GroupChatGlue> {
         Arc::clone(&self.group_chat)
@@ -347,81 +328,13 @@ impl TranscriptManager {
         self.widget_responses.dismiss_widget(entry_id, agent_id)
     }
 
-    pub fn submit_secret_with<Resume>(
-        &self,
-        entry_id: &str,
-        value: &str,
-        agent_id: &str,
-        now_ms: f64,
-        resume: Resume,
-    ) -> Result<bool, String>
-    where
-        Resume: FnOnce(String) -> Result<(), String>,
-    {
-        self.switch_agent(agent_id, now_ms)?;
-        let prompt = match self.widget_responses.submit_secret(entry_id, value, agent_id) {
-            Ok(Some(prompt)) => prompt,
-            Ok(None) => return Ok(false),
-            Err(_) => {
-                if let Some(services) = self.production_services() {
-                    services.trays.push_error(PushErrorOptions {
-                        agent_id: Some(agent_id.to_string()),
-                        title: "Could not store the secret".into(),
-                        detail: "The secure input could not write the credential to its store.".into(),
-                        dedupe_key: Some(format!("transcript-secret-store:{agent_id}:{entry_id}")),
-                        ..PushErrorOptions::default()
-                    });
-                }
-                return Ok(false);
-            }
-        };
-        resume(prompt)?;
-        Ok(true)
-    }
 
-    pub fn react_to_message_with<Resume>(
-        &self,
-        entry_id: &str,
-        emoji: &str,
-        agent_id: &str,
-        now_ms: f64,
-        resume: Resume,
-    ) -> Result<bool, String>
-    where
-        Resume: FnOnce(String) -> Result<(), String>,
-    {
-        self.switch_agent(agent_id, now_ms)?;
-        let prompt = self
-            .widget_responses
-            .react_to_message(entry_id, emoji, agent_id)?;
-        if let Some(prompt) = prompt {
-            resume(prompt)?;
-        }
-        Ok(true)
-    }
 
     pub fn workflow_commands(&self) -> Arc<WorkflowCommands> {
         Arc::clone(&self.workflow_commands)
     }
 
 
-    pub fn bind_pending_wake_runtime(
-        &self,
-        runtime: Arc<dyn PendingWakeRuntimePort>,
-    ) -> Result<(), String> {
-        let mut slot = self
-            .pending_wakes
-            .lock()
-            .map_err(|_| "transcript pending-wake mutex poisoned".to_string())?;
-        if slot.is_some() {
-            return Err("transcript pending-wake runtime already configured".into());
-        }
-        *slot = Some(PendingWakeRearm::new(
-            self.transcript_runtime.pending_wake_store().cloned(),
-            runtime,
-        ));
-        Ok(())
-    }
 
     pub fn rearm_pending_wakes(&self) -> Result<(), String> {
         let owner = self
@@ -434,27 +347,7 @@ impl TranscriptManager {
         Ok(())
     }
 
-    pub fn restore_recreate_pending_wakes(&self, carried: &[Value]) -> Result<usize, String> {
-        let owner = self
-            .pending_wakes
-            .lock()
-            .map_err(|_| "transcript pending-wake mutex poisoned".to_string())?
-            .clone()
-            .ok_or_else(|| "transcript pending-wake runtime is not configured".to_string())?;
-        Ok(owner.restore_recreate_carried_pending_wakes(carried))
-    }
 
-    pub fn set_handoff_service(&self, handoff: BoxHandoffService) -> Result<(), String> {
-        let mut slot = self
-            .handoff_service
-            .lock()
-            .map_err(|_| "transcript handoff mutex poisoned".to_string())?;
-        if slot.is_some() {
-            return Err("transcript handoff service already configured".into());
-        }
-        *slot = Some(handoff);
-        Ok(())
-    }
 
     fn handoff_service(&self) -> Result<BoxHandoffService, String> {
         self.handoff_service
@@ -464,51 +357,9 @@ impl TranscriptManager {
             .ok_or_else(|| "transcript handoff service is not configured".to_string())
     }
 
-    pub fn box_handoff(&self, agent_id: &str) -> Option<PendingHandoff> {
-        self.handoff_service().ok()?.get(agent_id)
-    }
 
-    pub fn start_box_handoff(
-        &self,
-        request: HandoffRequest,
-    ) -> Result<HandoffStartResult, String> {
-        Ok(self.handoff_service()?.start(request))
-    }
 
-    pub fn forget_box_handoff(&self, agent_id: &str) -> Result<(), String> {
-        self.handoff_service()?.forget(agent_id);
-        Ok(())
-    }
 
-    pub fn hand_back_forever_box(
-        &self,
-        agent_id: &str,
-        trigger: HandoffTrigger,
-    ) -> Result<HandoffDecision, String> {
-        let handoff = self.handoff_service()?;
-        let decision = decide_box_hand_back(handoff.get(agent_id).as_ref(), &trigger);
-        let HandoffDecision::End(end) = &decision else {
-            return Ok(decision);
-        };
-        if !handoff.end(agent_id, trigger)? {
-            return Ok(HandoffDecision::None);
-        }
-
-        let _ = self
-            .transcript_runtime
-            .resolve_box_request_tracking(&end.request_id);
-        let roster = self
-            .roster_emit()
-            .ok_or_else(|| "transcript roster is not configured".to_string())?;
-        settle_box_handoff_state_with_sink(
-            &self.session_workers,
-            roster.as_ref(),
-            agent_id,
-            &end.request_id,
-            &end.resolution,
-        )?;
-        Ok(decision)
-    }
 
     pub fn set_production_services(&self, services: TranscriptManagerServices) -> Result<(), String> {
         let mut slot = self
@@ -551,16 +402,6 @@ impl TranscriptManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = observer;
     }
 
-    pub fn emit_automation_config_changed(&self) {
-        let observer = self
-            .automation_config_changed_observer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(observer) = observer {
-            observer();
-        }
-    }
 
     pub fn set_channel_config_changed_observer(
         &self,
@@ -572,16 +413,6 @@ impl TranscriptManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = observer;
     }
 
-    pub fn emit_channel_config_changed(&self) {
-        let observer = self
-            .channel_config_changed_observer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(observer) = observer {
-            observer();
-        }
-    }
 
     pub fn set_listener_connect_observer(&self, observer: Option<ListenerConnectObserver>) {
         *self
@@ -590,16 +421,6 @@ impl TranscriptManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = observer;
     }
 
-    pub fn emit_listener_connect_card(&self, agent_id: &str, platform: &str) {
-        let observer = self
-            .listener_connect_observer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(observer) = observer {
-            observer(agent_id, platform);
-        }
-    }
 
     pub fn turn_execution(&self) -> Option<TranscriptTurnExecutionPort> {
         self.runner_registry.turn_execution()
@@ -642,48 +463,7 @@ impl TranscriptManager {
         self.transcript_runtime.prompt_acceptance_status(args)
     }
 
-    pub fn dispatch_agent_lifecycle_gateway_call(
-        &self,
-        deletion_runtime: &AgentDeletionRuntimeDeps,
-        kickstart_created_agent: Option<AgentKickstartHook>,
-        method: &str,
-        args: &Value,
-    ) -> Option<Result<Value, AgentLifecycleGatewayError>> {
-        let result = dispatch_production_agent_lifecycle_gateway_call_with_all_runtimes(
-            &self.session_workers,
-            deletion_runtime,
-            self.roster_emit(),
-            kickstart_created_agent,
-            method,
-            args,
-        );
-        if matches!(result.as_ref(), Some(Ok(_))) {
-            self.sync_memory_active_agent();
-        }
-        result
-    }
 
-    pub fn dispatch_session_gateway_call(
-        &self,
-        method: &str,
-        args: &Value,
-    ) -> Option<Result<Value, SessionGatewayError>> {
-        let services = self.production_services();
-        let content_search = services
-            .as_ref()
-            .map(|services| services.content_search.as_ref() as &dyn RosterContentSearch);
-        let result = dispatch_production_session_gateway_call_with_content_search_and_group_chat(
-            &self.session_workers,
-            content_search,
-            self.group_chat.as_ref(),
-            method,
-            args,
-        );
-        if matches!(result.as_ref(), Some(Ok(_))) {
-            self.sync_memory_active_agent();
-        }
-        result
-    }
 
     fn sync_memory_active_agent(&self) {
         self.session_workers
@@ -691,51 +471,6 @@ impl TranscriptManager {
             .set_active_agent(self.active_agent_id());
     }
 
-    pub fn dispatch_memory_gateway_call(
-        &self,
-        method: &str,
-        args: &Value,
-    ) -> Option<Result<Value, String>> {
-        let required = |name: &str| {
-            args.get(name)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| format!("{method} requires {name}"))
-        };
-        match method {
-            "getAgentMemories" => Some(required("id").map(|agent_id| {
-                Value::Array(
-                    self.session_workers
-                        .memory_service()
-                        .list(agent_id)
-                        .into_iter()
-                        .map(|memory| {
-                            json!({
-                                "id": memory.id,
-                                "content": memory.content,
-                                "createdAt": memory.created_at,
-                                "kind": match memory.kind {
-                                    MemoryKind::Profile => "profile",
-                                    MemoryKind::Log => "log",
-                                },
-                            })
-                        })
-                        .collect(),
-                )
-            })),
-            "deleteAgentMemory" => Some(required("id").and_then(|agent_id| {
-                let memory_id = required("memoryId")?;
-                let removed = self.session_workers.remove_agent_memory(agent_id, memory_id)?;
-                Ok(Value::Bool(removed))
-            })),
-            "clearAgentMemories" => Some(required("id").and_then(|agent_id| {
-                self.session_workers.clear_agent_memories(agent_id)?;
-                Ok(Value::Null)
-            })),
-            _ => None,
-        }
-    }
 
     pub fn active_agent_id(&self) -> Option<String> {
         self.transcript_runtime.active_agent_id(&self.session_workers)
@@ -760,33 +495,7 @@ impl TranscriptManager {
         Ok(false)
     }
 
-    pub fn open_agent_tail(
-        &self,
-        agent_id: &str,
-        query: TranscriptWindowQuery,
-        now_ms: f64,
-    ) -> Result<TranscriptPage, String> {
-        if self.prepare_live_bounded_open(agent_id, now_ms)? {
-            return self.session_workers.read_agent_transcript_tail(agent_id, query);
-        }
-        let page = self.session_workers.read_agent_transcript_tail(agent_id, query)?;
-        self.session_workers.mark_agent_viewed(agent_id, now_ms, false)?;
-        Ok(page)
-    }
 
-    pub fn open_agent_windowed(
-        &self,
-        agent_id: &str,
-        query: TranscriptWindowQuery,
-        now_ms: f64,
-    ) -> Result<TranscriptWindow<BTreeMap<String, usize>>, String> {
-        if self.prepare_live_bounded_open(agent_id, now_ms)? {
-            return self.session_workers.read_agent_transcript_window(agent_id, query);
-        }
-        let window = self.session_workers.read_agent_transcript_window(agent_id, query)?;
-        self.session_workers.mark_agent_viewed(agent_id, now_ms, false)?;
-        Ok(window)
-    }
 
     pub fn switch_agent(
         &self,
@@ -868,11 +577,6 @@ impl TranscriptManager {
         self.transcript_runtime.is_quiescing_for_upgrade()
     }
 
-    pub fn mark_upgrade_resume_pending(&self, marker: UpgradeResumeMarker) {
-        if let Some(store) = self.transcript_runtime.upgrade_resume_store() {
-            store.mark_pending(marker);
-        }
-    }
 
     pub fn resume_after_recreate(&self) {
         self.runner_registry.cancel_quiesce_for_upgrade();

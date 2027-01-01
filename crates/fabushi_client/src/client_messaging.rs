@@ -211,36 +211,6 @@ impl TelegramClient {
         }
     }
 
-    pub fn send_text_message<'a>(
-        &'a self,
-        chat_id: i64,
-        text: impl Into<String>,
-        reply_to: Option<i64>,
-    ) -> impl std::future::Future<
-        Output = std::result::Result<RichSendMessageResponse, HttpClientError>,
-    > + Send
-    + 'a {
-        let text_str = text.into();
-        let req = RichSendMessageRequest {
-            chat_id,
-            text: Some(text_str.clone()),
-            content: Some(MessageContent::plain_text(text_str)),
-            entities: Vec::new(),
-            reply_to,
-            quote_text: None,
-            topic_id: None,
-            client_nonce: Some(self.next_client_nonce()),
-            forward_from_chat_id: None,
-            forward_from_msg_id: None,
-            silent: false,
-            scheduled_at_ms: None,
-            inline_keyboard: None,
-            send_as_peer_id: None,
-            skip_server_bot_reply: false,
-            ..Default::default()
-        };
-        self.send_message_durable(req)
-    }
 
     pub fn subscribe_chat(&self, chat_id: i64) -> bool {
         self.send_ws_frame(WsClientFrame::SubscribeChat { chat_id })

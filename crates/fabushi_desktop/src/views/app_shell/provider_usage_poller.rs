@@ -26,10 +26,7 @@ use crate::views::openbot::shell_state::{UsageRingMetric, UsageRingWindow};
 pub const CODEX_WHAM_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 pub const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 pub const KIMI_CODING_USAGE_URL: &str = "https://api.kimi.com/coding/v1/usages";
-pub const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 
-/// Default minimum cache freshness interval (4 minutes, matching OpenBot's 4m gate / 5m poll).
-pub const USAGE_POLL_CACHE_TTL_MS: i64 = 4 * 60 * 1000;
 /// Periodic background polling cadence (5 minutes).
 pub const USAGE_POLL_INTERVAL_SECS: u64 = 5 * 60;
 

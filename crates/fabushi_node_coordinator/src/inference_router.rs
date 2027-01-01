@@ -837,9 +837,6 @@ impl InferenceRouter {
         self.default = Some(route);
     }
 
-    pub fn clear_default(&mut self) {
-        self.default = None;
-    }
 
     pub fn bind_agent(&mut self, agent_id: impl Into<String>, route: InferenceRoute) {
         self.by_agent.insert(agent_id.into(), route);

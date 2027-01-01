@@ -38,15 +38,6 @@ impl McpHostServiceManagementSink {
         }
     }
 
-    pub fn with_interaction_callbacks(
-        mut self,
-        awaiting_user_selection: AwaitingUserSelectionProbe,
-        connector_card_emitter: ConnectorCardEmitter,
-    ) -> Self {
-        self.awaiting_user_selection = Some(awaiting_user_selection);
-        self.connector_card_emitter = Some(connector_card_emitter);
-        self
-    }
 }
 
 fn tool_error(error: impl ToString) -> ProviderSessionError {

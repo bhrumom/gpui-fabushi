@@ -1,13 +1,5 @@
 use std::sync::{Arc, Mutex};
 
-pub const MCP_EXTENSION_ID: &str = "mcp";
-pub const MCP_EXTENSION_DEPENDENCIES: &[&str] = &[
-    "auth",
-    "experiments",
-    "forever-box",
-    "settings",
-    "telemetry",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthRenewalEvent {

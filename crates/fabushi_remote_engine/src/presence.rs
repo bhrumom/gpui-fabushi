@@ -51,12 +51,6 @@ impl CursorPresenceHub {
         *self.overlay.write() = Some(overlay);
     }
 
-    /// Detaches the currently attached native cursor overlay (hiding it if visible).
-    pub fn detach_overlay(&self) {
-        if let Some(prev) = self.overlay.write().take() {
-            prev.hide();
-        }
-    }
 
     pub fn overlay(&self) -> Option<Arc<NativeCursorOverlayManager>> {
         self.overlay.read().clone()

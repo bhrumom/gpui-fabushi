@@ -8,12 +8,6 @@
 
 use prost::Message;
 
-pub const FROZEN_AGENT_PB_BLOB_SHA: &str =
-    "3cd3d020e69b54d1a6df27c0f967afe7e9fc942c";
-pub const FROZEN_SEND_MESSAGE_PB_BLOB_SHA: &str =
-    "fff9a91c8bf835d33b9d38b855c8785a9ebab03e";
-pub const FROZEN_COMMUNICATE_UPDATE_PB_BLOB_SHA: &str =
-    "20af9fc29e574015c5a40ab314e15002dd232cc5";
 
 #[derive(Clone, PartialEq, Message)]
 pub struct SendMessageText {

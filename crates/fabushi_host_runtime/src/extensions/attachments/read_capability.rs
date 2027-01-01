@@ -226,8 +226,3 @@ pub fn resolve_agent_scoped_outbound_media_access(
     }
 }
 
-pub fn resolve_agent_scoped_host_outbound_media_access(
-    params: &AgentScopedOutboundMediaAccessParams,
-) -> HostOutboundMediaAccess {
-    resolve_agent_scoped_media_access(params, true)
-}

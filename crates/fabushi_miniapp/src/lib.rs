@@ -32,11 +32,6 @@ pub mod theme {
     pub const SPACE_BLUE: &str = "#1B263B";
     pub const STARLIGHT_WHITE: &str = "#E8EAF6";
     pub const NEBULA_PURPLE: &str = "#7B1FA2";
-    pub const NEBULA_PINK: &str = "#E91E63";
-    pub const COSMIC_GOLD: &str = "#FFD700";
-    pub const ZEN_GOLD: &str = "#D4AF37";
-    pub const GLASS_BORDER: &str = "rgba(255, 255, 255, 0.15)";
-    pub const GLASS_SURFACE: &str = "rgba(255, 255, 255, 0.10)";
 }
 
 #[cfg(feature = "server")]

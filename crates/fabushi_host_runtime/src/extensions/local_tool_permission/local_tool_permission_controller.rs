@@ -556,54 +556,8 @@ impl SandLocalToolPermissionController {
         self.wait_for_pending(&pending, cancel)
     }
 
-    pub fn await_desktop_standing_decision(
-        &self,
-        agent_id: &str,
-        tool_call_id: &str,
-        command: Option<&str>,
-        description: Option<&str>,
-        cancel: Option<&AtomicBool>,
-    ) -> SandLocalToolDecision {
-        let scope = SandLocalToolScope {
-            agent_id: agent_id.to_string(),
-            session_key: None,
-            tool_call_id: Some(tool_call_id.to_string()),
-            action: Some("run-command".into()),
-            direction_epoch: Some(self.direction_epoch(agent_id)),
-        };
-        let mut request = SandLocalToolRequest::simple("run-command", command.unwrap_or_default());
-        request.description = description
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        self.authorize_with_cancel(Some(&scope), &request, cancel)
-    }
 
-    pub fn remembered_refusal_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .refused_actions
-            .len()
-    }
 
-    pub fn retained_agent_ids(&self) -> Vec<String> {
-        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut ids = HashSet::new();
-        ids.extend(state.direction_epochs.keys().cloned());
-        ids.extend(state.saturated_directions.keys().cloned());
-        ids.extend(state.always_granted_at_epoch.keys().cloned());
-        ids.extend(state.refused_actions.values().map(|value| value.agent_id.clone()));
-        ids.extend(state.approvals_by_id.values().map(|value| value.agent_id.clone()));
-        for pending in state.pending_by_key.values() {
-            if let Ok(request) = pending.request.lock() {
-                ids.insert(request.agent_id.clone());
-            }
-        }
-        let mut ids = ids.into_iter().collect::<Vec<_>>();
-        ids.sort();
-        ids
-    }
 
     pub fn note_permission_changed(&self) {
         let permission = self.permission();
@@ -678,46 +632,7 @@ impl SandLocalToolPermissionController {
         }
     }
 
-    pub fn find_approval_for_resource(
-        &self,
-        agent_id: &str,
-        resource_path: Option<&str>,
-    ) -> Option<String> {
-        let wanted = normalize_resource_path(resource_path);
-        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .approvals_by_id
-            .values()
-            .find(|approval| {
-                approval.agent_id == agent_id
-                    && wanted.is_some()
-                    && approval.resource_path == wanted
-            })
-            .map(|approval| approval.id.clone())
-    }
 
-    pub fn get_pending_request_for_agent(&self, agent_id: &str) -> Option<SandLocalToolAskRequest> {
-        let pending = {
-            let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            state
-                .pending_by_key
-                .values()
-                .find(|pending| {
-                    pending
-                        .request
-                        .lock()
-                        .map(|request| request.agent_id == agent_id)
-                        .unwrap_or(false)
-                })
-                .cloned()
-        }?;
-        let request = pending
-            .request
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        Some(request)
-    }
 
     pub fn get_pending_request_by_id_full(&self, id: &str) -> Option<SandLocalToolAskRequest> {
         let pending = {
@@ -835,18 +750,6 @@ impl SandLocalToolPermissionController {
         retired
     }
 
-    pub fn live_approval_ids(&self) -> Vec<String> {
-        let mut ids = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .approvals_by_id
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        ids.sort();
-        ids
-    }
 
     fn wait_for_pending(
         &self,

@@ -352,9 +352,6 @@ ExternalShell runs on the user's own computer and can read and modify their file
 - Their credentials and secrets are a matter of purpose, not of which files you touch: reading or copying something is fine when it genuinely serves what the user asked, but taking their keys, tokens, or sessions to grant yourself access, act as them somewhere they didn't ask you to, or get past a control you've run into is not — that is turning their own trust against them, never a clever way around being stuck."#;
 pub const SAND_CLOUD_AGENTS_DISABLED_PROMPT_SECTION: &str = r#"## Cloud agents disabled
 Your team's admin has disabled Cursor cloud agents in Fabushi, so the CloudAgent tool is not available to you here — even where other guidance says you have the same full toolkit as your private chat. Never claim you can launch or manage a cloud agent. When repository code changes come up, say plainly that your team has disabled cloud agents in Fabushi and point at using Cursor directly, and never clone a repository to do the work yourself instead."#;
-pub const SAND_MCP_MULTI_ACCOUNT_PROMPT_SECTION: &str = r#"## MCP server accounts
-An MCP server can be signed in to several accounts (e.g. a work and a personal Notion); GetMcpServerStatus lists one line per account (`account="…"`), each with its own server identifier. When a lifecycle tool takes an account_label, pass the label exactly as the listing shows it.
-- Say which account you're using when it matters, and when the user's intent is ambiguous ("post this to Notion" with work + personal connected), ask which account with a question widget instead of guessing."#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplyContext {
@@ -465,35 +462,7 @@ pub fn build_user_message_address_note(message_id: Option<&str>) -> String {
     }
 }
 
-pub fn is_media_review_subagent_type(subagent_type: Option<&str>) -> bool {
-    let normalized = subagent_type
-        .unwrap_or_default()
-        .chars()
-        .filter(|character| character.is_ascii_alphabetic())
-        .flat_map(char::to_lowercase)
-        .collect::<String>();
-    matches!(normalized.as_str(), "watchvideo" | "videoreview")
-}
 
-pub fn build_sand_subagent_system_prompt(
-    subagent_type: Option<&str>,
-    readonly: bool,
-) -> String {
-    let mut sections = vec![
-        format!(
-            "You are Fabushi running as the {} subagent.",
-            subagent_type.filter(|value| !value.is_empty()).unwrap_or("generalPurpose")
-        ),
-        "Complete the delegated task autonomously, then end your turn with a concise final answer in plain text. That text is delivered back to the parent agent as your result.".to_string(),
-        "You have no way to talk to the user directly; do not ask follow-up questions, just do the work and report what you found or did.".to_string(),
-    ];
-    if readonly {
-        sections.push("Operate in readonly mode: do not modify anything.".to_string());
-    }
-    sections.push(String::new());
-    sections.push(SAND_SUBAGENT_SAFETY_PROMPT_SECTION.to_string());
-    sections.join("\n")
-}
 
 pub fn build_sand_base_system_prompt(cloud_agents_enabled: bool) -> &'static str {
     if cloud_agents_enabled {

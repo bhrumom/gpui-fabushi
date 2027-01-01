@@ -354,32 +354,6 @@ pub const PROVIDER_COLOR_CODEX: u32 = 0xd6adf2;
 pub const PROVIDER_COLOR_CLAUDE: u32 = 0xd97757;
 pub const PROVIDER_COLOR_GROK: u32 = 0x6bc7d9;
 
-/// Resolves a deterministic visual accent color for any real AI provider ID.
-#[allow(dead_code)]
-pub fn provider_usage_accent_hex(provider_id: &str) -> u32 {
-    match provider_id.trim().to_ascii_lowercase().as_str() {
-        "codex" | "openai" | "openai_responses" => PROVIDER_COLOR_CODEX,
-        "claude" | "anthropic" => PROVIDER_COLOR_CLAUDE,
-        "grok" | "xai" => PROVIDER_COLOR_GROK,
-        "gemini" | "google" | "antigravity" => 0x42a0ff,
-        "deepseek" => 0x4f7bff,
-        "openrouter" => 0x7c6ff7,
-        "qwen" | "dashscope" => 0x7259f0,
-        "kimi" | "moonshot" => 0x31cf76,
-        "glm" | "zhipu" => 0x3ba6ff,
-        "minimax" => 0xf06b8e,
-        "mistral" => 0xf08a24,
-        "local" | "local_hermes" | "ollama" | "lmstudio" => 0x8c96a4,
-        other => {
-            const FALLBACKS: [u32; 6] =
-                [0x42a0ff, 0x31cf76, 0xf08a24, 0xd6adf2, 0x6bc7d9, 0xd97757];
-            let hash = other.bytes().fold(0usize, |acc, b| {
-                acc.wrapping_mul(31).wrapping_add(b as usize)
-            });
-            FALLBACKS[hash % FALLBACKS.len()]
-        }
-    }
-}
 
 fn is_synthetic_local_usage(provider_id: &str, model: &str) -> bool {
     let p = provider_id.trim().to_ascii_lowercase();
@@ -976,21 +950,7 @@ impl UsageAndCreditsState {
             .sum()
     }
 
-    /// Formats a USD figure into individual rolling-drum characters (kept for backward compatibility).
-    pub fn format_rolling_price_digits(usd: f64) -> Vec<char> {
-        let safe = if usd.is_finite() { usd.max(0.0) } else { 0.0 };
-        format!("${:.2}", safe).chars().collect()
-    }
 
-    /// Formats a real USD cost without hiding small positive sub-cent API spend.
-    pub fn format_cost_usd(usd: f64) -> String {
-        let safe = if usd.is_finite() { usd.max(0.0) } else { 0.0 };
-        if safe > 0.0 && safe < 0.01 {
-            format!("${:.4}", safe)
-        } else {
-            format!("${:.2}", safe)
-        }
-    }
 
     /// OpenBot localized USD formatting (`US$0.43`, `US$0.0039` in zh-CN; `$0.43`, `$0.0039` in en).
     pub fn format_usd_openbot(usd: f64, is_zh: bool) -> String {
@@ -1113,16 +1073,6 @@ impl UsageAndCreditsState {
         self.ledger = ledger;
     }
 
-    /// Recomputes usage analytics strictly from real Hermes server telemetry and/or real local
-    /// OpenBot SQLite `AgentUsageStore` host analytics.
-    pub fn apply_live_sources(
-        &mut self,
-        hermes: Option<&HermesUsageSummaryDto>,
-        openbot: Option<&HostAnalytics>,
-        range_days: u32,
-    ) {
-        self.apply_live_sources_with_local_fabushi(hermes, None, openbot, range_days);
-    }
 
     /// Recomputes full 1:1 OpenBot usage report from all real telemetry sources:
     /// 1) Remote/local Hermes server `GET /api/v1/hermes/usage`

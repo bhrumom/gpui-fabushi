@@ -54,16 +54,6 @@ impl Nsid {
         Ok(Self(input.to_owned()))
     }
 
-    /// Constructs an NSID from a regular DNS authority domain (e.g. `"example.com"`) and name.
-    pub fn from_authority_and_name(authority_domain: &str, name: &str) -> Result<Self> {
-        let reversed: Vec<String> = authority_domain
-            .split('.')
-            .rev()
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
-        let candidate = format!("{}.{name}", reversed.join("."));
-        Self::parse(&candidate)
-    }
 
     /// Returns the raw validated NSID string slice.
     pub fn as_str(&self) -> &str {

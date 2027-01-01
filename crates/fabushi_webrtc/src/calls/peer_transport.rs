@@ -713,76 +713,6 @@ impl WebRtcPeerTransport {
         (audio_rx, video_rx)
     }
 
-    /// Spawns a background loopback receiver task on this transport (safe with concurrent sends)
-    pub async fn spawn_loopback_receiver(this: Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
-        let (audio_rx_opt, video_rx_opt) = this.take_loopback_receivers().await;
-        let dc_rx_opt = this.loopback_dc_rx.lock().await.take();
-        if audio_rx_opt.is_none() && video_rx_opt.is_none() && dc_rx_opt.is_none() {
-            return None;
-        }
-        let depacketizer = Arc::clone(&this.depacketizer);
-        let ai_tap = Arc::clone(&this.ai_media_tap);
-        let on_audio = Arc::clone(&this.on_audio);
-        let on_video = Arc::clone(&this.on_video);
-        let on_dc = Arc::clone(&this.on_data_channel_message);
-        let speaker_muted = Arc::clone(&this.speaker_muted);
-        let sample_rate = this.config.audio_sample_rate;
-        let channels = this.config.audio_channels;
-
-        let handle = tokio::spawn(async move {
-            let mut audio_rx = audio_rx_opt;
-            let mut video_rx = video_rx_opt;
-            let mut dc_rx = dc_rx_opt;
-            loop {
-                tokio::select! {
-                    Some(rtp) = async {
-                        match audio_rx.as_mut() {
-                            Some(rx) => rx.recv().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        let samples = {
-                            let mut dep = depacketizer.lock();
-                            dep.depacketize(&rtp).ok()
-                        };
-                        if let Some(samples) = samples {
-                            if let Some(tap) = ai_tap.read().clone() {
-                                tap.on_incoming_pcm_frame(&samples, sample_rate, channels);
-                            }
-                            if !speaker_muted.load(Ordering::Relaxed) {
-                                if let Some(cb) = on_audio.read().clone() {
-                                    cb(&samples, sample_rate, channels);
-                                }
-                            }
-                        }
-                    }
-                    Some(frame) = async {
-                        match video_rx.as_mut() {
-                            Some(rx) => rx.recv().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        if let Some(cb) = on_video.read().clone() {
-                            cb(&frame);
-                        }
-                    }
-                    Some(dc_msg) = async {
-                        match dc_rx.as_mut() {
-                            Some(rx) => rx.recv().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        if let Some(cb) = on_dc.read().clone() {
-                            cb(&dc_msg.label, &dc_msg.data, dc_msg.is_string);
-                        }
-                    }
-                    else => break,
-                }
-            }
-        });
-        *this.loopback_rx_handle.lock() = Some(handle.abort_handle());
-        Some(handle)
-    }
 
     /// Receives next audio frame from MockLoopback channel, depacketizes it, and dispatches callbacks.
     /// Uses decoupled interior locks so concurrent `send_audio_pcm` / `send_video_frame` / `recv_loopback_video` never deadlock.
@@ -839,53 +769,6 @@ impl WebRtcPeerTransport {
         Err(WebRtcTransportError::ChannelClosed)
     }
 
-    /// Spawns the loopback receiver task to dispatch incoming packets to registered callbacks
-    pub fn start_loopback_receiver(
-        this: Arc<Mutex<Self>>,
-        mut audio_rx: mpsc::Receiver<RtpPacket>,
-        mut video_rx: mpsc::Receiver<VideoFrameData>,
-    ) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    Some(rtp) = audio_rx.recv() => {
-                        let (depacketizer, ai_tap, on_audio, sample_rate, channels) = {
-                            let guard = this.lock().await;
-                            (
-                                Arc::clone(&guard.depacketizer),
-                                Arc::clone(&guard.ai_media_tap),
-                                Arc::clone(&guard.on_audio),
-                                guard.config.audio_sample_rate,
-                                guard.config.audio_channels,
-                            )
-                        };
-                        let samples = {
-                            let mut dep = depacketizer.lock();
-                            dep.depacketize(&rtp).ok()
-                        };
-                        if let Some(samples) = samples {
-                            if let Some(tap) = ai_tap.read().clone() {
-                                tap.on_incoming_pcm_frame(&samples, sample_rate, channels);
-                            }
-                            if let Some(cb) = on_audio.read().clone() {
-                                cb(&samples, sample_rate, channels);
-                            }
-                        }
-                    }
-                    Some(frame) = video_rx.recv() => {
-                        let on_video = {
-                            let guard = this.lock().await;
-                            Arc::clone(&guard.on_video)
-                        };
-                        if let Some(cb) = on_video.read().clone() {
-                            cb(&frame);
-                        }
-                    }
-                    else => break,
-                }
-            }
-        })
-    }
 
     /// Receives next DataChannel message from MockLoopback channel and dispatches callback.
     pub async fn recv_loopback_data_channel(
@@ -931,9 +814,6 @@ impl WebRtcPeerTransport {
         *self.on_data_channel_message.write() = Some(cb);
     }
 
-    pub fn set_data_channel_open_callback(&self, cb: DataChannelOpenCallback) {
-        *self.on_data_channel_open.write() = Some(cb);
-    }
 
     /// Creates a named `RTCDataChannel` with the requested reliability semantics.
     /// In `Live` mode, call before `create_offer()` so SDP negotiation includes SCTP `m=application`.
@@ -1013,13 +893,6 @@ impl WebRtcPeerTransport {
         Ok(())
     }
 
-    pub fn has_data_channel(&self, label: &str) -> bool {
-        if self.mode == TransportMode::Live {
-            self.data_channels.read().contains_key(label)
-        } else {
-            self.loopback_open_channels.read().contains(label)
-        }
-    }
 
     pub fn data_channel_reliability(&self, label: &str) -> Option<DataChannelReliability> {
         self.data_channel_reliability.read().get(label).copied()
@@ -1151,13 +1024,7 @@ impl WebRtcPeerTransport {
         Err(WebRtcTransportError::ChannelClosed)
     }
 
-    pub fn set_loopback_audio_tx(&self, tx: mpsc::Sender<RtpPacket>) {
-        *self.loopback_audio_tx.write() = Some(tx);
-    }
 
-    pub fn set_loopback_video_tx(&self, tx: mpsc::Sender<VideoFrameData>) {
-        *self.loopback_video_tx.write() = Some(tx);
-    }
 
     fn set_state(&self, new_state: PeerConnectionState) {
         *self.state.write() = new_state;
@@ -1194,9 +1061,6 @@ impl WebRtcPeerTransport {
         self.speaker_muted.store(muted, Ordering::Relaxed);
     }
 
-    pub fn is_speaker_muted(&self) -> bool {
-        self.speaker_muted.load(Ordering::Relaxed)
-    }
 
     pub fn local_sdp(&self) -> Option<String> {
         self.local_sdp_cache.read().clone()
@@ -1432,37 +1296,7 @@ impl WebRtcPeerTransport {
         Ok(())
     }
 
-    /// Delivers an incoming RTP packet directly into depacketizer and callbacks (for testing)
-    pub fn deliver_incoming_rtp(&self, packet: &RtpPacket) -> Result<(), WebRtcTransportError> {
-        let samples = {
-            let mut dep = self.depacketizer.lock();
-            dep.depacketize(packet)?
-        };
-        if let Some(tap) = self.ai_media_tap.read().clone() {
-            tap.on_incoming_pcm_frame(
-                &samples,
-                self.config.audio_sample_rate,
-                self.config.audio_channels,
-            );
-        }
-        if !self.speaker_muted.load(Ordering::Relaxed) {
-            if let Some(cb) = self.on_audio.read().clone() {
-                cb(
-                    &samples,
-                    self.config.audio_sample_rate,
-                    self.config.audio_channels,
-                );
-            }
-        }
-        Ok(())
-    }
 
-    /// Delivers an incoming video frame directly into callbacks (for testing)
-    pub fn deliver_incoming_video(&self, frame: &VideoFrameData) {
-        if let Some(cb) = self.on_video.read().clone() {
-            cb(frame);
-        }
-    }
 
     pub fn state(&self) -> PeerConnectionState {
         *self.state.read()

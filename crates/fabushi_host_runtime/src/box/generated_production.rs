@@ -213,9 +213,6 @@ impl<Ctx> BoxMcpControlClient<Ctx> for ProductionBoxControlClient {
     }
 }
 
-pub const BOX_GENERATED_PROTOBUF_VERSION: &str = "1.10.1";
-pub const BOX_GENERATED_CONNECT_VERSION: &str = "1.6.1";
-pub const BOX_GENERATED_CONNECT_NODE_VERSION: &str = "1.6.1";
 pub const SHELL_STREAM_FIELD_NUMBER: u32 = 14;
 pub const BACKGROUND_SHELL_SPAWN_FIELD_NUMBER: u32 = 16;
 pub const SHELL_STREAM_TIMEOUT_BEHAVIOR_BACKGROUND: i32 = 2;

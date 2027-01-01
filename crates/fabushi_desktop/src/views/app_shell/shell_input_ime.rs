@@ -595,10 +595,6 @@ impl AppShell {
         self.resolve_input_target(cx) == ShellInputTarget::SettingsInput
     }
 
-    /// Returns `true` when `TasksWorkspace` (TaskCenter / McpTools) holds an active studio text target.
-    pub fn is_studio_input_active(&self, cx: &App) -> bool {
-        self.resolve_input_target(cx) == ShellInputTarget::StudioInput
-    }
 
     /// Returns `true` when a shell modal, login modal, overlay, drawer, or popover visually
     /// occludes `BrowserWorkspace`.
@@ -665,10 +661,6 @@ impl AppShell {
                 && self.sidebar.read(cx).is_plus_menu_open)
     }
 
-    /// Returns `true` when `CommunityWorkspace` is active and holds the top-Z text input target.
-    pub fn is_community_input_active(&self, cx: &App) -> bool {
-        self.resolve_input_target(cx) == ShellInputTarget::CommunityInput
-    }
 
     /// Returns `true` when an embedded browser surface (`CefEngineSurface`, `CdpViewportSurface`,
     /// or native `WKWebView`) holds focus—either inside standalone `BrowserWorkspace`, the Right
@@ -716,18 +708,7 @@ impl AppShell {
         false
     }
 
-    /// Returns `true` when `ActiveWorkspacePanel::OpenBot` is active without an occluding shell modal.
-    pub fn is_openbot_workspace_input_active(&self, cx: &App) -> bool {
-        self.resolve_input_target(cx) == ShellInputTarget::OpenBotInput
-    }
 
-    /// Returns `true` when the `ComputerWorkbench` overlay's Remote Terminal, PTY, or Remote Desktop captures keyboard input.
-    pub fn is_computer_workbench_input_active(&self, cx: &App) -> bool {
-        matches!(
-            self.resolve_input_target(cx),
-            ShellInputTarget::ComputerTerminal(_) | ShellInputTarget::ComputerDesktop(_)
-        )
-    }
 
     /// Routes window-level `KeyDownEvent` directly to the active remote desktop session when
     /// `ComputerWorkbench` is open on `DesktopScreen` with keyboard capture enabled.
@@ -850,11 +831,6 @@ impl AppShell {
         self.resolve_input_target(cx) == ShellInputTarget::BotAssistCard
     }
 
-    /// Returns `true` when in-chat transcript search (`ConversationStage::search_open`) is the
-    /// active top-Z input target on the visible `Chats` workspace panel.
-    pub fn is_stage_search_active(&self, cx: &App) -> bool {
-        self.resolve_input_target(cx) == ShellInputTarget::StageSearch
-    }
 
     /// Returns `true` when Apple Messages inline Compose mode (`收件人:`) should receive keyboard & IME input.
     pub fn is_apple_compose_input_active(&self, cx: &App) -> bool {
@@ -886,10 +862,6 @@ impl AppShell {
         self.content_hub.read(cx).publish_modal.has_focused_field()
     }
 
-    /// Returns `true` when `PublishReviewModal` is the active top-Z IME/shortcut target (Z #14).
-    pub fn is_publish_review_modal_ime_target(&self, cx: &App) -> bool {
-        self.resolve_input_target(cx) == ShellInputTarget::PublishReviewModal
-    }
 
     /// Returns `true` when a `ContentHubWorkspace` search bar or sidebar-adjacent Quick Drawer
     /// search bar is focused AND not occluded by any higher-Z target.
@@ -4346,11 +4318,6 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Commits IME replacement text (equivalent to `EntityInputHandler::replace_text_in_range`),
-    /// arming the 80ms post-commit Enter fence strictly when the active target was composing.
-    pub fn commit_replace_text_in_range(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.commit_replace_text_in_utf16_range(None, text, cx);
-    }
 
     /// Commits IME replacement text for an optional UTF-16 `range_utf16` (including empty-string
     /// deletion `text == ""` emitted by macOS/Wayland/X11/Windows IMEs when pressing Backspace /

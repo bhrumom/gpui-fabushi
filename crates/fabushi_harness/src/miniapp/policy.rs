@@ -60,19 +60,6 @@ pub enum MiniAppApprovalMode {
 }
 
 impl MiniAppApprovalMode {
-    pub fn parse_lossy(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "prompt" => Self::Prompt,
-            "smart_approve" | "smart" => Self::SmartApprove,
-            "yolo" => Self::Yolo,
-            "ask_once" | "once" => Self::AskOnce,
-            "session_allow" | "session" => Self::SessionAllow,
-            "permanent_allow" | "always" | "permanent" => Self::PermanentAllow,
-            "strict" => Self::Strict,
-            "deny" => Self::Deny,
-            _ => Self::Prompt,
-        }
-    }
 }
 
 /// Input to [`evaluate_miniapp_tool_call`].

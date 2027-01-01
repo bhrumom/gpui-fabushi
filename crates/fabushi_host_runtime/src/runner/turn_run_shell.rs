@@ -315,9 +315,6 @@ impl TurnRunShell {
         self.active.as_ref().map(|run| &run.owner)
     }
 
-    pub fn has_active_run(&self) -> bool {
-        self.active.is_some()
-    }
 
     pub fn mark_dispatched(&mut self, owner: &TurnOwnerToken) -> Result<(), TurnRunShellError> {
         self.require_owner_mut(owner)?.dispatched = true;
@@ -420,42 +417,6 @@ impl TurnRunShell {
         Ok(())
     }
 
-    pub fn checkpoint_boundary(
-        &mut self,
-        owner: &TurnOwnerToken,
-    ) -> Result<CheckpointBoundary, TurnRunShellError> {
-        let quiescing = self.quiescing_for_upgrade;
-        let loop_cancellation = self.tool_loop_gate.cancellation(owner)?;
-        let run = self.require_owner_mut(owner)?;
-        if let Some(cancellation) = loop_cancellation {
-            if run.cancellation.is_none() {
-                run.cancellation = Some(cancellation);
-            }
-        }
-        if run.awaiting_user_selection {
-            let cancellation = run
-                .cancellation
-                .clone()
-                .unwrap_or_else(|| TurnCancellation {
-                    intentional: true,
-                    reason: "awaiting user selection".into(),
-                });
-            return Ok(CheckpointBoundary::Cancel(cancellation));
-        }
-        if quiescing {
-            run.quiesced_for_upgrade = true;
-            let cancellation = TurnCancellation {
-                intentional: true,
-                reason: "quiescing for forced host upgrade".into(),
-            };
-            run.cancellation = Some(cancellation.clone());
-            return Ok(CheckpointBoundary::Cancel(cancellation));
-        }
-        if let Some(cancellation) = run.cancellation.clone() {
-            return Ok(CheckpointBoundary::Cancel(cancellation));
-        }
-        Ok(CheckpointBoundary::Continue)
-    }
 
     pub fn cancellation(
         &self,
@@ -464,9 +425,6 @@ impl TurnRunShell {
         Ok(self.require_owner(owner)?.cancellation.as_ref())
     }
 
-    pub fn owns_final_state(&self, owner: &TurnOwnerToken) -> bool {
-        self.active.as_ref().is_some_and(|run| &run.owner == owner)
-    }
 
     pub fn finish_completed(
         &mut self,

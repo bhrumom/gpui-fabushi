@@ -463,10 +463,6 @@ impl RelayService {
 }
 
 impl RelayService {
-    /// Configures the maximum number of tracked upstream PDS hosts accepted via public `requestCrawl`.
-    pub fn set_max_tracked_hosts(&self, max: usize) {
-        self.max_tracked_hosts.store(max.max(1), Ordering::Relaxed);
-    }
 
     /// Registers an upstream PDS host via public `requestCrawl`, enforcing bounded tracked-host
     /// caps and sliding-window burst rate limiting BEFORE DNS-SSRF resolution (when `!dev_mode`).
@@ -707,31 +703,6 @@ impl RelayService {
         Ok(rec.to_host_info())
     }
 
-    /// Admin: updates whether a host uses trusted or baseline sliding-window limits.
-    pub fn admin_set_host_trusted(
-        &self,
-        hostname: &str,
-        trusted: bool,
-        custom_limits: Option<HostRateLimits>,
-    ) -> RelayResult<HostInfo> {
-        let normalized = validate_pds_host(hostname, self.config.dev_mode)
-            .unwrap_or_else(|_| hostname.trim().to_ascii_lowercase());
-        let limits = custom_limits.unwrap_or(if trusted {
-            self.config.trusted_limits
-        } else {
-            self.config.baseline_limits
-        });
-        if !self.store.update_host_limits(&normalized, trusted, limits)? {
-            return Err(RelayError::HostNotFound(format!(
-                "unknown host '{normalized}'"
-            )));
-        }
-        let rec = self
-            .store
-            .get_host(&normalized)?
-            .ok_or_else(|| RelayError::HostNotFound(normalized))?;
-        Ok(rec.to_host_info())
-    }
 
     /// Admin: marks a repository taken down (`active=false, status=takendown`) and emits a global `#account` event.
     pub fn admin_takedown_repo(&self, did: &Did) -> RelayResult<GetRepoStatusOutput> {

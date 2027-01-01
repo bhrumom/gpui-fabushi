@@ -249,15 +249,6 @@ impl<E: PromptExecutor> PromptExecutor for DiskPressureReminderMiddleware<E> {
     }
 }
 
-pub fn create_disk_pressure_reminder_middleware<E: PromptExecutor>(
-    executor: E,
-    episode_id: impl Into<String>,
-) -> DiskPressureReminderMiddleware<E> {
-    DiskPressureReminderMiddleware {
-        inner_executor: executor,
-        episode_id: episode_id.into(),
-    }
-}
 
 pub struct SendMessageReminderMiddleware<E> {
     pub inner_executor: E,
@@ -310,15 +301,3 @@ impl<E: PromptExecutor> PromptExecutor for SendMessageReminderMiddleware<E> {
     }
 }
 
-pub fn create_send_message_reminder_middleware<E: PromptExecutor>(
-    executor: E,
-    threshold: Option<usize>,
-    early_result_threshold: Option<usize>,
-) -> SendMessageReminderMiddleware<E> {
-    SendMessageReminderMiddleware {
-        inner_executor: executor,
-        threshold: threshold.unwrap_or(DEFAULT_SEND_MESSAGE_REMINDER_THRESHOLD),
-        early_result_threshold: early_result_threshold
-            .unwrap_or(DEFAULT_EARLY_RESULT_REMINDER_THRESHOLD),
-    }
-}

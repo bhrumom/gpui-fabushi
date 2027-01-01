@@ -8,9 +8,6 @@ use std::sync::Arc;
 pub const AUDIO_SAMPLE_RATE_HZ: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
 pub const AUDIO_FRAME_DURATION_MS: u32 = 20;
-pub const AUDIO_SAMPLES_PER_20MS_FRAME: usize =
-    (AUDIO_SAMPLE_RATE_HZ as usize * AUDIO_CHANNELS as usize * AUDIO_FRAME_DURATION_MS as usize)
-        / 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioPcmFrame {
@@ -274,15 +271,5 @@ impl AudioPipeline {
         self.remote_speaker_muted.load(Ordering::SeqCst)
     }
 
-    pub fn push_capture_frame(&self, frame: AudioPcmFrame) {
-        let mut q = self.capture_queue.lock();
-        if q.len() >= 128 {
-            q.pop_front();
-        }
-        q.push_back(frame);
-    }
 
-    pub fn pop_capture_frame(&self) -> Option<AudioPcmFrame> {
-        self.capture_queue.lock().pop_front()
-    }
 }

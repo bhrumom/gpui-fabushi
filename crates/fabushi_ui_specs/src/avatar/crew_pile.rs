@@ -267,13 +267,6 @@ impl CrewPile {
         }
     }
 
-    pub fn start_faces(&self) -> Vec<CrewFace> {
-        if let Some(film) = &self.recorded {
-            film.faces.clone()
-        } else {
-            self.bodies.iter().map(|b| b.face).collect()
-        }
-    }
 
     pub fn reduced_motion_summary(&self) -> CrewReducedMotionSummary {
         let max_squash = self
@@ -560,35 +553,6 @@ impl CrewPile {
         Some(target_idx)
     }
 
-    pub fn pointer_release(&mut self, index: usize, throw_vx: Option<f64>, throw_vy: Option<f64>) {
-        if self.reduced {
-            return;
-        }
-        let time_now = self.time;
-        let mut schedule_idle = false;
-        if let Some(body) = self.bodies.get_mut(index) {
-            body.pinned = false;
-            wake(body);
-            if let Some(vx) = throw_vx {
-                body.vx = vx.clamp(-3600.0, 3600.0);
-            }
-            if let Some(vy) = throw_vy {
-                body.vy = vy.clamp(-3600.0, 3600.0);
-            }
-            body.tilt_speed += body.vx * TILT_KICK * 0.25;
-            if body.member.reacts && body.vx.hypot(body.vy) > STARTLE_SPEED {
-                body.face.state = CrewFaceState::Wide;
-                schedule_idle = true;
-            }
-        }
-        if schedule_idle {
-            self.events.push(ScheduledCrewEvent::SetFaceState {
-                at: time_now + 0.35,
-                body_index: index,
-                state: CrewFaceState::Idle,
-            });
-        }
-    }
 
     pub fn pointer_repel(&mut self, pit_x: f64, pit_y: f64, radius: f64, strength: f64) {
         if self.reduced || radius <= 0.0 || strength <= 0.0 {

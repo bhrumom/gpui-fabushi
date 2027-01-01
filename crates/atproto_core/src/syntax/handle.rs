@@ -168,16 +168,7 @@ impl Handle {
         self.0.len() <= Self::MAX_DNS_TXT_LEN
     }
 
-    /// Returns the `_atproto.<normalized-handle>` DNS TXT lookup name.
-    pub fn dns_txt_query_name(&self) -> String {
-        format!("_atproto.{}", self.normalized_str())
-    }
 
-    /// Returns the `https://<normalized-handle>/.well-known/atproto-did` URL.
-    pub fn well_known_url(&self, use_http_dev: bool) -> String {
-        let scheme = if use_http_dev { "http" } else { "https" };
-        format!("{scheme}://{}/.well-known/atproto-did", self.normalized_str())
-    }
 
     /// End-to-end pure bidirectional handle verification against a DID Document and DNS/HTTPS candidates.
     pub fn verify_bidirectional<S: AsRef<str>>(

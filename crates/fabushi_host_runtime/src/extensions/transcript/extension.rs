@@ -25,16 +25,6 @@ use crate::transcript_mutation_events::{
     TRANSCRIPT_MUTATION_ORIGIN_KEY, TranscriptMutationSubscription, subscribe_transcript_mutations,
 };
 
-pub const TRANSCRIPT_EXTENSION_ID: &str = "transcript";
-pub const TRANSCRIPT_EXTENSION_DEPENDENCIES: &[&str] = &[
-    "attachments",
-    "content-search",
-    "memory",
-    "session",
-    "telemetry",
-    "trays",
-    "turn-execution",
-];
 
 pub const TRANSCRIPT_PROFILE_CHANGED_TOPIC: &str = "transcript.profile-changed";
 pub const TRANSCRIPT_TIMELINE_EVENT_TOPIC: &str = "transcript.timeline-event";
@@ -179,13 +169,7 @@ impl TranscriptExtension {
         Arc::clone(&self.roster_emit)
     }
 
-    pub fn event_bridge(&self) -> Option<TranscriptExtensionEventBridge> {
-        self.events.clone()
-    }
 
-    pub fn profile_watch_active(&self) -> bool {
-        self.profile_watch.is_some()
-    }
 
     pub fn profile_watch_error(&self) -> Option<&str> {
         self.profile_watch_error.as_deref()
@@ -211,13 +195,6 @@ impl Drop for TranscriptExtension {
     }
 }
 
-pub fn start_transcript_extension(
-    root_dir: &Path,
-    sessions: Arc<ProductionSessionWorkers>,
-    event_sink: RosterEventSink,
-) -> TranscriptExtension {
-    start_transcript_extension_with_event_bridge(root_dir, sessions, event_sink, None)
-}
 
 fn start_transcript_extension_with_event_bridge(
     root_dir: &Path,
@@ -346,67 +323,3 @@ pub fn bind_runner_outline_stream_events(
     })
 }
 
-pub fn start_production_transcript_extension(
-    root_dir: &Path,
-    sessions: Arc<ProductionSessionWorkers>,
-    deps: TranscriptExtensionDeps,
-) -> TranscriptExtension {
-    let events = TranscriptExtensionEventBridge::new(deps.events.clone());
-    let roster_events = deps.events.clone();
-    let mut extension = start_transcript_extension_with_event_bridge(
-        root_dir,
-        sessions,
-        Arc::new(move |event| roster_events.publish(event)),
-        Some(events.clone()),
-    );
-    extension
-        .manager
-        .set_production_services(TranscriptManagerServices {
-            telemetry: Arc::clone(&deps.telemetry.brain),
-            product_analytics: deps.telemetry.analytics.clone(),
-            trace_flusher: deps.telemetry.api(),
-            memory: deps.memory.clone(),
-            content_search: Arc::clone(&deps.content_search),
-            attachments: Arc::clone(&deps.attachments),
-            trays: Arc::clone(&deps.trays),
-        })
-        .expect("Transcript production services must be configured exactly once");
-    extension
-        .manager
-        .set_turn_execution(TranscriptTurnExecutionPort::new(Arc::clone(
-            &deps.turn_execution,
-        )));
-    let automation_events = events.clone();
-    extension
-        .manager
-        .set_automation_config_changed_observer(Some(Arc::new(move || {
-            automation_events.automation_config_changed();
-        })));
-    let channel_config_events = events.clone();
-    extension
-        .manager
-        .set_channel_config_changed_observer(Some(Arc::new(move || {
-            channel_config_events.channel_config_changed();
-        })));
-    let listener_events = events.clone();
-    extension
-        .manager
-        .set_listener_connect_observer(Some(Arc::new(move |agent_id, platform| {
-            listener_events.listener_connect_card(agent_id, platform);
-        })));
-    let outline_stream_subscription =
-        bind_runner_outline_stream_events(&deps.events, Arc::clone(&extension.roster_emit));
-    let lifecycle_events = events.clone();
-    extension
-        .manager
-        .set_agent_run_lifecycle_observer(Some(Arc::new(move |event_type, request_id| {
-            if event_type == "started" {
-                lifecycle_events.run_started(request_id);
-            } else if event_type == "ended" {
-                lifecycle_events.run_ended(request_id);
-            }
-        })));
-    extension.deps = Some(deps);
-    extension._outline_stream_subscription = Some(outline_stream_subscription);
-    extension
-}

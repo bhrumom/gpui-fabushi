@@ -177,10 +177,6 @@ impl HostBridgeDispatcher {
         self
     }
 
-    pub fn with_skills_manager(mut self, skills: Arc<FabushiSkillsManager>) -> Self {
-        self.skills_manager = Some(skills);
-        self
-    }
 
     /// Attaches a real keyring backend (e.g. `OsKeyringProvider::new()` in production).
     pub fn with_vault_backend(mut self, backend: Arc<dyn KeyringBackend>) -> Self {
@@ -229,11 +225,6 @@ impl HostBridgeDispatcher {
         *self.host_server_url.write() = normalized;
     }
 
-    /// Builder variant of [`Self::set_host_server_url`].
-    pub fn with_host_server_url(mut self, url: impl Into<String>) -> Self {
-        *self.host_server_url.get_mut() = normalize_host_server_base_url(&url.into());
-        self
-    }
 
     /// Returns the normalized connected Fabushi server base URL (without trailing `/`), if set.
     pub fn host_server_url(&self) -> Option<String> {
@@ -244,16 +235,7 @@ impl HostBridgeDispatcher {
         self.auth_payment_delegate.read().clone()
     }
 
-    pub fn with_approvals(mut self, approvals: Arc<ApprovalLedger>) -> Self {
-        self.approvals = approvals;
-        self
-    }
 
-    pub fn with_root_capability(mut self, token: CapabilityToken) -> Self {
-        self.root_capability = token;
-        self.capability_cache.get_mut().clear();
-        self
-    }
 
     pub fn set_offline_mode(&self, offline: bool) {
         self.offline_mode.store(offline, Ordering::Relaxed);
@@ -263,9 +245,6 @@ impl HostBridgeDispatcher {
         self.offline_mode.load(Ordering::Relaxed)
     }
 
-    pub fn set_takeover_active(&self, active: bool) {
-        self.takeover_active.store(active, Ordering::Relaxed);
-    }
 
     pub fn wasm_runtime(&self) -> &WasmLogicRuntime {
         &self.wasm_runtime

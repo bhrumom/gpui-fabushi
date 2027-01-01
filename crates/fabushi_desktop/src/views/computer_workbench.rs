@@ -736,21 +736,6 @@ impl ComputerWorkbench {
         self.enqueue_command(WorkbenchCommand::ReconnectNow);
     }
 
-    pub fn sync_lease(
-        &mut self,
-        device: HostDeviceSpec,
-        frame_source: Option<String>,
-        connected: bool,
-    ) {
-        self.device = device;
-        self.update_frame_url(frame_source);
-        self.is_connected = connected;
-        self.connection_state = if connected {
-            StreamConnectionState::Connected
-        } else {
-            StreamConnectionState::Disconnected { reason: None }
-        };
-    }
 
     pub fn set_target_node(&mut self, node: &ComputerNodeDto) {
         if self.node_id.as_deref() != Some(node.node_id.as_str()) {
@@ -1168,12 +1153,6 @@ impl ComputerWorkbench {
     }
     pub fn toggle_mute_remote_speaker(&mut self) {
         self.stream_settings.mute_remote_speaker = !self.stream_settings.mute_remote_speaker;
-        self.enqueue_command(WorkbenchCommand::SetStreamSettings(
-            self.stream_settings.clone(),
-        ));
-    }
-    pub fn toggle_mic_passthrough(&mut self) {
-        self.stream_settings.mic_passthrough = !self.stream_settings.mic_passthrough;
         self.enqueue_command(WorkbenchCommand::SetStreamSettings(
             self.stream_settings.clone(),
         ));

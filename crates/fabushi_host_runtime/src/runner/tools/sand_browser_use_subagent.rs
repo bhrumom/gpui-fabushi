@@ -41,24 +41,4 @@ fn normalized_subagent_type(value: &str) -> String {
         .collect()
 }
 
-pub fn is_browser_use_subagent_type(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        normalized_subagent_type(value) == normalized_subagent_type(BROWSER_USE_SUBAGENT_TYPE)
-    })
-}
 
-pub fn create_sand_browser_use_subagent_config() -> SandBrowserUseSubagentConfig {
-    SandBrowserUseSubagentConfig {
-        subagent_type: SandSubagentType {
-            r#type: SandCustomSubagentType {
-                case: "custom",
-                value: SandSubagentTypeValue {
-                    name: BROWSER_USE_SUBAGENT_TYPE.to_string(),
-                },
-            },
-        },
-        description: BROWSER_USE_SUBAGENT_DESCRIPTION,
-        preserve_task_tool: false,
-        subagent_source: "builtin",
-    }
-}

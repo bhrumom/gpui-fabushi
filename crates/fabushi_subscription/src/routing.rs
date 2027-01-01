@@ -565,10 +565,6 @@ impl HostedRoutingPool {
         }
     }
 
-    /// Strict construction from the current process environment.
-    pub fn try_from_env() -> Result<Self, SubscriptionError> {
-        Self::try_from_env_lookup(|k| std::env::var(k).ok())
-    }
 
     /// Best-effort construction from the current process environment.
     pub fn from_env() -> Self {

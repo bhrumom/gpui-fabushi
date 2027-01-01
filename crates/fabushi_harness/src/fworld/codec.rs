@@ -313,12 +313,6 @@ impl OwnedFWorld {
         section_slice(self.raw.as_slice(), self.sections[SECTION_LIGHTS])
     }
 
-    /// Raw UTF-8 JSON bytes of `SECTION_META_JSON`.
-    #[inline]
-    pub fn meta_raw_bytes(&self) -> &[u8] {
-        let s = section_slice(self.raw.as_slice(), self.sections[SECTION_META_JSON]);
-        &s[..self.header.meta_json_len as usize]
-    }
 
     #[inline]
     pub fn header(&self) -> &FWorldHeader {
@@ -409,13 +403,6 @@ impl OwnedFWorld {
         self.vertex((mesh.vertex_offset as usize).checked_add(local_idx as usize)?)
     }
 
-    /// Iterates over all packed vertices in order.
-    #[inline]
-    pub fn vertices_iter(&self) -> impl ExactSizeIterator<Item = FWorldVertex24> + '_ {
-        self.vertices_raw_bytes()
-            .chunks_exact(FWorldVertex24::BYTE_SIZE)
-            .map(FWorldVertex24::from_le_bytes)
-    }
 
     /// Reads index `idx` (`u32`, mesh-local `0..mesh.vertex_count`).
     #[inline]
@@ -426,23 +413,7 @@ impl OwnedFWorld {
         Some(read_u32_le(slice, 0))
     }
 
-    /// Iterates over all `u32` indices.
-    #[inline]
-    pub fn indices_iter(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
-        self.indices_raw_bytes()
-            .chunks_exact(4)
-            .map(|c| read_u32_le(c, 0))
-    }
 
-    /// Iterates over the mesh-local `u32` indices of `mesh`.
-    #[inline]
-    pub fn mesh_indices(&self, mesh: &FWorldMeshDesc) -> impl ExactSizeIterator<Item = u32> + '_ {
-        let start = (mesh.first_index as usize) * 4;
-        let end = start + (mesh.index_count as usize) * 4;
-        self.indices_raw_bytes()[start..end]
-            .chunks_exact(4)
-            .map(|c| read_u32_le(c, 0))
-    }
 
     /// Reads instance `idx` directly from the 64B-aligned backing buffer.
     #[inline]

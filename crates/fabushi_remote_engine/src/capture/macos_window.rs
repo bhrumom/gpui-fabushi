@@ -466,11 +466,6 @@ mod imp {
             (self.handle_id != 0).then_some((self.handle_id, self.last_seen_seq))
         }
 
-        /// Blocks up to `timeout_ms` until the persistent `SCStream` pushes a dirty frame newer
-        /// than `self.last_seen_seq` (or returns `false` on timeout / stream stop).
-        pub fn wait_for_new_frame(&self, timeout_ms: u32) -> bool {
-            wait_for_stream_handle_frame(self.handle_id, self.last_seen_seq, timeout_ms)
-        }
 
         /// Polls the latest dirty RGBA8 frame from the persistent `SCStream` without blocking.
         /// Returns `Ok(None)` when the window has not produced a new dirty frame since the last poll.
@@ -710,20 +705,6 @@ mod imp {
     }
 }
 
-/// Applies private-mode foreign-region and sensitive-field black masking to an RGBA screenshot.
-pub fn mask_private_window_rgba(
-    img: &mut image::RgbaImage,
-    allowed_rects: &[[i32; 4]],
-    sensitive_rects: &[[i32; 4]],
-) {
-    let (w, h) = img.dimensions();
-    if !allowed_rects.is_empty() {
-        crate::platform_guards::mask_rgba_outside_allowed_rects(img.as_mut(), w, h, allowed_rects);
-    }
-    if !sensitive_rects.is_empty() {
-        crate::platform_guards::mask_rgba_sensitive_rects(img.as_mut(), w, h, sensitive_rects);
-    }
-}
 
 #[cfg(target_os = "macos")]
 pub use imp::{

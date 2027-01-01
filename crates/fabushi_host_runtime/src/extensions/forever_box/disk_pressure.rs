@@ -18,9 +18,6 @@ use super::disk_pressure_guard::{
     DiskPressureSampleListener, DiskVolumeRoot, read_disk_volume_snapshots,
 };
 
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct SandDiskPressureLedgerError(pub String);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LedgerPending {

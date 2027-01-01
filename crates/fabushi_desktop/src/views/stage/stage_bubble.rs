@@ -70,7 +70,6 @@ pub const OPENBOT_GROUPED_GAP_PX: f32 = 4.0;
 pub const OPENBOT_BUBBLE_RADIUS_OUTER_PX: f32 = 22.0;
 pub const OPENBOT_BUBBLE_RADIUS_GROUPED_PX: f32 = 6.0;
 pub const OPENBOT_ERROR_PRE_MAX_HEIGHT_PX: f32 = 160.0;
-pub const OPENBOT_REPLY_QUOTE_BORDER_PX: f32 = 2.0;
 pub const OPENBOT_REPLY_QUOTE_MAX_HEIGHT_PX: f32 = 60.0;
 pub const OPENBOT_BESIDE_ACTIONS_RESERVE_PX: f32 = 120.0;
 
@@ -1132,62 +1131,6 @@ pub struct BotAssistRenderContext<'a> {
     pub agent_name: Option<&'a str>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_message_row_1to1<V: 'static>(
-    msg: &MessageItemModel,
-    meta: Option<&MessageRichMeta>,
-    active_fabushi_bot: Option<&FabushiBotSummaryDto>,
-    group: BubbleGroupLayout,
-    stage_w: f32,
-    is_selected: bool,
-    has_any_selection: bool,
-    reaction_overlay_mode: Option<ReactionOverlayMode>,
-    reaction_overlay_layout: ReactionOverlayLayout,
-    bubble_widths_probe: Option<Rc<RefCell<HashMap<u64, f32>>>>,
-    bubble_bounds_probe: Option<Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>>,
-    row_heights_probe: Option<Rc<RefCell<HashMap<u64, f32>>>>,
-    highlight_alpha: f32,
-    is_unread_anchor: bool,
-    date_divider_label: Option<&str>,
-    revealed_spoilers: &HashSet<(u64, usize)>,
-    expanded_quotes: &HashSet<(u64, usize)>,
-    copied_code_msg: Option<u64>,
-    bot_assist: Option<BotAssistRenderContext<'_>>,
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    window: &Window,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, BubbleUiAction, &mut Context<V>) + Clone + 'static,
-) -> AnyElement {
-    render_message_row_apple(
-        msg,
-        meta,
-        active_fabushi_bot,
-        group,
-        stage_w,
-        is_selected,
-        has_any_selection,
-        false,
-        false,
-        reaction_overlay_mode,
-        reaction_overlay_layout,
-        bubble_widths_probe,
-        bubble_bounds_probe,
-        row_heights_probe,
-        highlight_alpha,
-        is_unread_anchor,
-        date_divider_label,
-        revealed_spoilers,
-        expanded_quotes,
-        copied_code_msg,
-        bot_assist,
-        palette,
-        lang_id,
-        window,
-        cx,
-        on_action,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_message_row_apple<V: 'static>(

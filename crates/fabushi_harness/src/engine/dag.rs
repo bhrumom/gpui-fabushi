@@ -357,17 +357,6 @@ impl DagExecutionPlan {
         }
     }
 
-    pub fn is_all_terminal(&self) -> bool {
-        self.nodes.values().all(|n| {
-            matches!(
-                n.status,
-                DagTaskStatus::Completed
-                    | DagTaskStatus::Skipped
-                    | DagTaskStatus::Failed
-                    | DagTaskStatus::Cancelled
-            )
-        })
-    }
 
     pub fn has_failures(&self) -> bool {
         self.nodes

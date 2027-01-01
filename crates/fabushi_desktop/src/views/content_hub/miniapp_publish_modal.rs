@@ -384,71 +384,7 @@ impl MiniAppPublishModalState {
         };
     }
 
-    pub fn open_for_bot_consent(
-        &mut self,
-        draft: SubmissionDraft,
-        provider: ReviewQuotaProviderInfo,
-    ) {
-        self.clear_all_preedits();
-        self.is_open = true;
-        self.active_tab = match draft.distribution_kind {
-            HarnessDistributionKind::HostedUrl => MiniAppStudioTab::Website,
-            HarnessDistributionKind::FappBundle => MiniAppStudioTab::FappPackage,
-        };
-        if let Some(ref hw) = draft.manifest.hosted_web {
-            self.website_url.set_text(hw.launch_url.clone());
-            self.site_name.set_text(draft.manifest.name.clone());
-            self.site_description.set_text(draft.manifest.description.clone());
-            self.site_category.set_text(draft.manifest.category.clone());
-            self.site_icon_url
-                .set_text(hw.icon_url.clone().unwrap_or_default());
-            self.site_attribution.set_text(hw.attribution_text.clone());
-        }
-        if let Some(ref p) = draft.project_dir.as_ref().or(draft.fapp_path.as_ref()) {
-            self.package_path.set_text(p.to_string_lossy().into_owned());
-        }
-        self.pending_bot_consent_draft_id = Some(draft.draft_id.clone());
-        self.active_draft = Some(draft);
-        self.provider_info = Some(provider);
-        self.focused_field = None;
-        self.is_reviewing = false;
-        self.is_submitting_store = false;
-        self.last_published = None;
-        self.error_message = None;
-        self.status_notice = None;
-    }
 
-    pub fn apply_website_inspection(&mut self, report: WebsiteInspectionReport) {
-        self.website_url.set_text(report.final_url.clone());
-        self.site_name.set_text(report.suggested_manifest.name.clone());
-        self.site_description
-            .set_text(report.suggested_manifest.description.clone());
-        self.site_category
-            .set_text(report.suggested_manifest.category.clone());
-        let tagline = report
-            .suggested_manifest
-            .listing
-            .as_ref()
-            .and_then(|l| l.tagline.clone())
-            .unwrap_or_default();
-        let tags = report
-            .suggested_manifest
-            .listing
-            .as_ref()
-            .map(|l| l.tags.join(", "))
-            .unwrap_or_default();
-        self.site_tagline.set_text(tagline);
-        self.site_tags.set_text(tags);
-        self.site_icon_url
-            .set_text(report.icon_url.clone().unwrap_or_default());
-        self.site_attribution.set_text(report.attribution_text.clone());
-        self.inspected_report = Some(report);
-        self.is_inspecting_site = false;
-        self.inspect_error = None;
-        self.active_draft = None;
-        self.last_published = None;
-        self.review_progress_log.clear();
-    }
 
     pub fn select_quick_category(&mut self, category_slug: &str) {
         let normalized = normalize_miniapp_category(category_slug);

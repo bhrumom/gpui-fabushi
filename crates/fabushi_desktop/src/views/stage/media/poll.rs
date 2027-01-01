@@ -9,14 +9,6 @@ use gpui::*;
 use gpui::prelude::FluentBuilder;
 
 // Upstream C++ constants from history_view_poll.cpp
-pub const K_SHOW_RECENT_VOTERS_COUNT: usize = 3;
-pub const K_ROTATE_SEGMENTS: usize = 8;
-pub const K_ROTATE_AMPLITUDE: f32 = 3.0;
-pub const K_SCALE_SEGMENTS: usize = 2;
-pub const K_SCALE_AMPLITUDE: f32 = 0.03;
-pub const K_ROLL_DURATION_MS: u64 = 400;
-pub const K_EXPIRING_VOTE_RESTRICTION_DURATION_MS: u64 = 600_000;
-pub const K_VOTE_RESTRICTION_TOAST_DURATION_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollType {
@@ -102,23 +94,6 @@ pub fn count_nice_percent(votes: &[i32], total: i32) -> Vec<i32> {
     result
 }
 
-/// CRC32 poll option shuffle hash from `history_view_poll.cpp:L202-L210`
-pub fn hash_poll_shuffle_value(user_id: u64, poll_id: u64, option: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    let bytes_uid = user_id.to_string();
-    let bytes_pid = poll_id.to_string();
-    for &b in bytes_uid.as_bytes().iter().chain(option).chain(bytes_pid.as_bytes()) {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
-}
 
 /// Slot machine reel symbols from `history_view_slot_machine.cpp:L25-L31`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,7 +105,6 @@ pub enum SlotReelSymbol {
 }
 
 pub const K_SLOT_WIN_VALUE: u8 = 64;
-pub const K_SLOT_SHIFTS: [usize; 3] = [3, 9, 15];
 
 /// Slot machine 3-reel outcome decoder from `history_view_slot_machine.cpp:L49-L68`
 pub fn decode_slot_machine_reels(value: u8) -> [SlotReelSymbol; 3] {

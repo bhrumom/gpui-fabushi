@@ -166,6 +166,27 @@ impl HttpClient {
         .await
     }
 
+    pub(crate) async fn get_authorized_text(
+        &self,
+        token: &str,
+        url: &str,
+    ) -> Result<String, HttpClientError> {
+        let client = self.client.clone();
+        let url = url.to_string();
+        let bearer = token.to_string();
+        self.run_on_tokio(async move {
+            let resp = client.get(&url).bearer_auth(&bearer).send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if status.is_success() {
+                Ok(text)
+            } else {
+                Err(extract_api_error(status, &text))
+            }
+        })
+        .await
+    }
+
     pub(crate) async fn request_empty<B: Serialize + ?Sized>(
         &self,
         method: Method,

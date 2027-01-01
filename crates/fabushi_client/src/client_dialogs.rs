@@ -27,6 +27,21 @@ impl TelegramClient {
         self.http_client.get_chats(token).await
     }
 
+    pub async fn get_chats_with_rich_for_session(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+    ) -> std::result::Result<
+        (
+            Vec<ChatSummary>,
+            Option<Vec<crate::net::hermes_client::HermesRichChatDto>>,
+        ),
+        HttpClientError,
+    > {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.get_chats_with_rich(token).await
+    }
+
     pub fn create_chat<'a>(
         &'a self,
         req: &'a CreateChatRequest,
@@ -91,6 +106,22 @@ impl TelegramClient {
     ) -> std::result::Result<ChatDetails, HttpClientError> {
         self.ensure_pinned_session(expected_epoch, token)?;
         self.http_client.get_chat(token, chat_id).await
+    }
+
+    pub async fn get_chat_with_rich_for_session(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        chat_id: i64,
+    ) -> std::result::Result<
+        (
+            Option<ChatDetails>,
+            Option<crate::net::hermes_client::HermesRichChatDto>,
+        ),
+        HttpClientError,
+    > {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        self.http_client.get_chat_with_rich(token, chat_id).await
     }
 
     pub fn update_chat_info<'a>(

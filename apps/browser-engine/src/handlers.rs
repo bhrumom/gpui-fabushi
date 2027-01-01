@@ -1394,7 +1394,7 @@ wrap_request_handler! {
             else {
                 return 0;
             };
-            let Some(cert) = ssl_info.and_then(|info| info.x509certificate()) else {
+            let Some(cert) = ssl_info.and_then(|info| info.x509_certificate()) else {
                 return 0;
             };
             let Some(leaf_bv) = cert.derencoded() else {
@@ -1404,8 +1404,11 @@ wrap_request_handler! {
             if leaf_der.is_empty() {
                 return 0;
             }
-            let mut chain_bvs: Vec<Option<BinaryValue>> = Vec::new();
-            cert.derencoded_issuer_chain(Some(&mut chain_bvs));
+            let mut chain_bvs: Vec<Option<BinaryValue>> =
+                (0..cert.issuer_chain_size()).map(|_| None).collect();
+            if !chain_bvs.is_empty() {
+                cert.derencoded_issuer_chain(Some(&mut chain_bvs));
+            }
             let chain_ders: Vec<Vec<u8>> = chain_bvs
                 .into_iter()
                 .flatten()

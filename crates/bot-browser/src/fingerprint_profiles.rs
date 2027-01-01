@@ -364,16 +364,29 @@ impl FingerprintProfileManager {
         let data_dir = data_dir.as_ref();
         ensure_private_dir(data_dir)?;
         let vault_db_path = data_dir.join("vault.db");
-        let keyring_store = SystemKeyringMasterKeyStore::default();
-        let vault = match CredentialVault::open(&vault_db_path, &keyring_store) {
-            Ok(v) => v,
-            Err(keyring_err) => {
-                tracing::debug!(
-                    error = %keyring_err,
-                    "OS keyring unavailable for fingerprint profile vault; using 0o600 file master key store"
-                );
-                let file_store = FileMasterKeyStore::new(data_dir.join("vault-master.key"));
-                CredentialVault::open(&vault_db_path, &file_store)?
+        let skip_os_keyring = ["CI", "FABUSHI_DISABLE_OS_KEYRING"].iter().any(|var| {
+            std::env::var(var).ok().is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+        });
+        let vault = if skip_os_keyring {
+            let file_store = FileMasterKeyStore::new(data_dir.join("vault-master.key"));
+            CredentialVault::open(&vault_db_path, &file_store)?
+        } else {
+            let keyring_store = SystemKeyringMasterKeyStore::default();
+            match CredentialVault::open(&vault_db_path, &keyring_store) {
+                Ok(v) => v,
+                Err(keyring_err) => {
+                    tracing::debug!(
+                        error = %keyring_err,
+                        "OS keyring unavailable for fingerprint profile vault; using 0o600 file master key store"
+                    );
+                    let file_store = FileMasterKeyStore::new(data_dir.join("vault-master.key"));
+                    CredentialVault::open(&vault_db_path, &file_store)?
+                }
             }
         };
         Self::open(data_dir, Arc::new(vault))
@@ -1865,4 +1878,3 @@ mod e2ee_lww_tests {
         assert!(mgr_b.get_profile(&pid).is_err());
     }
 }
-

@@ -514,10 +514,14 @@ fn test_parse_binary_version_output_and_stale_bundle_rejection() {
         resolved, translocated_app,
         "translocated app bundle must fall back to Applications install target"
     );
+    let expected_bundle = if env!("CARGO_PKG_VERSION").contains('-') {
+        "Fabushi Beta.app"
+    } else {
+        "Fabushi.app"
+    };
     assert!(
-        resolved.ends_with("Fabushi.app"),
-        "fallback target must end with Fabushi.app, got {}",
+        resolved.ends_with(expected_bundle),
+        "fallback target must end with {expected_bundle}, got {}",
         resolved.display()
     );
 }
-

@@ -74,6 +74,8 @@ pub struct ClientConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ClientProxyConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_feed_url: Option<String>,
     #[serde(skip)]
     pub config_source: ConfigSource,
@@ -87,6 +89,7 @@ impl Default for ClientConfig {
             ws_ping_interval_secs: DEFAULT_WS_PING_INTERVAL_SECS,
             max_reconnect_attempts: DEFAULT_MAX_RECONNECT_ATTEMPTS,
             proxy: None,
+            ca_cert_path: None,
             update_feed_url: None,
             config_source: ConfigSource::DefaultFallback,
         }
@@ -101,6 +104,8 @@ pub struct UserConfigFile {
     pub max_reconnect_attempts: Option<u32>,
     #[serde(default)]
     pub proxy: Option<ClientProxyConfig>,
+    #[serde(default)]
+    pub ca_cert_path: Option<String>,
     #[serde(default)]
     pub update_feed_url: Option<String>,
 }
@@ -125,13 +130,14 @@ impl ClientConfig {
 
     /// Resolves configuration with explicit command-line arguments.
     /// Follows the 4-tier precedence:
-    /// 1. CLI arguments (`--server-url <url>`, `--server-url=<url>`, `-s <url>`)
-    /// 2. Environment variables `GPUI_TELEGRAM_SERVER_URL` / `FABUSHI_SERVER_URL`
+    /// 1. CLI arguments (`--server-url <url>`, `--server-url=<url>`, `-s <url>`, `--proxy-url`, `--ca-cert-file`)
+    /// 2. Environment variables `GPUI_TELEGRAM_SERVER_URL` / `FABUSHI_SERVER_URL`, `GPUI_TELEGRAM_PROXY_URL`, `FABUSHI_CA_CERT_FILE` / `GPUI_TELEGRAM_CA_CERT_FILE`
     /// 3. Configuration file `~/.config/gpui_telegram/config.json`
     /// 4. Fallback default (`https://connect.ombhrum.com`)
     pub fn resolve_with_args(args: &[String]) -> Self {
         let mut cli_url: Option<String> = None;
         let mut cli_proxy: Option<String> = None;
+        let mut cli_ca_cert_path: Option<String> = None;
         let mut i = 1;
         while i < args.len() {
             if args[i] == "--server-url" || args[i] == "-s" {
@@ -150,6 +156,13 @@ impl ClientConfig {
                 }
             } else if let Some(stripped) = args[i].strip_prefix("--proxy-url=") {
                 cli_proxy = Some(stripped.to_string());
+            } else if args[i] == "--ca-cert-file" {
+                if i + 1 < args.len() {
+                    cli_ca_cert_path = Some(args[i + 1].clone());
+                    i += 1;
+                }
+            } else if let Some(stripped) = args[i].strip_prefix("--ca-cert-file=") {
+                cli_ca_cert_path = Some(stripped.to_string());
             }
             i += 1;
         }
@@ -160,6 +173,7 @@ impl ClientConfig {
         let mut ws_ping_interval_secs = DEFAULT_WS_PING_INTERVAL_SECS;
         let mut max_reconnect_attempts = DEFAULT_MAX_RECONNECT_ATTEMPTS;
         let mut proxy_cfg: Option<ClientProxyConfig> = None;
+        let mut ca_cert_path: Option<String> = None;
         let mut update_feed_url: Option<String> = None;
         let mut source = ConfigSource::DefaultFallback;
 
@@ -187,6 +201,12 @@ impl ClientConfig {
                     if let Some(p) = cfg_file.proxy {
                         proxy_cfg = Some(p);
                     }
+                    if let Some(ca) = cfg_file.ca_cert_path {
+                        let trimmed = ca.trim();
+                        if !trimmed.is_empty() {
+                            ca_cert_path = Some(trimmed.to_string());
+                        }
+                    }
                     if let Some(feed) = cfg_file.update_feed_url {
                         let trimmed = feed.trim();
                         if !trimmed.is_empty() {
@@ -197,7 +217,7 @@ impl ClientConfig {
             }
         }
 
-        // Layer 2: Environment Variable (GPUI_TELEGRAM_SERVER_URL / FABUSHI_SERVER_URL, GPUI_TELEGRAM_PROXY_URL)
+        // Layer 2: Environment Variable (GPUI_TELEGRAM_SERVER_URL / FABUSHI_SERVER_URL, GPUI_TELEGRAM_PROXY_URL, FABUSHI_CA_CERT_FILE)
         for env_key in ["GPUI_TELEGRAM_SERVER_URL", "FABUSHI_SERVER_URL"] {
             if let Ok(env_url) = env::var(env_key) {
                 let trimmed = env_url.trim();
@@ -215,6 +235,15 @@ impl ClientConfig {
                 }
             }
         }
+        for env_key in ["FABUSHI_CA_CERT_FILE", "GPUI_TELEGRAM_CA_CERT_FILE"] {
+            if let Ok(env_ca) = env::var(env_key) {
+                let trimmed = env_ca.trim();
+                if !trimmed.is_empty() {
+                    ca_cert_path = Some(trimmed.to_string());
+                    break;
+                }
+            }
+        }
         for env_key in ["FABUSHI_UPDATE_FEED_URL", "GPUI_TELEGRAM_UPDATE_FEED_URL"] {
             if let Ok(env_feed) = env::var(env_key) {
                 let trimmed = env_feed.trim();
@@ -225,7 +254,7 @@ impl ClientConfig {
             }
         }
 
-        // Layer 1: CLI Argument (--server-url, --proxy-url)
+        // Layer 1: CLI Argument (--server-url, --proxy-url, --ca-cert-file)
         if let Some(raw_cli) = cli_url {
             let trimmed = raw_cli.trim();
             if !trimmed.is_empty() {
@@ -240,6 +269,12 @@ impl ClientConfig {
                 }
             }
         }
+        if let Some(raw_cli_ca) = cli_ca_cert_path {
+            let trimmed = raw_cli_ca.trim();
+            if !trimmed.is_empty() {
+                ca_cert_path = Some(trimmed.to_string());
+            }
+        }
 
         Self {
             server_url: final_url,
@@ -247,6 +282,7 @@ impl ClientConfig {
             ws_ping_interval_secs,
             max_reconnect_attempts,
             proxy: proxy_cfg,
+            ca_cert_path,
             update_feed_url,
             config_source: source,
         }
@@ -730,6 +766,34 @@ mod tests {
         let cfg = ClientConfig::resolve_with_args(&["app".into()]);
         assert_eq!(cfg.server_url, "https://selfhosted.example.org");
         assert_eq!(cfg.config_source, ConfigSource::EnvironmentVariable);
+    }
+
+    #[test]
+    fn test_ca_cert_path_cli_and_env_precedence() {
+        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g1 = EnvGuard::capture("FABUSHI_CA_CERT_FILE");
+        let _g2 = EnvGuard::capture("GPUI_TELEGRAM_CA_CERT_FILE");
+        let _g3 = EnvGuard::capture("GPUI_TELEGRAM_CONFIG_DIR");
+        let tmp = env::temp_dir().join(format!("fabushi_ca_cfg_{}", std::process::id()));
+        unsafe {
+            env::set_var("GPUI_TELEGRAM_CONFIG_DIR", &tmp);
+            env::set_var("FABUSHI_CA_CERT_FILE", "/etc/ssl/certs/env-ca.pem");
+            env::remove_var("GPUI_TELEGRAM_CA_CERT_FILE");
+        }
+        let env_cfg = ClientConfig::resolve_with_args(&["app".into()]);
+        assert_eq!(
+            env_cfg.ca_cert_path.as_deref(),
+            Some("/etc/ssl/certs/env-ca.pem")
+        );
+
+        let cli_cfg = ClientConfig::resolve_with_args(&[
+            "app".into(),
+            "--ca-cert-file=/etc/ssl/certs/cli-ca.pem".into(),
+        ]);
+        assert_eq!(
+            cli_cfg.ca_cert_path.as_deref(),
+            Some("/etc/ssl/certs/cli-ca.pem")
+        );
     }
 }
 

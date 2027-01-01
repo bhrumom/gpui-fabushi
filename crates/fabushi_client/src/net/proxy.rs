@@ -37,7 +37,8 @@ pub struct ClientProxyConfig {
 
 /// Runtime egress proxy handoff file persisted inside the client app config directory
 /// so the out-of-process CEF browser engine inherits runtime `HttpClient` proxy changes
-/// (including `--proxy-url`, `config.json`, `GPUI_TELEGRAM_PROXY_URL`, and UI settings).
+/// (including `--proxy-url`, `config.json`, `GPUI_TELEGRAM_PROXY_URL`, and UI settings)
+/// as well as any custom CA bundle path (`ca_cert_path`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowserEgressProxyFile {
     pub schema: u32,
@@ -45,6 +46,8 @@ pub struct BrowserEgressProxyFile {
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ClientProxyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,16 +362,51 @@ impl ClientProxyConfig {
     }
 }
 
+/// Resolves an optional custom CA PEM file path from environment variables
+/// (`FABUSHI_CA_CERT_FILE`, `GPUI_TELEGRAM_CA_CERT_FILE`) or `<dir>/config.json` (`ca_cert_path`).
+pub fn resolve_custom_ca_cert_path_in_dir(dir: &Path) -> Option<String> {
+    for env_key in ["FABUSHI_CA_CERT_FILE", "GPUI_TELEGRAM_CA_CERT_FILE"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let config_path = dir.join("config.json");
+    if config_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&config_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(ca) = val.get("ca_cert_path").and_then(|v| v.as_str()) {
+                    let trimmed = ca.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves an optional custom CA PEM file path from environment variables or the active app config dir.
+pub fn resolve_custom_ca_cert_path() -> Option<String> {
+    let dir = ClientConfig::get_app_dir();
+    resolve_custom_ca_cert_path_in_dir(&dir)
+}
+
 /// Atomically persists the active client egress proxy handoff file inside `dir` with `0600` mode.
 pub fn sync_runtime_browser_egress_proxy_in_dir(
     dir: &Path,
     proxy: Option<&ClientProxyConfig>,
 ) -> Result<(), std::io::Error> {
+    let ca_cert_path = resolve_custom_ca_cert_path_in_dir(dir);
     let payload = match proxy {
         Some(cfg) if cfg.is_direct() => BrowserEgressProxyFile {
             schema: 1,
             mode: "direct".to_string(),
             proxy: None,
+            ca_cert_path,
         },
         Some(cfg) => {
             if cfg.validate().is_err() {
@@ -378,12 +416,14 @@ pub fn sync_runtime_browser_egress_proxy_in_dir(
                 schema: 1,
                 mode: "proxy".to_string(),
                 proxy: Some(cfg.clone()),
+                ca_cert_path,
             }
         }
         None => BrowserEgressProxyFile {
             schema: 1,
             mode: "inherit".to_string(),
             proxy: None,
+            ca_cert_path,
         },
     };
 
@@ -836,6 +876,12 @@ mod tests {
             PROXY_SYNC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("config.json"),
+            r#"{"ca_cert_path": "/etc/ssl/certs/hatch-egress-ca.pem"}"#,
+        )
+        .unwrap();
 
         let http_proxy = ClientProxyConfig::http("127.0.0.1", 18081);
         sync_runtime_browser_egress_proxy_in_dir(&tmp, Some(&http_proxy)).unwrap();
@@ -843,6 +889,10 @@ mod tests {
         let parsed: BrowserEgressProxyFile = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed.mode, "proxy");
         assert_eq!(parsed.proxy.as_ref(), Some(&http_proxy));
+        assert_eq!(
+            parsed.ca_cert_path.as_deref(),
+            Some("/etc/ssl/certs/hatch-egress-ca.pem")
+        );
 
         let direct = ClientProxyConfig::direct();
         sync_runtime_browser_egress_proxy_in_dir(&tmp, Some(&direct)).unwrap();

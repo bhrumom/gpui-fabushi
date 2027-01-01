@@ -293,6 +293,12 @@ pub fn run_browser(
             custom_ca.source_count()
         );
     }
+    let proxy_compat_mode =
+        default_proxy::DefaultProxyWatcher::new(profile.root.clone()).current().is_fixed()
+            || !custom_ca.is_empty();
+    if proxy_compat_mode {
+        eprintln!("browser engine: proxy/TLS compatibility mode enabled (QUIC/ECH/SVCB disabled)");
+    }
 
     // Fast (<1 ms) pre-CEF preparation: validate only MV3 manifest + key->id and write 100-byte
     // inert exemption stubs (0 perms, 0 scripts, 0 DNR) so `--disable-extensions-except` locks
@@ -393,6 +399,7 @@ pub fn run_browser(
         io_pipes_switch,
         daily_driver,
         custom_ca.spki_list_arg(),
+        proxy_compat_mode,
         events.clone(),
         sandbox_info,
         main_args_override,

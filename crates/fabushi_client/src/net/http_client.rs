@@ -1092,15 +1092,19 @@ fn build_reqwest_client(
 ) -> Result<Client, HttpClientError> {
     let mut builder = Client::builder().timeout(timeout);
     match proxy {
-        Some(cfg) if !cfg.is_direct() => {
+        Some(cfg) if cfg.is_direct() => {
+            builder = builder.no_proxy();
+        }
+        Some(cfg) => {
             if let Some(p) = cfg.to_reqwest_proxy()? {
-                builder = builder.proxy(p);
+                builder = builder.no_proxy().proxy(p);
             } else {
                 builder = builder.no_proxy();
             }
         }
-        _ => {
-            builder = builder.no_proxy();
+        None => {
+            // Default layer: honor standard HTTPS_PROXY / HTTP_PROXY / ALL_PROXY / NO_PROXY
+            // environment variables and OS system proxy settings.
         }
     }
     builder
@@ -1155,7 +1159,8 @@ impl HttpClient {
         let (raw_client, proxy_err) = match build_reqwest_client(timeout, proxy.as_ref()) {
             Ok(c) => (c, None),
             Err(_) if fallback_allowed => (
-                build_reqwest_client(timeout, None).unwrap_or_else(|_| Client::new()),
+                build_reqwest_client(timeout, Some(&crate::net::proxy::ClientProxyConfig::direct()))
+                    .unwrap_or_else(|_| Client::new()),
                 None,
             ),
             Err(err) => {
@@ -1168,6 +1173,11 @@ impl HttpClient {
                 (dead_client, Some(err.to_string()))
             }
         };
+        if proxy_err.is_none() {
+            if let Some(ref cfg) = proxy {
+                crate::net::proxy::sync_runtime_browser_egress_proxy(Some(cfg));
+            }
+        }
         let device_id = std::sync::Arc::new(parking_lot::RwLock::new(generate_default_device_id()));
         let client = DeviceHttpClient::new(raw_client, device_id.clone());
 
@@ -1195,6 +1205,7 @@ impl HttpClient {
         let _guard = self.runtime_handle.enter();
         let next = build_reqwest_client(self.timeout, proxy.as_ref())?;
         self.client.replace_client(next);
+        crate::net::proxy::sync_runtime_browser_egress_proxy(proxy.as_ref());
         *self.proxy.write() = proxy;
         *self.proxy_error.write() = None;
         Ok(())
@@ -3266,3 +3277,129 @@ mod bot_rename_wire_tests {
     }
 }
 
+#[cfg(test)]
+mod proxy_env_inheritance_tests {
+    use super::*;
+    use crate::net::proxy::ClientProxyConfig;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: Option<&str>) -> Self {
+            let prev = std::env::var(key).ok();
+            unsafe {
+                match val {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn http_client_none_proxy_honors_env_while_explicit_proxy_and_direct_override() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+
+        let (env_proxy_addr, env_proxy_task) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind env proxy");
+            let addr = listener.local_addr().expect("local_addr");
+            let task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.expect("accept env proxy");
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                req
+            });
+            (addr, task)
+        });
+
+        let (explicit_proxy_addr, explicit_proxy_task) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind explicit proxy");
+            let addr = listener.local_addr().expect("local_addr");
+            let task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.expect("accept explicit proxy");
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                req
+            });
+            (addr, task)
+        });
+
+        let _g_http = EnvGuard::set("HTTP_PROXY", Some(&format!("http://{env_proxy_addr}")));
+        let _g_http_l = EnvGuard::set("http_proxy", None);
+        let _g_all = EnvGuard::set("ALL_PROXY", None);
+        let _g_all_l = EnvGuard::set("all_proxy", None);
+        // Keep loopback bypassing HTTP_PROXY so sibling parallel tests talking to 127.0.0.1 are unaffected.
+        let _g_no = EnvGuard::set("NO_PROXY", Some("127.0.0.1,localhost"));
+        let _g_no_l = EnvGuard::set("no_proxy", None);
+
+        // 1. No explicit proxy -> uses HTTP_PROXY from env
+        let env_client = HttpClient::new_with_proxy(
+            "http://proxy-env-check.invalid".to_string(),
+            Duration::from_secs(3),
+            Some(rt.handle().clone()),
+            None,
+        );
+        let ok = rt.block_on(env_client.check_health()).expect("env proxy should succeed");
+        assert!(ok);
+        let seen_env_req = rt.block_on(env_proxy_task).expect("env proxy task");
+        assert!(
+            seen_env_req.contains("proxy-env-check.invalid/health"),
+            "expected proxied request to hit env proxy, got: {seen_env_req}"
+        );
+
+        // 2. Explicit Http proxy -> takes precedence over HTTP_PROXY
+        let explicit_cfg = ClientProxyConfig::http("127.0.0.1", explicit_proxy_addr.port());
+        let explicit_client = HttpClient::new_with_proxy(
+            "http://proxy-explicit-check.invalid".to_string(),
+            Duration::from_secs(3),
+            Some(rt.handle().clone()),
+            Some(explicit_cfg),
+        );
+        let ok2 = rt.block_on(explicit_client.check_health()).expect("explicit proxy should succeed");
+        assert!(ok2);
+        let seen_explicit_req = rt.block_on(explicit_proxy_task).expect("explicit proxy task");
+        assert!(
+            seen_explicit_req.contains("proxy-explicit-check.invalid/health"),
+            "expected request to hit explicit proxy, got: {seen_explicit_req}"
+        );
+
+        // 3. Explicit Direct -> bypasses HTTP_PROXY (fails DNS on .invalid instead of using proxy)
+        let direct_client = HttpClient::new_with_proxy(
+            "http://proxy-direct-check.invalid".to_string(),
+            Duration::from_secs(2),
+            Some(rt.handle().clone()),
+            Some(ClientProxyConfig::direct()),
+        );
+        assert!(
+            rt.block_on(direct_client.check_health()).is_err(),
+            "explicit Direct should bypass HTTP_PROXY"
+        );
+    }
+}

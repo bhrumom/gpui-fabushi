@@ -3,9 +3,10 @@ use fabushi_core::error::Result;
 use fabushi_core::types::UserId;
 use fabushi_proto::user_vault::{
     ApproveDeviceSyncRequest, Argon2KdfParamsDto, DeviceSyncRequestResponse,
-    DeviceSyncStatusResponse, PendingDeviceSyncItem, UpsertUserVaultItemRequest,
-    UpsertUserVaultItemResponse, UserVaultItemDto, UserVaultKeyEnvelopeDto,
-    UserVaultSyncPullResponse,
+    DeviceSyncStatusResponse, PendingDeviceSyncItem, USER_VAULT_ENVELOPE_SCHEMA_V1,
+    USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1, UpsertUserVaultItemRequest, UpsertUserVaultItemResponse,
+    UpsertUserVaultItemV2Request, UserVaultItemDto, UserVaultItemV2Dto, UserVaultKeyEnvelopeDto,
+    UserVaultKeyEnvelopeV2Dto, UserVaultSyncPullResponse, UserVaultSyncPullV2Response,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -58,28 +59,53 @@ impl ServerDatabase {
         &self,
         user_id: UserId,
     ) -> Result<Option<UserVaultKeyEnvelopeDto>> {
+        Ok(self.get_user_vault_envelope_v2(user_id)?.map(|v2| v2.base))
+    }
+
+    pub fn get_user_vault_envelope_v2(
+        &self,
+        user_id: UserId,
+    ) -> Result<Option<UserVaultKeyEnvelopeV2Dto>> {
         let uid = user_id.0 as i64;
         self.pool.with_reader(|conn| {
             conn.query_row(
                 r#"SELECT key_version, kdf_alg, kdf_salt_b64, kdf_m_cost_kib, kdf_t_cost, kdf_p_cost,
-                          wrapped_root_key_b64, recovery_wrapped_root_key_b64, updated_at_ms
+                          wrapped_root_key_b64, recovery_wrapped_root_key_b64, updated_at_ms,
+                          COALESCE(schema_v, 1), tier, zk, device_key_id,
+                          COALESCE(recovery_generation, 1), COALESCE(recovery_used, 0)
                    FROM user_vault_key_envelopes
                    WHERE user_id = ?1"#,
                 params![uid],
                 |r| {
-                    Ok(UserVaultKeyEnvelopeDto {
-                        key_version: r.get::<_, i64>(0)? as u32,
-                        kdf_alg: r.get(1)?,
-                        kdf_salt_b64: r.get(2)?,
-                        kdf_m_cost_kib: r.get::<_, i64>(3)? as u32,
-                        kdf_t_cost: r.get::<_, i64>(4)? as u32,
-                        kdf_p_cost: r.get::<_, i64>(5)? as u32,
-                        wrapped_root_key_b64: r.get(6)?,
-                        recovery_wrapped_root_key_b64: r.get(7)?,
-                        updated_at_ms: r.get(8)?,
+                    let kdf_alg: String = r.get(1)?;
+                    let zk_opt: Option<i64> = r.get(11)?;
+                    let resolved_zk = match zk_opt {
+                        Some(v) => Some(v != 0),
+                        None => Some(kdf_alg.trim() != USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1),
+                    };
+                    Ok(UserVaultKeyEnvelopeV2Dto {
+                        base: UserVaultKeyEnvelopeDto {
+                            key_version: r.get::<_, i64>(0)? as u32,
+                            kdf_alg,
+                            kdf_salt_b64: r.get(2)?,
+                            kdf_m_cost_kib: r.get::<_, i64>(3)? as u32,
+                            kdf_t_cost: r.get::<_, i64>(4)? as u32,
+                            kdf_p_cost: r.get::<_, i64>(5)? as u32,
+                            wrapped_root_key_b64: r.get(6)?,
+                            recovery_wrapped_root_key_b64: r.get(7)?,
+                            updated_at_ms: r.get(8)?,
+                        },
+                        schema_v: (r.get::<_, i64>(9)?.max(1)) as u32,
+                        tier: r.get(10)?,
+                        zk: resolved_zk,
+                        device_key_id: r.get(12)?,
+                        recovery_generation: (r.get::<_, i64>(13)?.max(1)) as u32,
+                        recovery_used: r.get::<_, i64>(14)? != 0,
                     })
                 },
-            ).optional().map_db()
+            )
+            .optional()
+            .map_db()
         })
     }
 
@@ -89,14 +115,43 @@ impl ServerDatabase {
         env: &UserVaultKeyEnvelopeDto,
         now_ms: i64,
     ) -> Result<UserVaultKeyEnvelopeDto> {
+        let v2 = UserVaultKeyEnvelopeV2Dto::from(env.clone());
+        Ok(self.upsert_user_vault_envelope_v2(user_id, &v2, now_ms)?.base)
+    }
+
+    pub fn upsert_user_vault_envelope_v2(
+        &self,
+        user_id: UserId,
+        env: &UserVaultKeyEnvelopeV2Dto,
+        now_ms: i64,
+    ) -> Result<UserVaultKeyEnvelopeV2Dto> {
         let uid = user_id.0 as i64;
+        let clean_alg = env.kdf_alg.trim().to_string();
+        let schema_v = env.schema_v.max(USER_VAULT_ENVELOPE_SCHEMA_V1);
+        let tier = env
+            .tier
+            .as_deref()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty());
+        let zk = env
+            .zk
+            .unwrap_or(clean_alg != USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1);
+        let device_key_id = env
+            .device_key_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let recovery_gen = env.recovery_generation.max(1);
+
         self.pool.with_transaction(|tx| {
             tx.execute(
                 r#"INSERT INTO user_vault_key_envelopes (
                        user_id, key_version, kdf_alg, kdf_salt_b64,
                        kdf_m_cost_kib, kdf_t_cost, kdf_p_cost,
-                       wrapped_root_key_b64, recovery_wrapped_root_key_b64, updated_at_ms
-                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                       wrapped_root_key_b64, recovery_wrapped_root_key_b64, updated_at_ms,
+                       schema_v, tier, zk, device_key_id, recovery_generation, recovery_used
+                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                    ON CONFLICT(user_id) DO UPDATE SET
                        key_version = excluded.key_version,
                        kdf_alg = excluded.kdf_alg,
@@ -106,11 +161,17 @@ impl ServerDatabase {
                        kdf_p_cost = excluded.kdf_p_cost,
                        wrapped_root_key_b64 = excluded.wrapped_root_key_b64,
                        recovery_wrapped_root_key_b64 = excluded.recovery_wrapped_root_key_b64,
-                       updated_at_ms = excluded.updated_at_ms"#,
+                       updated_at_ms = excluded.updated_at_ms,
+                       schema_v = excluded.schema_v,
+                       tier = excluded.tier,
+                       zk = excluded.zk,
+                       device_key_id = excluded.device_key_id,
+                       recovery_generation = excluded.recovery_generation,
+                       recovery_used = excluded.recovery_used"#,
                 params![
                     uid,
                     env.key_version as i64,
-                    env.kdf_alg.trim(),
+                    clean_alg,
                     env.kdf_salt_b64.trim(),
                     env.kdf_m_cost_kib as i64,
                     env.kdf_t_cost as i64,
@@ -118,22 +179,36 @@ impl ServerDatabase {
                     env.wrapped_root_key_b64.trim(),
                     env.recovery_wrapped_root_key_b64.as_deref().map(str::trim),
                     now_ms,
+                    schema_v as i64,
+                    tier.as_deref(),
+                    if zk { 1i64 } else { 0i64 },
+                    device_key_id.as_deref(),
+                    recovery_gen as i64,
+                    if env.recovery_used { 1i64 } else { 0i64 },
                 ],
             )
             .map_db()?;
-            Ok(UserVaultKeyEnvelopeDto {
-                key_version: env.key_version,
-                kdf_alg: env.kdf_alg.trim().to_string(),
-                kdf_salt_b64: env.kdf_salt_b64.trim().to_string(),
-                kdf_m_cost_kib: env.kdf_m_cost_kib,
-                kdf_t_cost: env.kdf_t_cost,
-                kdf_p_cost: env.kdf_p_cost,
-                wrapped_root_key_b64: env.wrapped_root_key_b64.trim().to_string(),
-                recovery_wrapped_root_key_b64: env
-                    .recovery_wrapped_root_key_b64
-                    .as_deref()
-                    .map(|s| s.trim().to_string()),
-                updated_at_ms: now_ms,
+            Ok(UserVaultKeyEnvelopeV2Dto {
+                base: UserVaultKeyEnvelopeDto {
+                    key_version: env.key_version,
+                    kdf_alg: clean_alg,
+                    kdf_salt_b64: env.kdf_salt_b64.trim().to_string(),
+                    kdf_m_cost_kib: env.kdf_m_cost_kib,
+                    kdf_t_cost: env.kdf_t_cost,
+                    kdf_p_cost: env.kdf_p_cost,
+                    wrapped_root_key_b64: env.wrapped_root_key_b64.trim().to_string(),
+                    recovery_wrapped_root_key_b64: env
+                        .recovery_wrapped_root_key_b64
+                        .as_deref()
+                        .map(|s| s.trim().to_string()),
+                    updated_at_ms: now_ms,
+                },
+                schema_v,
+                tier,
+                zk: Some(zk),
+                device_key_id,
+                recovery_generation: recovery_gen,
+                recovery_used: env.recovery_used,
             })
         })
     }
@@ -144,55 +219,81 @@ impl ServerDatabase {
         since_revision: i64,
         category: Option<&str>,
     ) -> Result<UserVaultSyncPullResponse> {
+        let v2 = self.pull_user_vault_items_v2(user_id, since_revision, category)?;
+        Ok(UserVaultSyncPullResponse {
+            latest_revision: v2.latest_revision,
+            items: v2.items.into_iter().map(|i| i.base).collect(),
+        })
+    }
+
+    pub fn pull_user_vault_items_v2(
+        &self,
+        user_id: UserId,
+        since_revision: i64,
+        category: Option<&str>,
+    ) -> Result<UserVaultSyncPullV2Response> {
         let uid = user_id.0 as i64;
         self.pool.with_reader(|conn| {
-            let latest_revision: i64 = conn.query_row(
+            let latest_revision: i64 = conn
+                .query_row(
                     "SELECT COALESCE(MAX(revision), 0) FROM user_vault_items WHERE user_id = ?1",
                     params![uid],
                     |r| r.get(0),
-                ).map_db()?;
+                )
+                .map_db()?;
+
+            let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<UserVaultItemV2Dto> {
+                Ok(UserVaultItemV2Dto {
+                    base: UserVaultItemDto {
+                        category: r.get(0)?,
+                        item_key: r.get(1)?,
+                        revision: r.get(2)?,
+                        nonce_b64: r.get(3)?,
+                        ciphertext_b64: r.get(4)?,
+                        deleted: r.get::<_, i64>(5)? != 0,
+                        updated_at_ms: r.get(6)?,
+                    },
+                    schema_v: (r.get::<_, i64>(7)?.max(1)) as u32,
+                    tier: r.get(8)?,
+                    zk: r.get::<_, Option<i64>>(9)?.map(|v| v != 0),
+                    kdf_alg: r.get(10)?,
+                })
+            };
 
             let items = if let Some(cat) = category {
-                let mut stmt = conn.prepare(
-                        r#"SELECT category, item_key, revision, nonce_b64, ciphertext_b64, deleted, updated_at_ms
+                let mut stmt = conn
+                    .prepare(
+                        r#"SELECT category, item_key, revision, nonce_b64, ciphertext_b64, deleted, updated_at_ms,
+                                  COALESCE(schema_v, 1), tier, zk, kdf_alg
                            FROM user_vault_items
                            WHERE user_id = ?1 AND revision > ?2 AND category = ?3
                            ORDER BY revision ASC"#,
-                    ).map_db()?;
-                let rows = stmt.query_map(params![uid, since_revision, cat], |r| {
-                        Ok(UserVaultItemDto {
-                            category: r.get(0)?,
-                            item_key: r.get(1)?,
-                            revision: r.get(2)?,
-                            nonce_b64: r.get(3)?,
-                            ciphertext_b64: r.get(4)?,
-                            deleted: r.get::<_, i64>(5)? != 0,
-                            updated_at_ms: r.get(6)?,
-                        })
-                    }).map_db()?;
+                    )
+                    .map_db()?;
+                let rows = stmt
+                    .query_map(params![uid, since_revision, cat], map_row)
+                    .map_db()?;
                 rows.collect::<std::result::Result<Vec<_>, _>>().map_db()?
             } else {
-                let mut stmt = conn.prepare(
-                        r#"SELECT category, item_key, revision, nonce_b64, ciphertext_b64, deleted, updated_at_ms
+                let mut stmt = conn
+                    .prepare(
+                        r#"SELECT category, item_key, revision, nonce_b64, ciphertext_b64, deleted, updated_at_ms,
+                                  COALESCE(schema_v, 1), tier, zk, kdf_alg
                            FROM user_vault_items
                            WHERE user_id = ?1 AND revision > ?2
                            ORDER BY revision ASC"#,
-                    ).map_db()?;
-                let rows = stmt.query_map(params![uid, since_revision], |r| {
-                        Ok(UserVaultItemDto {
-                            category: r.get(0)?,
-                            item_key: r.get(1)?,
-                            revision: r.get(2)?,
-                            nonce_b64: r.get(3)?,
-                            ciphertext_b64: r.get(4)?,
-                            deleted: r.get::<_, i64>(5)? != 0,
-                            updated_at_ms: r.get(6)?,
-                        })
-                    }).map_db()?;
+                    )
+                    .map_db()?;
+                let rows = stmt
+                    .query_map(params![uid, since_revision], map_row)
+                    .map_db()?;
                 rows.collect::<std::result::Result<Vec<_>, _>>().map_db()?
             };
 
-            Ok(UserVaultSyncPullResponse { latest_revision, items, })
+            Ok(UserVaultSyncPullV2Response {
+                latest_revision,
+                items,
+            })
         })
     }
 
@@ -204,37 +305,76 @@ impl ServerDatabase {
         req: &UpsertUserVaultItemRequest,
         now_ms: i64,
     ) -> Result<UserVaultUpsertOutcome> {
+        let v2_req = UpsertUserVaultItemV2Request::from(req.clone());
+        self.upsert_user_vault_item_v2(user_id, category, item_key, &v2_req, now_ms)
+    }
+
+    pub fn upsert_user_vault_item_v2(
+        &self,
+        user_id: UserId,
+        category: &str,
+        item_key: &str,
+        req: &UpsertUserVaultItemV2Request,
+        now_ms: i64,
+    ) -> Result<UserVaultUpsertOutcome> {
         let uid = user_id.0 as i64;
+        let schema_v = req.schema_v.max(USER_VAULT_ENVELOPE_SCHEMA_V1);
+        let tier = req
+            .tier
+            .as_deref()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty());
+        let kdf_alg = req
+            .kdf_alg
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
         self.pool.with_transaction(|tx| {
-            let current_rev: i64 = tx.query_row(
+            let current_rev: i64 = tx
+                .query_row(
                     r#"SELECT revision FROM user_vault_items
                        WHERE user_id = ?1 AND category = ?2 AND item_key = ?3"#,
                     params![uid, category, item_key],
                     |r| r.get(0),
-                ).optional().map_db()?.unwrap_or(0);
+                )
+                .optional()
+                .map_db()?
+                .unwrap_or(0);
 
             if let Some(expected) = req.expected_revision {
                 if expected != current_rev {
-                    return Ok(UserVaultUpsertOutcome::Conflict { expected, current: current_rev, });
+                    return Ok(UserVaultUpsertOutcome::Conflict {
+                        expected,
+                        current: current_rev,
+                    });
                 }
             }
 
-            let next_rev: i64 = tx.query_row(
+            let next_rev: i64 = tx
+                .query_row(
                     "SELECT COALESCE(MAX(revision), 0) + 1 FROM user_vault_items WHERE user_id = ?1",
                     params![uid],
                     |r| r.get(0),
-                ).map_db()?;
+                )
+                .map_db()?;
 
             tx.execute(
                 r#"INSERT INTO user_vault_items (
-                       user_id, category, item_key, revision, nonce_b64, ciphertext_b64, deleted, updated_at_ms
-                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                       user_id, category, item_key, revision, nonce_b64, ciphertext_b64, deleted, updated_at_ms,
+                       schema_v, tier, zk, kdf_alg
+                   ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                    ON CONFLICT(user_id, category, item_key) DO UPDATE SET
                        revision = excluded.revision,
                        nonce_b64 = excluded.nonce_b64,
                        ciphertext_b64 = excluded.ciphertext_b64,
                        deleted = excluded.deleted,
-                       updated_at_ms = excluded.updated_at_ms"#,
+                       updated_at_ms = excluded.updated_at_ms,
+                       schema_v = excluded.schema_v,
+                       tier = COALESCE(excluded.tier, user_vault_items.tier),
+                       zk = COALESCE(excluded.zk, user_vault_items.zk),
+                       kdf_alg = COALESCE(excluded.kdf_alg, user_vault_items.kdf_alg)"#,
                 params![
                     uid,
                     category,
@@ -244,8 +384,13 @@ impl ServerDatabase {
                     req.ciphertext_b64.trim(),
                     req.deleted as i64,
                     now_ms,
+                    schema_v as i64,
+                    tier.as_deref(),
+                    req.zk.map(|z| if z { 1i64 } else { 0i64 }),
+                    kdf_alg.as_deref(),
                 ],
-            ).map_db()?;
+            )
+            .map_db()?;
 
             Ok(UserVaultUpsertOutcome::Saved(UpsertUserVaultItemResponse {
                 ok: true,
@@ -522,23 +667,33 @@ impl ServerDatabase {
     ) -> Result<DeviceSyncApproveOutcome> {
         let uid = user_id.0 as i64;
         self.pool.with_transaction(|tx| {
-            let row: Option<(i64, String, i64)> = tx.query_row(
+            let row: Option<(i64, String, i64)> = tx
+                .query_row(
                     "SELECT user_id, status, expires_at FROM user_vault_device_sync_requests WHERE request_id = ?1",
                     params![request_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                ).optional().map_db()?;
-            let Some((owner_uid, status, expires_at)) = row else { return Ok(DeviceSyncApproveOutcome::NotFound); };
-            if owner_uid != uid { return Ok(DeviceSyncApproveOutcome::Forbidden); }
+                )
+                .optional()
+                .map_db()?;
+            let Some((owner_uid, status, expires_at)) = row else {
+                return Ok(DeviceSyncApproveOutcome::NotFound);
+            };
+            if owner_uid != uid {
+                return Ok(DeviceSyncApproveOutcome::Forbidden);
+            }
             if expires_at <= now_secs {
                 if status == "pending" {
                     tx.execute(
                         "UPDATE user_vault_device_sync_requests SET status = 'expired' WHERE request_id = ?1",
                         params![request_id],
-                    ).map_db()?;
+                    )
+                    .map_db()?;
                 }
                 return Ok(DeviceSyncApproveOutcome::Expired);
             }
-            if status != "pending" { return Ok(DeviceSyncApproveOutcome::InvalidState(status)); }
+            if status != "pending" {
+                return Ok(DeviceSyncApproveOutcome::InvalidState(status));
+            }
             tx.execute(
                 r#"UPDATE user_vault_device_sync_requests
                    SET status = 'approved',
@@ -553,7 +708,8 @@ impl ServerDatabase {
                     request_id,
                     uid,
                 ],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(DeviceSyncApproveOutcome::Approved)
         })
     }
@@ -565,14 +721,23 @@ impl ServerDatabase {
     ) -> Result<DeviceSyncDenyOutcome> {
         let uid = user_id.0 as i64;
         self.pool.with_transaction(|tx| {
-            let row: Option<(i64, String)> = tx.query_row(
+            let row: Option<(i64, String)> = tx
+                .query_row(
                     "SELECT user_id, status FROM user_vault_device_sync_requests WHERE request_id = ?1",
                     params![request_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
-                ).optional().map_db()?;
-            let Some((owner_uid, status)) = row else { return Ok(DeviceSyncDenyOutcome::NotFound); };
-            if owner_uid != uid { return Ok(DeviceSyncDenyOutcome::Forbidden); }
-            if status == "consumed" || status == "expired" { return Ok(DeviceSyncDenyOutcome::InvalidState(status)); }
+                )
+                .optional()
+                .map_db()?;
+            let Some((owner_uid, status)) = row else {
+                return Ok(DeviceSyncDenyOutcome::NotFound);
+            };
+            if owner_uid != uid {
+                return Ok(DeviceSyncDenyOutcome::Forbidden);
+            }
+            if status == "consumed" || status == "expired" {
+                return Ok(DeviceSyncDenyOutcome::InvalidState(status));
+            }
             tx.execute(
                 r#"UPDATE user_vault_device_sync_requests
                    SET status = 'denied',
@@ -581,7 +746,8 @@ impl ServerDatabase {
                        nonce_b64 = NULL
                    WHERE request_id = ?1 AND user_id = ?2"#,
                 params![request_id, uid],
-            ).map_db()?;
+            )
+            .map_db()?;
             Ok(DeviceSyncDenyOutcome::Denied)
         })
     }

@@ -90,6 +90,9 @@ jobs:
           STAGING_SSH_HOST: ${{ secrets.STAGING_SSH_HOST }}
           STAGING_SSH_PRIVATE_KEY: ${{ secrets.STAGING_SSH_PRIVATE_KEY }}
           CLOUDFLARE_TURN_KEY_ID: ${{ secrets.CLOUDFLARE_TURN_KEY_ID }}
+          LITESTREAM_R2_ACCOUNT_ID: ${{ secrets.LITESTREAM_R2_ACCOUNT_ID }}
+          LITESTREAM_ACCESS_KEY_ID: ${{ secrets.LITESTREAM_ACCESS_KEY_ID }}
+          LITESTREAM_SECRET_ACCESS_KEY: ${{ secrets.LITESTREAM_SECRET_ACCESS_KEY }}
           CLOUDFLARE_TURN_API_TOKEN: ${{ secrets.CLOUDFLARE_TURN_API_TOKEN }}
           REQUESTED_TARGET: ${{ inputs.compute_target }}
         run: |
@@ -339,6 +342,9 @@ jobs:
              FABUSHI_GITHUB_CLIENT_SECRET='${FABUSHI_GITHUB_CLIENT_SECRET:-}' \
              CLOUDFLARE_TURN_KEY_ID='${CLOUDFLARE_TURN_KEY_ID:-}' \
              CLOUDFLARE_TURN_API_TOKEN='${CLOUDFLARE_TURN_API_TOKEN:-}' \
+             LITESTREAM_R2_ACCOUNT_ID='${LITESTREAM_R2_ACCOUNT_ID:-}' \
+             LITESTREAM_ACCESS_KEY_ID='${LITESTREAM_ACCESS_KEY_ID:-}' \
+             LITESTREAM_SECRET_ACCESS_KEY='${LITESTREAM_SECRET_ACCESS_KEY:-}' \
              GHCR_TOKEN='${GHCR_TOKEN}' GHCR_USER='${GHCR_USER}' bash -s" <<'BOOTSTRAP'
           set -euo pipefail
           if ! command -v docker >/dev/null 2>&1; then
@@ -359,7 +365,12 @@ jobs:
             printf '%s=%s\n' MCP_CLIENT_METADATA_URL https://staging.ombhrum.com/oauth/mcp-client.json
             printf '%s=%s\n' FABUSHI_TANTIVY_WRITER_MB 20
             printf '%s=%s\n' CLOUDFLARE_TUNNEL_TOKEN "${CLOUDFLARE_TUNNEL_TOKEN//\$/\$\$}"
-            printf '%s=%s\n' LITESTREAM_ENABLED false
+            printf '%s=%s\n' LITESTREAM_ENABLED true
+            printf '%s=%s\n' LITESTREAM_R2_ACCOUNT_ID "${LITESTREAM_R2_ACCOUNT_ID}"
+            printf '%s=%s\n' LITESTREAM_R2_BUCKET fabushi-staging-db-replica
+            printf '%s=%s\n' LITESTREAM_R2_PREFIX staging
+            printf '%s=%s\n' LITESTREAM_ACCESS_KEY_ID "${LITESTREAM_ACCESS_KEY_ID}"
+            printf '%s=%s\n' LITESTREAM_SECRET_ACCESS_KEY "${LITESTREAM_SECRET_ACCESS_KEY//\$/\$\$}"
             printf '%s=%s\n' CLOUDFLARE_TURN_KEY_ID "${CLOUDFLARE_TURN_KEY_ID//\$/\$\$}"
             printf '%s=%s\n' CLOUDFLARE_TURN_API_TOKEN "${CLOUDFLARE_TURN_API_TOKEN//\$/\$\$}"
             printf '%s=%s\n' FABUSHI_BILLING_SECRET_KEY "${FABUSHI_BILLING_SECRET_KEY//\$/\$\$}"

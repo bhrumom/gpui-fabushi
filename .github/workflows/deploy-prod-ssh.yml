@@ -27,6 +27,9 @@ jobs:
           PROD_CLOUDFLARE_TUNNEL_TOKEN: ${{ secrets.PROD_CLOUDFLARE_TUNNEL_TOKEN }}
           FABUSHI_BILLING_SECRET_KEY: ${{ secrets.FABUSHI_BILLING_SECRET_KEY }}
           FABUSHI_GITHUB_CLIENT_SECRET: ${{ secrets.FABUSHI_GITHUB_CLIENT_SECRET }}
+          LITESTREAM_R2_ACCOUNT_ID: ${{ secrets.LITESTREAM_R2_ACCOUNT_ID }}
+          LITESTREAM_ACCESS_KEY_ID: ${{ secrets.LITESTREAM_ACCESS_KEY_ID }}
+          LITESTREAM_SECRET_ACCESS_KEY: ${{ secrets.LITESTREAM_SECRET_ACCESS_KEY }}
           GHCR_TOKEN: ${{ github.token }}
           GHCR_USER: ${{ github.actor }}
           IMAGE_REF: ghcr.io/${{ github.repository_owner }}/gpui-fabushi-server:staging
@@ -46,6 +49,9 @@ jobs:
             "CLOUDFLARE_TUNNEL_TOKEN='${PROD_CLOUDFLARE_TUNNEL_TOKEN}' \
              FABUSHI_BILLING_SECRET_KEY='${FABUSHI_BILLING_SECRET_KEY:-}' \
              FABUSHI_GITHUB_CLIENT_SECRET='${FABUSHI_GITHUB_CLIENT_SECRET:-}' \
+             LITESTREAM_R2_ACCOUNT_ID='${LITESTREAM_R2_ACCOUNT_ID:-}' \
+             LITESTREAM_ACCESS_KEY_ID='${LITESTREAM_ACCESS_KEY_ID:-}' \
+             LITESTREAM_SECRET_ACCESS_KEY='${LITESTREAM_SECRET_ACCESS_KEY:-}' \
              GHCR_TOKEN='${GHCR_TOKEN}' GHCR_USER='${GHCR_USER}' bash -s" <<'BOOTSTRAP'
           set -euo pipefail
           if ! command -v docker >/dev/null 2>&1; then
@@ -66,7 +72,12 @@ jobs:
             printf '%s=%s\n' MCP_CLIENT_METADATA_URL https://connect.ombhrum.com/oauth/mcp-client.json
             printf '%s=%s\n' FABUSHI_TANTIVY_WRITER_MB 20
             printf '%s=%s\n' CLOUDFLARE_TUNNEL_TOKEN "${CLOUDFLARE_TUNNEL_TOKEN//\$/\$\$}"
-            printf '%s=%s\n' LITESTREAM_ENABLED false
+            printf '%s=%s\n' LITESTREAM_ENABLED true
+            printf '%s=%s\n' LITESTREAM_R2_ACCOUNT_ID "${LITESTREAM_R2_ACCOUNT_ID}"
+            printf '%s=%s\n' LITESTREAM_R2_BUCKET fabushi-staging-db-replica
+            printf '%s=%s\n' LITESTREAM_R2_PREFIX prod
+            printf '%s=%s\n' LITESTREAM_ACCESS_KEY_ID "${LITESTREAM_ACCESS_KEY_ID}"
+            printf '%s=%s\n' LITESTREAM_SECRET_ACCESS_KEY "${LITESTREAM_SECRET_ACCESS_KEY//\$/\$\$}"
             printf '%s=%s\n' FABUSHI_BILLING_SECRET_KEY "${FABUSHI_BILLING_SECRET_KEY//\$/\$\$}"
             printf '%s=%s\n' FABUSHI_GITHUB_CLIENT_SECRET "${FABUSHI_GITHUB_CLIENT_SECRET//\$/\$\$}"
           } > /opt/fabushi-prod/.env.prod

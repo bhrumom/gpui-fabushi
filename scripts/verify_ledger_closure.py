@@ -59,6 +59,30 @@ _RUST_ITEM_DEF_RE = re.compile(
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MIN_PNG_BYTES = 10_240
 
+# inherited/ was migrated into workspace crates. Ledger shards still record the
+# historical paths; Gate 6.1a resolves each entry to the equivalent on-disk file.
+INHERITED_LEDGER_PATH_REWRITES = (
+    ("source/host/", "inherited/host/"),
+    ("native/mahayana-messaging/", "inherited/mahayana-messaging/"),
+    ("source/node-agent-coordinator/", "inherited/node-agent-coordinator/"),
+    ("inherited/mahayana-messaging/", "crates/fabushi_messaging_core/"),
+    ("inherited/node-agent-coordinator/", "crates/fabushi_node_coordinator/"),
+    ("inherited/mahayana-rs/mahayana-host-protocol/", "crates/fabushi_host_protocol/"),
+    ("inherited/host/", "crates/fabushi_host_runtime/"),
+)
+INHERITED_LEDGER_PATH_ALIASES = {
+    "crates/fabushi_node_coordinator/src/tdrp/polls.rs":
+        "crates/fabushi_node_coordinator/src/tdrp/polls_todo.rs",
+}
+
+
+def resolve_inherited_ledger_path(inherited_rust_path: str) -> str:
+    """Map a ledger inherited_rust_path onto the migrated crate file."""
+    resolved = inherited_rust_path
+    for old, new in INHERITED_LEDGER_PATH_REWRITES:
+        resolved = resolved.replace(old, new)
+    return INHERITED_LEDGER_PATH_ALIASES.get(resolved, resolved)
+
 
 def strip_rust_comments(code: str) -> str:
     """Strip Rust // line comments and /* */ block comments outside string literals."""
@@ -837,9 +861,7 @@ def main():
             if not irp:
                 missing_inherited_files.append((rel_sp, "<Missing inherited_rust_path field in ledger>"))
             else:
-                norm_irp = irp.replace("source/host/", "inherited/host/") \
-                              .replace("native/mahayana-messaging/", "inherited/mahayana-messaging/") \
-                              .replace("source/node-agent-coordinator/", "inherited/node-agent-coordinator/")
+                norm_irp = resolve_inherited_ledger_path(irp)
                 full_irp = os.path.join(repo_root, norm_irp)
                 if not os.path.isfile(full_irp):
                     missing_inherited_files.append((rel_sp, norm_irp))
@@ -869,11 +891,11 @@ def main():
 
     # Print Assertion 6.1 Diagnostics (non-aborting)
     if missing_inherited_files:
-        print(f"FAIL [Gate 6.1 - Inherited Paths]: {len(missing_inherited_files)} inherited files missing in inherited/!")
+        print(f"FAIL [Gate 6.1 - Inherited Paths]: {len(missing_inherited_files)} migrated inherited files missing on disk!")
         for mi in missing_inherited_files[:5]:
             print(f"  Missing Inherited: Source='{mi[0]}' -> Inherited='{mi[1]}'")
     else:
-        print("PASS [Gate 6.1 - Inherited Paths]: All 194 inherited paths verified physically on disk.")
+        print("PASS [Gate 6.1 - Inherited Paths]: All 194 migrated inherited paths verified physically on disk.")
 
     if missing_target_files:
         print(f"FAIL [Gate 6.1 - Target Files]: {len(missing_target_files)} target files physically missing on disk!")

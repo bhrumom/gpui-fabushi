@@ -2316,16 +2316,16 @@ The 21 theme style sheet modules located in `crates/fabushi_desktop/src/theme/ui
 9. `credits_style.rs` (`ui/effects/credits.style:L1-L705`): Fabushi Stars credit badges, shiny balance counter animations, star particle layout.
 10. `filter_icons_style.rs` (`ui/filter_icons.style:L1-L160`): Folder filter tab icon dimensions, selection glow radius, active stroke width.
 11. `filter_link_header_style.rs` (`ui/controls/filter_link_header.style:L1-L37`): Folder sharing link preview box header styling, invite badge padding.
-12. `labeled_emoji_tabs_style.rs` (`ui/controls/labeled_emoji_tabs.style:L1-L24`): Sticker/emoji tab strip heights, tab icon scale, underline pill indicator.
-13. `location_picker_style.rs` (`ui/controls/location_picker.style:L1-L67`): Venue search bar dimensions, pin drop marker icon, address label wrap limits.
+12. `labeled_emoji_tabs_style.rs` (`Fabushi/SourceFiles/ui/controls/labeled_emoji_tabs.style:L1-L24`): Sticker/emoji tab strip heights, tab icon scale, underline pill indicator.
+13. `location_picker_style.rs` (`Fabushi/SourceFiles/ui/controls/location_picker.style:L1-L67`): Venue search bar dimensions, pin drop marker icon, address label wrap limits.
 14. `marquee_label_style.rs` (`ui/widgets/marquee_label.style:L1-L15`): Marquee text fade gradient width, gap width between repeat loops, scroll velocity.
 15. `menu_icons_style.rs` (`ui/menu_icons.style:L1-L314`): Context popup menu icon sizes, checkmark spacing, submenu chevron offsets.
 16. `passcode_strength_meter_style.rs` (`ui/widgets/passcode_strength_meter.style:L1-L44`): 4-segment meter bar height (3px), segment gap (2px), status band color mappings.
 17. `premium_limits_style.rs` (`ui/effects/premium_limits.style:L1-L23`): Free vs Premium double-limit gauge bar height, comparison table row spacing.
 18. `premium_style.rs` (`ui/effects/premium.style:L1-L590`): Premium star badges, gradient shimmer sweeps, badge halo glows.
 19. `td_common_style.rs` (`ui/td_common.style:L1-L9`): Global application metrics, default window radii, focus border widths.
-20. `ttl_media_style.rs` (`ui/controls/ttl_media.style:L1-L22`): Self-destruct timer flame icon, countdown ring stroke, burn overlay animation.
-21. `userpic_button_style.rs` (`ui/controls/userpic_button.style:L1-L55`): Userpic button dimensions, online status green indicator dot radius and outline gap.
+20. `ttl_media_style.rs` (`Fabushi/SourceFiles/ui/controls/ttl_media.style:L1-L22`): Self-destruct timer flame icon, countdown ring stroke, burn overlay animation.
+21. `userpic_button_style.rs` (`Fabushi/SourceFiles/ui/controls/userpic_button.style:L1-L55`): Userpic button dimensions, online status green indicator dot radius and outline gap.
 
 ---
 

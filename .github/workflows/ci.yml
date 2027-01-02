@@ -103,7 +103,7 @@ jobs:
       - name: Run Unified Parallel Nextest & Workspace Binary Check on Linux
         run: |
           # Unified lib sweep (fabushi_server activates fabushi_community/storage once across all crates)
-          cargo nextest run --profile ci --cargo-profile ci \
+          cargo nextest run --profile ci --cargo-profile ci --no-fail-fast \
             -p bot-browser \
             -p browser-policy \
             -p opencode_core \
@@ -126,7 +126,7 @@ jobs:
             -p bsky_ozone \
             --lib
           # Unified bin + integration test sweep sharing the exact same feature superset & target/ci
-          cargo nextest run --profile ci --cargo-profile ci \
+          cargo nextest run --profile ci --cargo-profile ci --no-fail-fast \
             -p fabushi_app --bin gpui_telegram_desktop \
             -p fabushi_cli_shim --bin fabushi-cli-shim \
             -p fabushi_remote_daemon --bin fabushi-remote-daemon \
@@ -202,7 +202,7 @@ jobs:
       - name: Run Unified Parallel Nextest & Workspace Binary Check on macOS
         run: |
           # Unified lib sweep sharing target/ci and fabushi_server feature superset
-          cargo nextest run --profile ci --cargo-profile ci \
+          cargo nextest run --profile ci --cargo-profile ci --no-fail-fast \
             -p bot-browser \
             -p browser-policy \
             -p opencode_core \
@@ -228,7 +228,7 @@ jobs:
             -p bsky_ozone \
             --lib
           # Unified bin + integration test sweep sharing exact feature superset & target/ci
-          cargo nextest run --profile ci --cargo-profile ci \
+          cargo nextest run --profile ci --cargo-profile ci --no-fail-fast \
             -p fabushi_app --bin gpui_telegram_desktop \
             -p fabushi_cli_shim --bin fabushi-cli-shim \
             -p fabushi_remote_daemon --bin fabushi-remote-daemon \
@@ -338,14 +338,17 @@ jobs:
         run: |
           set -euo pipefail
           cargo check --profile ci --workspace --lib --bins
-          cargo test --profile ci \
+          cargo test --profile ci --no-fail-fast \
             -p fabushi_community --features fabushi_community/sqlite \
             -p atproto_core \
-            -p fabushi_harness \
             -p fabushi_ui_specs \
             --lib
-          cargo test --profile ci -p fabushi_client --lib config::tests
-          cargo test --profile ci \
+          # Keep the 0.1ms/frame WebGL governor budget, but measure it without
+          # parallel cargo-test CPU contention on the Windows runner.
+          cargo test --profile ci --no-fail-fast -p fabushi_harness --lib -- --skip scenes::webgl_governor_v4_tests::webgl_governor_v4_enforces_sp_f01_and_sp_f02_invariants_in_node_vm
+          cargo test --profile ci --no-fail-fast -p fabushi_harness --lib scenes::webgl_governor_v4_tests::webgl_governor_v4_enforces_sp_f01_and_sp_f02_invariants_in_node_vm -- --exact --test-threads=1 --nocapture
+          cargo test --profile ci --no-fail-fast -p fabushi_client --lib config::tests
+          cargo test --profile ci --no-fail-fast \
             -p fabushi_app --bin gpui_telegram_desktop \
             -p fabushi_cli_shim --bin fabushi-cli-shim \
             -p fabushi_remote_engine --test engine_tests

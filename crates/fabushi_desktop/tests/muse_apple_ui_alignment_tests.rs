@@ -1206,6 +1206,9 @@ fn per_bot_soul_and_memory_cards_open_right_sidebar_markdown_tabs_edit_persist_a
     //    tab titles across multiple bots, edits & tidies Markdown, persists to isolated per-bot files on
     //    disk, updates `BotFusionSnapshot` card states, and round-trips through `WorkspaceTabSessionV1`.
     const CHILD_ENV: &str = "GPUI_BOT_MARKDOWN_DOCS_HEADLESS_CHILD";
+    if std::env::var(CHILD_ENV).as_deref() == Ok("1") {
+        run_bot_markdown_docs_headless_child();
+    }
     if std::env::var(CHILD_ENV).as_deref() != Ok("1") {
         let tmp_home = TempDir::new().expect("temp home");
         let exe = std::env::current_exe().expect("current test binary");
@@ -1224,6 +1227,32 @@ fn per_bot_soul_and_memory_cards_open_right_sidebar_markdown_tabs_edit_persist_a
         assert!(status.success(), "headless GPUI child failed: {status}");
         return;
     }
+}
+
+const BOT_MARKDOWN_DOCS_HEADLESS_CHILD_ENV: &str = "GPUI_BOT_MARKDOWN_DOCS_HEADLESS_CHILD";
+
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static MACOS_BOT_MARKDOWN_DOCS_HEADLESS_ENTRY: extern "C" fn() =
+    macos_bot_markdown_docs_headless_entry;
+
+#[cfg(target_os = "macos")]
+extern "C" fn macos_bot_markdown_docs_headless_entry() {
+    if std::env::var(BOT_MARKDOWN_DOCS_HEADLESS_CHILD_ENV).as_deref() == Ok("1") {
+        run_bot_markdown_docs_headless_child();
+    }
+}
+
+fn run_bot_markdown_docs_headless_child() {
+    use fabushi_harness::BotMarkdownDocKind;
+    use fabushi_desktop::views::app_shell::side_panel_markdown_editor::{
+        MarkdownToolbarCmd, SidePanelDocEditorRuntime,
+    };
+    use fabushi_desktop::views::app_shell::tab_session_store::{
+        PersistedCustomTabKind, WORKSPACE_TAB_SESSION_FILE, load_workspace_tab_session,
+        save_workspace_tab_session,
+    };
 
     let tmp_dir = TempDir::new().expect("isolated app data");
     Application::headless()

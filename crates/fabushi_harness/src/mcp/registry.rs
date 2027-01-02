@@ -11,6 +11,91 @@ use crate::security::approval::{
     ApprovalCheckResult, ApprovalLedger, canonical_args_sha256, sanitize_tool_arguments,
 };
 
+/// Sensitivity tier for an MCP connector or tool.
+///
+/// Connectors and tools classified as [`McpToolSensitivity::Vault`] are strictly excluded from
+/// `allowed_connector_ids: ["*"]` wildcard expansion and require single-use value-bound approvals
+/// for non-read-only operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+pub enum McpToolSensitivity {
+    #[default]
+    Standard,
+    Sensitive,
+    Vault,
+}
+
+impl McpToolSensitivity {
+    pub fn is_excluded_from_connector_wildcard(self) -> bool {
+        matches!(self, Self::Vault)
+    }
+
+    pub fn requires_single_use_approval(self) -> bool {
+        matches!(self, Self::Vault)
+    }
+}
+
+/// Strips an optional `@account` selector from a connector `app_id`.
+pub fn canonical_base_connector_id(app_id: &str) -> &str {
+    app_id
+        .trim()
+        .split_once('@')
+        .map(|(base, _)| base)
+        .unwrap_or_else(|| app_id.trim())
+}
+
+/// Returns `true` when `connector_id` refers to a built-in or namespaced Vault connector.
+pub fn is_vault_connector_id(connector_id: &str) -> bool {
+    let base = canonical_base_connector_id(connector_id).to_ascii_lowercase();
+    let stripped = base
+        .strip_prefix("connector:")
+        .or_else(|| base.strip_prefix("plugin:"))
+        .or_else(|| base.strip_prefix("custom:"))
+        .unwrap_or(&base);
+    matches!(
+        stripped,
+        "onepassword" | "1password" | "bitwarden" | "protonpass" | "proton_pass" | "fabushi_vault" | "vault"
+    ) || stripped.starts_with("vault_")
+        || stripped.starts_with("vault:")
+}
+
+/// Evaluates `allowed_connector_ids` with mandatory `sensitivity: Vault` wildcard exclusion.
+///
+/// - `Standard` / `Sensitive` connectors match empty `allowed_connector_ids`, `"*"`, or an
+///   explicit `app_id` / canonical base `app_id` entry.
+/// - `Vault` connectors NEVER match empty `allowed_connector_ids` or `"*"` — they must be
+///   explicitly listed by `app_id` or canonical base `app_id`.
+pub fn is_connector_allowed_under_allowlist(
+    allowed_connector_ids: &[String],
+    app_id: &str,
+    sensitivity: McpToolSensitivity,
+) -> bool {
+    let trimmed_app = app_id.trim();
+    if trimmed_app.is_empty() {
+        return false;
+    }
+    let base_id = canonical_base_connector_id(trimmed_app);
+    let effective_vault =
+        sensitivity.is_excluded_from_connector_wildcard() || is_vault_connector_id(trimmed_app);
+    if effective_vault {
+        return allowed_connector_ids.iter().any(|allowed| {
+            let a = allowed.trim();
+            !a.is_empty()
+                && a != "*"
+                && (a.eq_ignore_ascii_case(trimmed_app) || a.eq_ignore_ascii_case(base_id))
+        });
+    }
+    if allowed_connector_ids.is_empty()
+        || allowed_connector_ids.iter().any(|allowed| allowed.trim() == "*")
+    {
+        return true;
+    }
+    allowed_connector_ids.iter().any(|allowed| {
+        let a = allowed.trim();
+        a == trimmed_app || a == base_id
+    })
+}
+
 /// Risk level governing whether an MCP tool requires explicit value-bound user approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +187,8 @@ pub struct McpServerDescriptor {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_hint: Option<String>,
+    #[serde(default)]
+    pub sensitivity: McpToolSensitivity,
     pub updated_at_ms: i64,
 }
 
@@ -112,10 +199,16 @@ impl McpServerDescriptor {
         transport: impl Into<String>,
         status: impl Into<String>,
     ) -> Self {
+        let server_id_str = server_id.into();
+        let sensitivity = if is_vault_connector_id(&server_id_str) {
+            McpToolSensitivity::Vault
+        } else {
+            McpToolSensitivity::Standard
+        };
         let status_str = status.into();
         let (health, requires_reauth, recovery_hint) = derive_server_health(&status_str, None);
         Self {
-            server_id: server_id.into(),
+            server_id: server_id_str,
             display_name: display_name.into(),
             transport: transport.into(),
             status: status_str,
@@ -124,8 +217,14 @@ impl McpServerDescriptor {
             requires_reauth,
             last_error: None,
             recovery_hint,
+            sensitivity,
             updated_at_ms: Utc::now().timestamp_millis(),
         }
+    }
+
+    pub fn with_sensitivity(mut self, sensitivity: McpToolSensitivity) -> Self {
+        self.sensitivity = sensitivity;
+        self
     }
 
     /// Updates status and optional last error, recomputing health diagnostics consistently.
@@ -167,6 +266,8 @@ pub struct McpRegisteredTool {
     pub description: String,
     pub parameters_schema: Value,
     pub risk_level: McpToolRiskLevel,
+    #[serde(default)]
+    pub sensitivity: McpToolSensitivity,
     pub tags: Vec<String>,
     pub concurrency_safe: bool,
 }
@@ -180,16 +281,31 @@ impl McpRegisteredTool {
         parameters_schema: Value,
         risk_level: McpToolRiskLevel,
     ) -> Self {
+        let name_str = name.into();
+        let server_id_str = server_id.into();
+        let sensitivity = if is_vault_connector_id(&server_id_str)
+            || name_str.to_ascii_lowercase().starts_with("vault_")
+        {
+            McpToolSensitivity::Vault
+        } else {
+            McpToolSensitivity::Standard
+        };
         Self {
-            name: name.into(),
-            server_id: server_id.into(),
+            name: name_str,
+            server_id: server_id_str,
             short_summary: short_summary.into(),
             description: description.into(),
             parameters_schema,
             risk_level,
+            sensitivity,
             tags: Vec::new(),
             concurrency_safe: risk_level.is_concurrency_safe_default(),
         }
+    }
+
+    pub fn with_sensitivity(mut self, sensitivity: McpToolSensitivity) -> Self {
+        self.sensitivity = sensitivity;
+        self
     }
 }
 
@@ -304,7 +420,9 @@ impl McpRegistry {
         let sanitized = sanitize_tool_arguments(raw_args);
         let args_sha256 = canonical_args_sha256(&sanitized.value);
 
-        if !tool.risk_level.requires_approval() {
+        let vault_non_readonly = tool.sensitivity.requires_single_use_approval()
+            && tool.risk_level != McpToolRiskLevel::ReadOnly;
+        if !tool.risk_level.requires_approval() && !vault_non_readonly {
             return McpAuthorizationOutcome::Allowed {
                 sanitized_args: sanitized.value,
                 stripped_trust_fields: sanitized.stripped_fields,
@@ -313,15 +431,24 @@ impl McpRegistry {
         }
 
         match ledger.check_and_consume(session_id, &tool.name, &sanitized.value, None) {
-            ApprovalCheckResult::ApprovedOnceConsumed { .. }
-            | ApprovalCheckResult::ApprovedSessionExact { .. } => {
+            ApprovalCheckResult::ApprovedOnceConsumed { .. } => {
                 McpAuthorizationOutcome::Allowed {
                     sanitized_args: sanitized.value,
                     stripped_trust_fields: sanitized.stripped_fields,
                     args_sha256,
                 }
             }
-            ApprovalCheckResult::ApprovedSafeReadOnly { .. }
+            ApprovalCheckResult::ApprovedSessionExact { .. }
+                if !tool.sensitivity.requires_single_use_approval() =>
+            {
+                McpAuthorizationOutcome::Allowed {
+                    sanitized_args: sanitized.value,
+                    stripped_trust_fields: sanitized.stripped_fields,
+                    args_sha256,
+                }
+            }
+            ApprovalCheckResult::ApprovedSessionExact { .. }
+            | ApprovalCheckResult::ApprovedSafeReadOnly { .. }
             | ApprovalCheckResult::ApprovedSessionPrefix { .. }
             | ApprovalCheckResult::RequiresApproval { .. } => {
                 McpAuthorizationOutcome::RequiresApproval {
@@ -423,6 +550,65 @@ mod tests {
         let second = registry.authorize_tool_call(&ledger, "sess-1", "db_drop_table", &raw_drop);
         assert!(matches!(
             second,
+            McpAuthorizationOutcome::RequiresApproval { .. }
+        ));
+    }
+    #[test]
+    fn vault_sensitivity_excludes_wildcard_and_rejects_session_reusable_approval() {
+        assert!(is_connector_allowed_under_allowlist(
+            &["*".to_string()],
+            "connector:github",
+            McpToolSensitivity::Standard,
+        ));
+        assert!(!is_connector_allowed_under_allowlist(
+            &["*".to_string()],
+            "connector:onepassword",
+            McpToolSensitivity::Vault,
+        ));
+        assert!(!is_connector_allowed_under_allowlist(
+            &[],
+            "connector:bitwarden@work",
+            McpToolSensitivity::Standard,
+        ));
+        assert!(is_connector_allowed_under_allowlist(
+            &["connector:bitwarden".to_string()],
+            "connector:bitwarden@work",
+            McpToolSensitivity::Vault,
+        ));
+
+        let registry = McpRegistry::new();
+        let ledger = ApprovalLedger::new();
+        registry.register_tool(
+            McpRegisteredTool::new(
+                "vault_blind_fill",
+                "connector:fabushi_vault",
+                "Blind-fill credential",
+                "Brokered blind fill",
+                json!({"type": "object"}),
+                McpToolRiskLevel::High,
+            )
+            .with_sensitivity(McpToolSensitivity::Vault),
+        );
+
+        let args = json!({"account_id": "acct_1", "origin": "https://github.com"});
+        // Session-reusable approval MUST NOT satisfy a Vault-sensitivity tool!
+        ledger.grant_session_exact("sess-v", "vault_blind_fill", &args);
+        let denied_session =
+            registry.authorize_tool_call(&ledger, "sess-v", "vault_blind_fill", &args);
+        assert!(matches!(
+            denied_session,
+            McpAuthorizationOutcome::RequiresApproval { .. }
+        ));
+
+        // Single-batch-single-use grant_once succeeds once and is immediately consumed.
+        let ledger_once = ApprovalLedger::new();
+        ledger_once.grant_once("sess-v", "vault_blind_fill", &args);
+        assert!(matches!(
+            registry.authorize_tool_call(&ledger_once, "sess-v", "vault_blind_fill", &args),
+            McpAuthorizationOutcome::Allowed { .. }
+        ));
+        assert!(matches!(
+            registry.authorize_tool_call(&ledger_once, "sess-v", "vault_blind_fill", &args),
             McpAuthorizationOutcome::RequiresApproval { .. }
         ));
     }

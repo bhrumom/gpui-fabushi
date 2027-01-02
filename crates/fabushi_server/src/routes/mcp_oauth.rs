@@ -25,7 +25,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use url::{Host, Url};
 
-pub const MCP_SUPPORTED_SCOPES: &[&str] = &[
+pub const MCP_NON_VAULT_SCOPES: &[&str] = &[
     "devices:read",
     "devices:connect",
     "screen:view",
@@ -44,10 +44,33 @@ pub const MCP_SUPPORTED_SCOPES: &[&str] = &[
     "connectors:use",
 ];
 
+pub const MCP_SUPPORTED_SCOPES: &[&str] = &[
+    "devices:read",
+    "devices:connect",
+    "screen:view",
+    "input:control",
+    "terminal:exec",
+    "files:read",
+    "files:write",
+    "assist:manage",
+    "power:control",
+    "messaging:read",
+    "messaging:write",
+    "chats:read",
+    "miniapp:control",
+    "tasks:manage",
+    "connectors:read",
+    "connectors:use",
+    "vault:read_meta",
+    "vault:inject",
+    "vault:manage",
+];
+
 /// Default OAuth scopes advertised in `401 WWW-Authenticate` and used when an MCP client
-/// omits `scope` on `/oauth/authorize` so computer viewing, input, terminal, file, and
-/// workspace tools work immediately after a single consent approval.
-pub const MCP_DEFAULT_SCOPES: &[&str] = MCP_SUPPORTED_SCOPES;
+/// omits `scope` on `/oauth/authorize`.
+///
+/// Security invariant: `vault:*` scopes are NEVER included in `MCP_DEFAULT_SCOPES` (default-off).
+pub const MCP_DEFAULT_SCOPES: &[&str] = MCP_NON_VAULT_SCOPES;
 
 pub fn default_mcp_oauth_scope_string() -> String {
     MCP_DEFAULT_SCOPES.join(" ")
@@ -1496,7 +1519,15 @@ pub async fn oauth_authorize_approve(
         }
     }
     if granted_scopes.is_empty() {
-        granted_scopes = tx.requested_scopes.clone();
+        granted_scopes = tx
+            .requested_scopes
+            .iter()
+            .filter(|s| !crate::routes::mcp_vault_policy::is_vault_oauth_scope(s))
+            .cloned()
+            .collect();
+        if granted_scopes.is_empty() {
+            granted_scopes = vec!["devices:read".to_string()];
+        }
     }
 
     // Collect allowed_node_ids (all vs selected)
@@ -1997,6 +2028,18 @@ fn html_escape(input: &str) -> String {
 
 fn scope_label(scope: &str) -> (&'static str, &'static str) {
     match scope {
+        "vault:read_meta" => (
+            "读取保险库条目摘要元数据（不含明文密码/CVV · 默认关闭）",
+            "Read Vault item metadata only (no secrets/CVV; default off)",
+        ),
+        "vault:inject" => (
+            "受控盲注保险库凭据至白名单站点（单批单次审批 · 默认关闭）",
+            "Brokered blind-fill of Vault credentials to allowlisted origins (default off)",
+        ),
+        "vault:manage" => (
+            "管理保险库托管账号与加密资产（高敏 · 默认关闭）",
+            "Manage Vault managed accounts and encrypted assets (Sensitivity: Vault; default off)",
+        ),
         "devices:read" => ("查看设备列表与状态", "View device inventory and status"),
         "devices:connect" => (
             "连接控制设备与发起接管请求",
@@ -2440,14 +2483,22 @@ fn render_consent_html(
     for s in MCP_SUPPORTED_SCOPES {
         let s_esc = html_escape(s);
         let (zh, en) = scope_label(s);
-        let checked_attr = if expand_all_defaults || tx.requested_scopes.iter().any(|req| req == s)
+        let is_vault = crate::routes::mcp_vault_policy::is_vault_oauth_scope(s);
+        // Security invariant: `vault:*` scopes render UNCHECKED by default even if requested by client.
+        let checked_attr = if !is_vault
+            && (expand_all_defaults || tx.requested_scopes.iter().any(|req| req == s))
         {
             " checked"
         } else {
             ""
         };
+        let vault_data_attr = if is_vault {
+            r#" data-vault-scope="1""#
+        } else {
+            ""
+        };
         scope_items.push_str(&format!(
-            r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="scopes" value="{s_esc}"{checked_attr} /><div><div><strong>{s_esc}</strong> · {zh}</div><div style="color:var(--muted);font-size:12px;">{en}</div></div></label>"#
+            r#"<label class="chk" style="margin:0;font-weight:400;"><input type="checkbox" name="scopes" value="{s_esc}"{vault_data_attr}{checked_attr} /><div><div><strong>{s_esc}</strong> · {zh}</div><div style="color:var(--muted);font-size:12px;">{en}</div></div></label>"#
         ));
     }
 
@@ -2531,7 +2582,7 @@ fn render_consent_html(
       <div class="box">
         <div class="scope-head">
           <div style="font-size:13px;font-weight:600;">申请的权限范围 / Requested Permissions</div>
-          <button type="button" class="fb-pill-btn" onclick="const boxes=[...document.querySelectorAll('input[name=&quot;scopes&quot;]')];const all=boxes.every(b=>b.checked);boxes.forEach(b=>b.checked=!all);">全选 / Toggle All</button>
+          <button type="button" class="fb-pill-btn" onclick="const boxes=[...document.querySelectorAll('input[name=&quot;scopes&quot;]:not([data-vault-scope=&quot;1&quot;])')];const all=boxes.every(b=>b.checked);boxes.forEach(b=>b.checked=!all);">全选 / Toggle All</button>
         </div>
         <div class="scope-list">
           {scope_items}

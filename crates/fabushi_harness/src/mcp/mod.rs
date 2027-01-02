@@ -89,7 +89,8 @@ pub use oauth_client::{
 };
 pub use registry::{
     McpAuthorizationOutcome, McpRegisteredTool, McpRegistry, McpServerDescriptor, McpServerHealth,
-    McpToolRiskLevel, derive_server_health,
+    McpToolRiskLevel, McpToolSensitivity, canonical_base_connector_id, derive_server_health,
+    is_connector_allowed_under_allowlist, is_vault_connector_id,
 };
 pub use stdio_pool::{
     DEFAULT_MCP_RPC_TIMEOUT, FAILED_START_WINDOW, MCP_PROTOCOL_VERSION, StderrRingBuffer,

@@ -170,13 +170,3 @@ pub fn find_agent_content_matches(
     matches
 }
 
-pub fn find_agent_content_matches_default(
-    entries: &[SearchableTranscriptEntry],
-    normalized_query: &str,
-) -> Vec<AgentContentMatch> {
-    find_agent_content_matches(
-        entries,
-        normalized_query,
-        AGENT_CONTENT_SEARCH_MAX_MATCHES_PER_AGENT,
-    )
-}

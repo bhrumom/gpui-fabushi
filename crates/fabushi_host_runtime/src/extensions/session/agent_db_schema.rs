@@ -1,10 +1,5 @@
-pub const WINDOW_ENTRY_FILTER_SQL: &str = r#"json_extract(entry, '$.kind') != 'tool-call'
-        AND COALESCE(json_extract(entry, '$.branched'), 0) != 1"#;
 
-pub const BRANCHED_ENTRY_FILTER_SQL: &str =
-    r#"COALESCE(json_extract(entry, '$.branched'), 0) = 1"#;
 
-pub const AGENT_DB_SCHEMA_VERSION: &str = "2";
 
 pub const AGENT_DB_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS kv (
@@ -83,42 +78,7 @@ CREATE INDEX IF NOT EXISTS idx_transcript_topic
   WHERE json_extract(entry, '$.topicId') IS NOT NULL;
 "#;
 
-pub const MAIN_TRANSCRIPT_MESSAGE_FILTER_SQL: &str = r#"
-        COALESCE(json_extract(entry, '$.branched'), 0) != 1
-        AND (
-          json_extract(entry, '$.kind') IN ('send-message', 'user-attachment')
-          OR (
-            json_extract(entry, '$.kind') = 'message'
-            AND (
-              json_extract(entry, '$.role') = 'user'
-              OR json_extract(entry, '$.fromAgent') IS NOT NULL
-              OR json_extract(entry, '$.toAgent') IS NOT NULL
-            )
-          )
-        )"#;
 
-pub const DIVIDER_ANCHOR_ENTRY_FILTER_SQL: &str = r#"
-        COALESCE(json_extract(entry, '$.branched'), 0) != 1
-        AND (
-          json_extract(entry, '$.kind') IN ('send-message', 'user-attachment')
-          OR (
-            json_extract(entry, '$.kind') = 'message'
-            AND (
-              json_extract(entry, '$.role') = 'user'
-              OR json_extract(entry, '$.fromAgent') IS NOT NULL
-              OR json_extract(entry, '$.toAgent') IS NOT NULL
-            )
-          )
-        )
-        AND NOT (
-          json_extract(entry, '$.kind') = 'user-attachment'
-          OR (
-            json_extract(entry, '$.kind') = 'message'
-            AND json_extract(entry, '$.role') = 'user'
-            AND json_extract(entry, '$.fromAgent') IS NULL
-            AND json_extract(entry, '$.toAgent') IS NULL
-          )
-        )"#;
 
 pub const GET_KV_SQL: &str = "SELECT value FROM kv WHERE key = ?1";
 pub const SET_KV_SQL: &str =
@@ -216,22 +176,3 @@ pub const DELETE_TRANSCRIPT_ENTRY_SQL: &str =
     "DELETE FROM transcript_entries WHERE id = ?1";
 pub const CLEAR_TRANSCRIPT_ENTRIES_SQL: &str = "DELETE FROM transcript_entries";
 
-pub const PREPARED_STATEMENT_SQL: &[(&str, &str)] = &[
-    ("getKv", GET_KV_SQL),
-    ("setKv", SET_KV_SQL),
-    ("compareAndSetKv", COMPARE_AND_SET_KV_SQL),
-    ("deleteKv", DELETE_KV_SQL),
-    ("hasLegacyBlob", HAS_LEGACY_BLOB_SQL),
-    ("clearBlobs", CLEAR_BLOBS_SQL),
-    ("listTranscriptEntries", LIST_TRANSCRIPT_ENTRIES_SQL),
-    ("newestDividerAnchorTimestamp", NEWEST_DIVIDER_ANCHOR_TIMESTAMP_SQL),
-    ("listTranscriptPage", LIST_TRANSCRIPT_PAGE_SQL),
-    ("listTranscriptWindow", LIST_TRANSCRIPT_WINDOW_SQL),
-    ("listTranscriptTail", LIST_TRANSCRIPT_TAIL_SQL),
-    ("listBranchedEntries", LIST_BRANCHED_ENTRIES_SQL),
-    ("getTranscriptEntry", GET_TRANSCRIPT_ENTRY_SQL),
-    ("insertTranscriptEntry", INSERT_TRANSCRIPT_ENTRY_SQL),
-    ("updateTranscriptEntry", UPDATE_TRANSCRIPT_ENTRY_SQL),
-    ("deleteTranscriptEntry", DELETE_TRANSCRIPT_ENTRY_SQL),
-    ("clearTranscriptEntries", CLEAR_TRANSCRIPT_ENTRIES_SQL),
-];

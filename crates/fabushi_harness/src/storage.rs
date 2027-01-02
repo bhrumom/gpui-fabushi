@@ -118,9 +118,6 @@ impl<T> IdempotentOutcome<T> {
         }
     }
 
-    pub fn is_replayed(&self) -> bool {
-        matches!(self, Self::Replayed(_))
-    }
 }
 
 /// Unified WAL SQLite state store with 0600 permissions, versioned migrations, crash recovery,
@@ -193,11 +190,6 @@ impl FabushiStateDb {
         })
     }
 
-    /// Explicitly runs crash recovery for any stale `in_progress` tasks and `in_flight` receipts.
-    pub fn recover_in_progress_tasks(&self) -> Result<CrashRecoveryReport, StorageError> {
-        let mut conn = self.conn.lock();
-        recover_crashed_rows(&mut conn)
-    }
 
     /// Inserts or updates a task record.
     pub fn upsert_task(
@@ -487,11 +479,6 @@ impl FabushiStateDb {
         kv_set_batch_on_conn(&mut conn, entries, &now)
     }
 
-    /// Deletes multiple keys from `kv_state` inside a single atomic transaction.
-    pub fn kv_delete_batch(&self, keys: &[&str]) -> Result<usize, StorageError> {
-        let mut conn = self.conn.lock();
-        kv_delete_batch_on_conn(&mut conn, keys)
-    }
 
     /// Lists only keys starting with `prefix` via a covering B-tree primary-key range scan
     /// (avoids reading `value_json` payload pages).

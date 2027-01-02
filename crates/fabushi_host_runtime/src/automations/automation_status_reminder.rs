@@ -65,22 +65,6 @@ pub fn render_automation_runtime_status_reminder(
     Some(lines.join("\n"))
 }
 
-pub fn create_automation_status_reminder(
-    store: &FileAutomationStore,
-    firing_automation_id: Option<&str>,
-) -> Option<String> {
-    if store.get_location().as_os_str().is_empty() {
-        return None;
-    }
-    let definitions = store.list_definitions();
-    let capped = &definitions[..definitions.len().min(AUTOMATION_UI_LIMIT)];
-    let time_zone = store.resolved_user_time_zone();
-    render_automation_runtime_status_reminder(
-        capped,
-        time_zone.as_deref(),
-        firing_automation_id,
-    )
-}
 
 fn summarize_last_run(runs: &[&AutomationRun], time_zone: Option<&str>) -> String {
     let Some(last) = runs.first() else {

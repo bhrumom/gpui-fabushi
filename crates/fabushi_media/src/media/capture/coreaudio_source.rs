@@ -215,16 +215,6 @@ impl CoreAudioCaptureSource {
             .collect()
     }
 
-    pub fn is_hardware_queue_active(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            return self.active_queue.is_some();
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
-    }
 
     pub fn last_os_status(&self) -> Option<i32> {
         self.last_os_status

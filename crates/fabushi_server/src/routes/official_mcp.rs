@@ -2302,10 +2302,7 @@ async fn execute_mcp_tool(
                         "db_error",
                     )
                 })?;
-            let formatted: Vec<Value> = msgs
-                .iter()
-                .map(|m| crate::routes::messages::format_message_json(state, m, uid))
-                .collect();
+            let formatted = crate::routes::messages::format_messages_json(state, &msgs, uid);
             Ok(text_tool_result(
                 &json!({ "chat_id": chat_id_raw, "messages": formatted, }),
             ))
@@ -2533,7 +2530,12 @@ async fn execute_mcp_tool(
                 ));
             }
             let builtins = builtin_tool_names_set();
-            let catalog = build_user_connector_tool_catalog(&conns, verified, &builtins);
+            let catalog = build_user_connector_tool_catalog(
+                &conns,
+                verified,
+                &builtins,
+                state.config.ssrf_allow_private_nets,
+            );
             let upstream_tool =
                 resolve_upstream_tool_name_for_connector(&catalog, &conn.app_id, &requested_tool);
             match execute_user_marketplace_connection_tool(

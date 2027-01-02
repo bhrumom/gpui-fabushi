@@ -112,15 +112,6 @@ impl AutoReviewService {
         })
     }
 
-    pub fn set_display_recheck_failed_sink(
-        &self,
-        sink: AutoReviewDisplayRecheckFailedSink,
-    ) {
-        *self
-            .display_recheck_failed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
-    }
 
     pub fn set_expire_sweep_failed_sink(
         &self,

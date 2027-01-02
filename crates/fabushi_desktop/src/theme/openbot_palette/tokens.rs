@@ -372,11 +372,6 @@ impl OpenBotPalette {
         )
     }
 
-    /// Parses and validates a raw theme JSON string for `id` and derives its 58-token `OpenBotPalette`.
-    pub fn from_theme_json_str(id: &str, json: &str) -> Result<Self, ThemePaletteError> {
-        let parsed = super::watcher::parse_theme_palette_json_str(id, json)?;
-        Ok(Self::from_custom_palette(parsed))
-    }
 
     /// Reads, validates, and derives an `OpenBotPalette` from a `<id>.json` file on disk.
     pub fn from_theme_json_path(path: &Path) -> Result<Self, ThemePaletteError> {
@@ -394,10 +389,6 @@ impl OpenBotPalette {
         self.rgba_tokens.get(name).copied()
     }
 
-    /// Returns the full token map (`58` `--openbot-*` entries).
-    pub fn tokens_map(&self) -> &BTreeMap<String, String> {
-        &self.tokens
-    }
 
     /// Returns the number of semantic tokens in `self.tokens` (`58`).
     pub fn token_count(&self) -> usize {
@@ -737,36 +728,6 @@ fn oklab_to_srgb_bytes(lightness: f64, a: f64, b_axis: f64) -> (u8, u8, u8) {
     )
 }
 
-/// Interpolates two `#RRGGBB` / `#RRGGBBAA` colors in perceptual OKLab space (`weight_c1` in `0.0..=1.0`).
-pub fn oklab_mix(c1_hex: &str, c2_hex: &str, weight_c1: f64) -> Result<String, ThemePaletteError> {
-    if !weight_c1.is_finite() {
-        return Err(ThemePaletteError::InvalidColor(format!(
-            "non-finite OKLab weight: {weight_c1}"
-        )));
-    }
-    let (r1, g1, b1, a1) = parse_hex_rgb_or_rgba(c1_hex)?;
-    let (r2, g2, b2, a2) = parse_hex_rgb_or_rgba(c2_hex)?;
-    let w1 = weight_c1.clamp(0.0, 1.0);
-    let w2 = 1.0 - w1;
-    let a_out = (a1 * w1 + a2 * w2).clamp(0.0, 1.0);
-    if a_out <= 1e-9 {
-        return Ok("rgba(0, 0, 0, 0)".to_string());
-    }
-    let (l1, ok_a1, ok_b1) = srgb_u8_to_oklab(r1, g1, b1);
-    let (l2, ok_a2, ok_b2) = srgb_u8_to_oklab(r2, g2, b2);
-    let l_mix = (l1 * a1 * w1 + l2 * a2 * w2) / a_out;
-    let a_mix = (ok_a1 * a1 * w1 + ok_a2 * a2 * w2) / a_out;
-    let b_mix = (ok_b1 * a1 * w1 + ok_b2 * a2 * w2) / a_out;
-    let (ro, go, bo) = oklab_to_srgb_bytes(l_mix, a_mix, b_mix);
-    if (a_out - 1.0).abs() <= 1e-9 {
-        Ok(format!("#{ro:02x}{go:02x}{bo:02x}"))
-    } else {
-        Ok(format!(
-            "rgba({ro}, {go}, {bo}, {})",
-            format_css_alpha(a_out)
-        ))
-    }
-}
 
 /// Computes the OKLab-clamped readable chat background color (`packages/brand/src/chat-colors.ts:L70-L96`).
 ///
@@ -827,37 +788,13 @@ pub const OPENBOT_LAYER_TOOLTIP: usize = 240;
 
 /// Supported OpenBot interface zoom percentages (`@openbot/contracts/app-interface-size`).
 pub const APP_INTERFACE_SIZES: [u16; 10] = [67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
-/// Default OpenBot interface zoom percentage (`100%`).
-pub const DEFAULT_APP_INTERFACE_SIZE: u16 = 100;
 
-/// Checks whether `percent` is a valid member of `APP_INTERFACE_SIZES`.
-pub fn is_app_interface_size(percent: u16) -> bool {
-    APP_INTERFACE_SIZES.contains(&percent)
-}
 
-/// Validates an OpenBot custom font family name (`/^[^\p{Cc}"\\;{}<>]{1,128}$/u` trimmed, `app-appearance.ts:L35-L39`).
-pub const CHAT_BUBBLE_STYLES: [&str; 3] = ["solid", "tint", "classic"];
-/// Default OpenBot own-bubble style (`"solid"`).
-pub const DEFAULT_CHAT_BUBBLE_STYLE: &str = "solid";
 
-/// Static brand logo & felt surface colors (`tokens.css:L153-L170`).
-pub const OPENBOT_LOGO_PRODUCTION: &str = "#d6adf2";
-pub const OPENBOT_LOGO_DEV: &str = "#e3b866";
-pub const OPENBOT_LOGO_PREVIEW: &str = "#61c985";
-pub const OPENBOT_LOGO_EYE: &str = "#040007";
 pub const OPENBOT_FELT_PLUM: (&str, &str) = ("#705083", "#4a285c");
 pub const OPENBOT_FELT_RASPBERRY: (&str, &str) = ("#f52070", "#b40641");
 pub const OPENBOT_FELT_AMBER: (&str, &str) = ("#ff9511", "#cb680c");
 pub const OPENBOT_FELT_CREAM: &str = "#f6efe2";
-pub const OPENBOT_FELT_CREAM_STROKE: &str = "#efe4d2";
-pub const OPENBOT_ACTION_BG: &str = "#f0f0f0";
-pub const OPENBOT_ACTION_FG: &str = "#141414";
-pub const OPENBOT_ACTION_LIGHT_BG: &str = "#1c1c1e";
-pub const OPENBOT_ACTION_LIGHT_FG: &str = "#ffffff";
-pub const OPENBOT_PAPER_BG: &str = "#f0f0f0";
-pub const OPENBOT_PAPER_TEXT: &str = "#141414";
-pub const OPENBOT_UNREAD_SURFACE: &str = "#74b9ff";
-pub const OPENBOT_UNREAD_TEXT: &str = "#07131f";
 pub const OPENBOT_BADGE_NEW_DARK: &str = "#ff1e5e";
 pub const OPENBOT_BADGE_NEW_LIGHT: &str = "#e0004a";
 pub const OPENBOT_BORDER_SOLID_DARK_HEX: u32 = 0x262626;
@@ -865,81 +802,8 @@ pub const OPENBOT_BORDER_STRONG_SOLID_DARK_HEX: u32 = 0x323232;
 pub const OPENBOT_BORDER_SOLID_LIGHT_HEX: u32 = 0xE8E8EB;
 pub const OPENBOT_BORDER_STRONG_SOLID_LIGHT_HEX: u32 = 0xDCDCE0;
 
-/// Provider & chart series brand tokens (`tokens.css:L136-L152`, `tokens-light.css:L57-L64`).
-pub const OPENBOT_PROVIDER_CLAUDE: &str = "#d97757";
-pub const OPENBOT_PROVIDER_ANTIGRAVITY: &str = "#8e75b2";
-pub const OPENBOT_CHART_CODEX: (&str, &str) = ("#d6adf2", "#8e4fc0");
-pub const OPENBOT_CHART_GROK: (&str, &str) = ("#6bc7d9", "#16849b");
-pub const OPENBOT_STORAGE_SERIES: [(&str, &str, &str); 5] = [
-    ("workspaces", "#3987e5", "#2f74c9"),
-    ("files", "#d95926", "#c64d1d"),
-    ("chats", "#199e70", "#148a61"),
-    ("downloads", "#9085e9", "#6f62d6"),
-    ("runtimes", "#c98500", "#a86f00"),
-];
 
-/// Static glass surface tokens for dark and light modes (`tokens.css:L32-L36`, `tokens-light.css:L26-L30`).
-pub const OPENBOT_GLASS_TOKENS_DARK: [(&str, &str); 5] = [
-    ("--openbot-glass-surface", "rgba(255, 255, 255, 0.07)"),
-    ("--openbot-glass-surface-hover", "rgba(255, 255, 255, 0.11)"),
-    ("--openbot-glass-border", "rgba(255, 255, 255, 0.18)"),
-    ("--openbot-glass-highlight", "rgba(255, 255, 255, 0.12)"),
-    ("--openbot-glass-shadow", "rgba(0, 0, 0, 0.28)"),
-];
-pub const OPENBOT_GLASS_TOKENS_LIGHT: [(&str, &str); 5] = [
-    ("--openbot-glass-surface", "rgba(20, 20, 20, 0.04)"),
-    ("--openbot-glass-surface-hover", "rgba(20, 20, 20, 0.07)"),
-    ("--openbot-glass-border", "rgba(20, 20, 20, 0.12)"),
-    ("--openbot-glass-highlight", "rgba(255, 255, 255, 0.6)"),
-    ("--openbot-glass-shadow", "transparent"),
-];
 
-/// Typography `(font_size_px, line_height_px)` scale (`tokens.css:L250-L265`).
-pub const OPENBOT_TYPE_SCALE_PX: [(&str, f32, f32); 7] = [
-    ("sm", 13.0, 18.0),
-    ("md", 14.0, 20.0),
-    ("lg", 15.0, 22.0),
-    ("xl", 16.0, 22.0),
-    ("2xl", 18.0, 24.0),
-    ("3xl", 24.0, 30.0),
-    ("display", 32.0, 38.0),
-];
-/// Spacing scale in px (`tokens.css:L278-L285`).
-pub const OPENBOT_SPACE_SCALE_PX: [f32; 8] = [2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0];
-/// Control height scale in px (`tokens.css:L299-L303`).
-pub const OPENBOT_CONTROL_HEIGHTS_PX: [(&str, f32); 5] = [
-    ("xs", 24.0),
-    ("sm", 28.0),
-    ("md", 32.0),
-    ("lg", 36.0),
-    ("xl", 40.0),
-];
-/// Corner radius scale in px (`tokens.css:L287-L297`).
-pub const OPENBOT_RADII_PX: [(&str, f32); 11] = [
-    ("xs", 4.0),
-    ("sm", 6.0),
-    ("md", 8.0),
-    ("lg", 12.0),
-    ("card", 14.0),
-    ("grouped", 16.0),
-    ("xl", 20.0),
-    ("bubble", 22.0),
-    ("bubble-inset", 9.0),
-    ("modal", 30.0),
-    ("pill", 999.0),
-];
-/// Motion duration constants in ms (`tokens.css:L325-L338`).
-pub const OPENBOT_DURATIONS_MS: [(&str, u32); 9] = [
-    ("dialog", 100),
-    ("fast", 120),
-    ("normal", 160),
-    ("slow", 200),
-    ("toast-exit", 220),
-    ("overlay", 240),
-    ("toast-enter", 340),
-    ("activity-exit", 500),
-    ("activity-show", 750),
-];
 
 /// Semantic file-reference badge & chip tone (`packages/brand/src/file-reference.ts:L41`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -1141,77 +1005,4 @@ pub fn file_reference_name(path: &str) -> String {
     decode_uri_component_strict(name).unwrap_or_else(|| name.to_string())
 }
 
-/// Checks whether `value` is a recognized OpenBot inline file reference (`file-reference.ts:L81-L88`).
-pub fn is_file_reference(value: &str) -> bool {
-    if value.is_empty()
-        || value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
-        || value.ends_with('/')
-        || value.ends_with('\\')
-    {
-        return false;
-    }
-    let name = file_reference_name(value);
-    if name.eq_ignore_ascii_case("Dockerfile")
-        || name.eq_ignore_ascii_case("Makefile")
-        || name.eq_ignore_ascii_case(".gitignore")
-    {
-        return true;
-    }
-    let Some((_, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "avif"
-            | "bash"
-            | "c"
-            | "conf"
-            | "cpp"
-            | "cs"
-            | "css"
-            | "csv"
-            | "env"
-            | "fish"
-            | "gif"
-            | "go"
-            | "h"
-            | "heic"
-            | "hpp"
-            | "htm"
-            | "html"
-            | "ini"
-            | "java"
-            | "jpeg"
-            | "jpg"
-            | "js"
-            | "jsx"
-            | "json"
-            | "kt"
-            | "kts"
-            | "log"
-            | "markdown"
-            | "md"
-            | "pdf"
-            | "php"
-            | "png"
-            | "ps1"
-            | "py"
-            | "rb"
-            | "rs"
-            | "scala"
-            | "sh"
-            | "sql"
-            | "svg"
-            | "swift"
-            | "toml"
-            | "ts"
-            | "tsx"
-            | "txt"
-            | "webp"
-            | "xml"
-            | "yml"
-            | "yaml"
-            | "zsh"
-    )
-}
 

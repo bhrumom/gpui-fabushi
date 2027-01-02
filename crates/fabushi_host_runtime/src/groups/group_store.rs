@@ -164,9 +164,6 @@ pub fn write_sand_group_config(
     write_pretty_json(&path, &Value::Object(object))
 }
 
-pub fn is_sand_group_dir(agent_dir: impl AsRef<Path>) -> bool {
-    read_sand_group_config(agent_dir).is_some()
-}
 
 fn json_number(value: f64) -> Value {
     if value.is_finite()

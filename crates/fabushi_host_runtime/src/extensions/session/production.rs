@@ -183,13 +183,6 @@ impl ProductionMaterializedSession {
         self.conversation_state.as_ref()
     }
 
-    pub fn reset_from_db(
-        &mut self,
-        owner: &ProductionSessionWorkers,
-    ) -> Result<bool, String> {
-        self.conversation_state = owner.read_agent_conversation_state(&self.record.id)?;
-        Ok(self.conversation_state.is_some())
-    }
 }
 
 // Use the existing lock registry without retaining one entry forever for each

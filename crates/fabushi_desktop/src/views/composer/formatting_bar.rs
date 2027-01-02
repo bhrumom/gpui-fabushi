@@ -18,13 +18,6 @@ pub enum TextStyleKind {
     ClearFormatting,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FormatRange {
-    pub start: usize,
-    pub end: usize,
-    pub kind: TextStyleKind,
-    pub link_url: Option<String>,
-}
 
 pub struct FormattingBar {
     pub is_visible: bool,

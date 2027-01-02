@@ -245,9 +245,6 @@ pub struct RunnerRequestContextSnapshot {
     pub rules: Option<Vec<Value>>,
 }
 
-pub trait RunnerRequestContextSource: Send + Sync {
-    fn resolve(&self) -> RunnerRequestContextSnapshot;
-}
 
 #[derive(Debug, Clone)]
 pub struct ProductionRoutedProviderCheckpointStore {

@@ -120,14 +120,6 @@ impl BookmarkStore {
             .any(|b| !b.deleted && normalized_url_key(&b.url) == key)
     }
 
-    pub fn find_by_url(&self, url: &str) -> Option<BrowserBookmark> {
-        let clean = sanitize_url(url)?;
-        let key = normalized_url_key(&clean);
-        self.items
-            .iter()
-            .find(|b| !b.deleted && normalized_url_key(&b.url) == key)
-            .cloned()
-    }
 
     /// Adds or updates a bookmark for `url`. Returns the saved bookmark or `None` for non-http(s) URLs.
     pub fn upsert(

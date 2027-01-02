@@ -79,7 +79,6 @@ impl AgentProviderId {
     }
 }
 
-pub const AGENT_PROVIDERS: [AgentProviderId; 18] = AgentProviderId::ALL;
 
 pub fn is_provider_id_pattern(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -181,41 +180,7 @@ impl<'de> Deserialize<'de> for AgentProviderRef {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProviderCodeSignInKind {
-    Device,
-    Paste,
-    Link,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProviderSignInPageEnd {
-    Callback,
-    Page,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProviderHomeSkillsMode {
-    Native,
-    Plugin,
-    Instructions,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WorkspaceEnforcementKind {
-    ToolSandbox,
-    CommandSandbox,
-    ConfinedProcess,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ProviderSteerMode {
-    Native,
-    Deferred,
-    Reported,
-}

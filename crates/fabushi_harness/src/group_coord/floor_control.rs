@@ -375,19 +375,6 @@ impl FloorControlQueue {
         self.inner.lock().lease_duration_ms
     }
 
-    pub fn request_floor(&mut self, agent_id: &str, priority: FloorPriority) -> bool {
-        let now_ms = Self::wall_clock_ms();
-        let (granted, notify_needed) = {
-            let mut inner = self.inner.lock();
-            inner.last_explicit_clock_ms = None;
-            inner.request_floor_internal(agent_id, priority, now_ms, false)
-        };
-        self.sync_cached_speaker();
-        if notify_needed {
-            self.notify.notify_waiters();
-        }
-        granted
-    }
 
     pub fn request_floor_at(
         &mut self,
@@ -620,30 +607,6 @@ impl FloorControlQueue {
         released
     }
 
-    /// Shared (`&self`) floor release by `agent_id` for async callers holding a cloned queue handle.
-    pub fn release_floor_shared(&self, agent_id: &str) -> bool {
-        let released = {
-            let mut inner = self.inner.lock();
-            let matches_active = inner
-                .active_turn
-                .as_ref()
-                .is_some_and(|active| active.agent_id == agent_id);
-            if matches_active {
-                let now_ms = inner
-                    .last_explicit_clock_ms
-                    .unwrap_or_else(Self::wall_clock_ms);
-                inner.active_turn = None;
-                inner.promote_next_speaker(now_ms);
-                true
-            } else {
-                false
-            }
-        };
-        if released {
-            self.notify.notify_waiters();
-        }
-        released
-    }
 
     pub fn cancel_request_shared(&self, agent_id: &str) -> bool {
         let removed = self.inner.lock().remove_from_queue(agent_id).is_some();
@@ -693,31 +656,8 @@ impl FloorControlQueue {
         }
     }
 
-    /// Returns the active floor turn grant (including `nonce`, `stale_after_ms`, and `is_winding_down`).
-    pub fn active_grant(&self) -> Option<FloorTurnGrant> {
-        self.inner
-            .lock()
-            .active_turn
-            .as_ref()
-            .map(ActiveFloorTurn::to_grant)
-    }
 
-    /// Updates `is_winding_down` on the currently active turn if its nonce matches.
-    pub fn set_active_winding_down(&self, nonce: &str, is_winding_down: bool) -> bool {
-        let mut inner = self.inner.lock();
-        if let Some(active) = &mut inner.active_turn {
-            if active.nonce == nonce {
-                active.is_winding_down = is_winding_down;
-                return true;
-            }
-        }
-        false
-    }
 
-    /// Returns the recorded cancellation reason for a previously cancelled turn nonce, if any.
-    pub fn last_cancel_reason(&self, nonce: &str) -> Option<String> {
-        self.inner.lock().cancelled_turns.get(nonce).cloned()
-    }
 
     /// Returns the live current speaker ID from shared state (preferred for concurrent `&self` callers).
     pub fn current_speaker_id(&self) -> Option<String> {
@@ -738,19 +678,6 @@ impl FloorControlQueue {
         self.inner.lock().queued_agents.len()
     }
 
-    pub fn drain_expired_leases(&mut self, now_ms: u64) {
-        let changed = {
-            let mut inner = self.inner.lock();
-            if inner.last_explicit_clock_ms.is_some() {
-                inner.last_explicit_clock_ms = Some(now_ms);
-            }
-            inner.drain_expired_leases_internal(now_ms)
-        };
-        self.sync_cached_speaker();
-        if changed {
-            self.notify.notify_waiters();
-        }
-    }
 
     /// Exposes the underlying `Notify` handle for custom orchestration hooks.
     pub fn notifier(&self) -> Arc<Notify> {

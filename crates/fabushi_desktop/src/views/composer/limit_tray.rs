@@ -859,23 +859,7 @@ impl UpgradeModalThrottle {
         }
     }
 
-    /// Returns `true` when the modal is currently suppressed inside the 24h throttle window.
-    pub fn is_suppressed(&self, kind: UpgradeModalKind, now_ms: u64) -> bool {
-        !self.should_show(kind, now_ms)
-    }
 
-    /// Opens the modal if unthrottled, recording `last_shown_at_ms` and returning `true`.
-    pub fn try_show(&mut self, kind: UpgradeModalKind, now_ms: u64) -> bool {
-        if !self.should_show(kind, now_ms) {
-            return false;
-        }
-        match kind {
-            UpgradeModalKind::GoUpsell => self.last_shown_go_upsell_ms = Some(now_ms),
-            UpgradeModalKind::ChatGptUsageLimit => self.last_shown_chatgpt_limit_ms = Some(now_ms),
-        }
-        self.active_modal = Some(kind);
-        true
-    }
 
     pub fn dismiss(&mut self) {
         self.active_modal = None;
@@ -1012,12 +996,6 @@ impl UnpaidFreeModelPicker {
         Self::split_free_models(&self.catalog, self.has_paid_provider)
     }
 
-    pub fn set_paid_provider_active(&mut self, has_paid_provider: bool) {
-        self.has_paid_provider = has_paid_provider;
-        if has_paid_provider {
-            self.visible = false;
-        }
-    }
 }
 
 impl Render for UnpaidFreeModelPicker {

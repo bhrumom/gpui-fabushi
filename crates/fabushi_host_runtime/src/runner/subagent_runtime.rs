@@ -234,9 +234,6 @@ pub struct SubagentRuntime {
 }
 
 impl SubagentRuntime {
-    pub fn set_abort_observer(&mut self, observer: Option<SubagentAbortObserver>) {
-        self.abort_observer = observer;
-    }
 
     fn notify_abort(&self, id: &str) {
         let Some(meta) = self.meta.get(id) else {
@@ -261,31 +258,6 @@ impl SubagentRuntime {
         self.aborting.clear();
     }
 
-    pub fn dispatch_background_subagent(
-        &mut self,
-        parent_agent_id: &str,
-        box_id: &str,
-        subagent_agent_id: &str,
-        subagent_type: &str,
-        tool_call_id: &str,
-        prompt: &str,
-        lineage: Option<SubagentLineage>,
-        quiet_origin: Option<&str>,
-        now_ms: u64,
-    ) -> Option<PendingWake> {
-        self.dispatch_background_subagent_with_lifecycle(
-            parent_agent_id,
-            box_id,
-            subagent_agent_id,
-            subagent_type,
-            tool_call_id,
-            prompt,
-            lineage,
-            quiet_origin,
-            "",
-            now_ms,
-        )
-    }
 
     pub fn dispatch_background_subagent_with_lifecycle(
         &mut self,
@@ -521,44 +493,7 @@ impl SubagentRuntime {
         ids
     }
 
-    pub fn running_subagent_records_for_parent(
-        &self,
-        parent_agent_id: &str,
-    ) -> Vec<(String, SubagentRecord)> {
-        let mut records = self
-            .running
-            .iter()
-            .filter(|id| !self.aborting.contains(*id))
-            .filter_map(|id| {
-                let meta = self.meta.get(id)?;
-                if meta.parent_agent_id != parent_agent_id {
-                    return None;
-                }
-                self.registry
-                    .get(id)
-                    .cloned()
-                    .map(|record| (id.clone(), record))
-            })
-            .collect::<Vec<_>>();
-        records.sort_by(|(left_id, left), (right_id, right)| {
-            left.started_at_ms
-                .cmp(&right.started_at_ms)
-                .then_with(|| left_id.cmp(right_id))
-        });
-        records
-    }
 
-    pub fn abort_running_subagents_for_parent(&mut self, parent_agent_id: &str) -> Vec<String> {
-        let ids = self.running_subagent_ids_for_parent(parent_agent_id);
-        for id in &ids {
-            let newly_aborting = self.aborting.insert(id.clone());
-            self.pending_steers.remove(id);
-            if newly_aborting {
-                self.notify_abort(id);
-            }
-        }
-        ids
-    }
 
     pub fn list_subagents(&self) -> Vec<(String, SubagentRecord)> {
         let mut entries = self

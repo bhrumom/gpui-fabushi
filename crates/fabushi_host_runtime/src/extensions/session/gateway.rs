@@ -86,16 +86,6 @@ fn recent_recovery_user_messages(
         .collect()
 }
 
-pub fn persist_accepted_send_prompt(
-    session: &Arc<ProductionSessionWorkers>,
-    args: &Value,
-    accepted: &Value,
-) -> Result<Option<String>, SessionGatewayError> {
-    Ok(
-        persist_accepted_send_prompt_context(session, args, accepted)?
-            .echo_entry_id
-    )
-}
 
 pub fn persist_accepted_send_prompt_context(
     session: &Arc<ProductionSessionWorkers>,
@@ -289,13 +279,6 @@ pub fn persist_accepted_send_prompt_context(
     })
 }
 
-pub fn dispatch_production_session_gateway_call(
-    session: &Arc<ProductionSessionWorkers>,
-    method: &str,
-    args: &Value,
-) -> Option<Result<Value, SessionGatewayError>> {
-    dispatch_production_session_gateway_call_with_content_search(session, None, method, args)
-}
 
 pub fn dispatch_production_session_gateway_call_with_content_search(
     session: &Arc<ProductionSessionWorkers>,

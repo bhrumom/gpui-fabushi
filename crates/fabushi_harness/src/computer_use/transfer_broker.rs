@@ -137,23 +137,6 @@ pub enum TransferBrokerError {
 }
 
 impl TransferBrokerError {
-    pub fn safe_code(&self) -> &'static str {
-        match self {
-            Self::InvalidPath { .. } => "transfer_invalid_path",
-            Self::InvalidManifest { .. } => "transfer_invalid_manifest",
-            Self::OverwriteApprovalRequired => "transfer_overwrite_approval_required",
-            Self::DestinationExists { .. } => "transfer_destination_exists",
-            Self::PathConflict { .. } => "transfer_path_conflict",
-            Self::NotFound { .. } => "transfer_not_found",
-            Self::ArgumentsChanged { .. } => "transfer_arguments_changed",
-            Self::OffsetInvalid { .. } => "transfer_offset_invalid",
-            Self::ChunkConflict { .. } => "transfer_chunk_conflict",
-            Self::ChunkTooLarge { .. } => "transfer_chunk_too_large",
-            Self::DigestMismatch { .. } => "transfer_digest_mismatch",
-            Self::OutcomeUnknown { .. } => "transfer_outcome_unknown",
-            Self::Io { .. } => "transfer_io_error",
-        }
-    }
 }
 
 /// Validates a relative transfer path against POSIX & Windows confinement hazards.

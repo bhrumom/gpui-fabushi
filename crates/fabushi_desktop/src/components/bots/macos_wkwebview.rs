@@ -1577,16 +1577,6 @@ impl SharedWebViewState {
         }
     }
 
-    pub fn new_detached_closed_for_test() -> Arc<Self> {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let state = Self::new(
-            NEXT_WEBVIEW_ID.fetch_add(1, Ordering::Relaxed),
-            &WkWebViewConfig::browser_profile("test-closed"),
-            tx,
-        );
-        state.alive.store(false, Ordering::Release);
-        Arc::new(state)
-    }
 
     fn push_event(&self, ev: WkWebViewEvent) {
         let should_wake = if let Ok(mut q) = self.event_queue.lock() {
@@ -7984,9 +7974,6 @@ impl EmbeddedWkWebView {
         self.reload_or_load_url(None);
     }
 
-    pub fn reload_from_origin(&mut self) {
-        self.reload_from_origin_or_load_url(None);
-    }
 
     /// Reloads the live `WKWebView`, or explicitly loads `fallback_url` (or `self.loaded_url`)
     /// whenever `WKWebView.URL` is `nil` or `about:blank` (where `[WKWebView reload]` is a
@@ -9173,13 +9160,7 @@ impl EmbeddedWkWebView {
         }
     }
 
-    pub async fn eval_js_async(&self, js: &str) -> Result<Value, BotBrowserError> {
-        eval_js_with_shared(&self.shared, js).await
-    }
 
-    pub async fn capture_png_snapshot(&self) -> Result<Vec<u8>, BotBrowserError> {
-        capture_snapshot_with_shared(&self.shared).await
-    }
 
     pub async fn export_cookies(
         &self,

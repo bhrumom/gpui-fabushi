@@ -165,11 +165,3 @@ pub fn read_encoded_image_size(data_url:&str)->Option<ImageSize>{
     read_png_dimensions(&bytes).or_else(||read_jpeg_dimensions(&bytes)).or_else(||read_gif_dimensions(&bytes))
         .or_else(||read_ico_size(&bytes)).or_else(||read_webp_or_heic_dimensions(&bytes))
 }
-pub fn bound_preview_image_data_url<E,F>(data_url:Option<&str>,bounds:&PreviewImageBounds<E>,resize:F)->Option<String>
-where F:FnOnce(&str,ResizeTarget,&E)->Option<String>{
-    let original=data_url?;let image=read_encoded_image_size(original)?;
-    if u64::from(image.width)*u64::from(image.height)>LINK_PREVIEW_MAX_DECODE_PIXELS{return None}
-    if image.width.max(image.height)<=bounds.max_dimension{return Some(original.into())}
-    let target=if image.width>=image.height{ResizeTarget::Width(bounds.max_dimension)}else{ResizeTarget::Height(bounds.max_dimension)};
-    resize(original,target,&bounds.encoding).or_else(||Some(original.into()))
-}

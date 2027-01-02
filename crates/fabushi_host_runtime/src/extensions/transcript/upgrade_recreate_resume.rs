@@ -29,17 +29,3 @@ impl UpgradeRecreateResume {
     }
 }
 
-pub fn build_upgrade_resume_prompt(source: &str) -> String {
-    let tail = "You've been resumed with your full conversation intact. Continue exactly where you left off and finish what you were doing. If your previous step already completed an action, do NOT repeat it — just carry on from there. Remember: nothing reaches the user unless it's inside a SendMessage.";
-    match source {
-        "automation" => format!(
-            "[A background system update restarted your environment and interrupted a scheduled routine run mid-task. {tail} This is still that routine's own run — nobody is waiting on it, so if its saved instruction says to stay quiet when there's nothing to report, ending with no SendMessage remains a valid outcome.]"
-        ),
-        "background-revival" => format!(
-            "[A background system update restarted your environment and interrupted one of your background-work follow-ups mid-delivery. {tail} This follow-up was your own background wake — nobody is waiting on a reply, so if the results above your interruption point carry nothing genuinely new for the user, ending with no SendMessage remains a valid outcome.]"
-        ),
-        _ => format!(
-            "[A background system update restarted your environment and interrupted you mid-task. {tail}]"
-        ),
-    }
-}

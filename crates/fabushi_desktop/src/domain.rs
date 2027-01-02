@@ -36,15 +36,4 @@ impl DesktopDomainBridge {
         self.active_conversation_id = Some(conversation::ConversationId(format!("chat:{chat_id}")));
     }
 
-    /// Human-readable status text mapped from `fabushi_messaging_core::realtime::CallState`.
-    pub fn call_state_label(state: realtime::CallState) -> &'static str {
-        match state {
-            realtime::CallState::Ringing => "Ringing...",
-            realtime::CallState::Connecting => "Connecting...",
-            realtime::CallState::Active => "Call in progress",
-            realtime::CallState::Held => "Call on hold",
-            realtime::CallState::Ended => "Call ended",
-            realtime::CallState::Failed => "Call failed",
-        }
-    }
 }

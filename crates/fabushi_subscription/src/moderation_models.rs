@@ -303,10 +303,6 @@ pub fn primary_moderation_model_for_domain(domain: ModerationDomainKind) -> &'st
     designated_moderation_models_for_domain(domain)[0]
 }
 
-/// Returns the full curated official moderation model policy catalog.
-pub fn official_moderation_model_catalog() -> &'static [OfficialModerationModelPolicy] {
-    OFFICIAL_MODERATION_POLICIES
-}
 
 /// Strictly validates that `model_id` is a curated, non-free official Go-subscription moderation model.
 ///

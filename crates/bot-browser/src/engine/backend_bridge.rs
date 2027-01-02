@@ -2699,17 +2699,6 @@ impl CefEngineSessionFactory {
         }
     }
 
-    /// Attaches the per-profile CEF host pool, fingerprint profile manager, and authenticated
-    /// loopback proxy bridge manager (builder style).
-    pub fn with_profile_runtime(
-        self,
-        host_pool: Arc<CefEngineHostPool>,
-        profile_manager: Arc<FingerprintProfileManager>,
-        proxy_bridge_manager: Arc<ProxyBridgeManager>,
-    ) -> Self {
-        self.set_profile_runtime(host_pool, profile_manager, proxy_bridge_manager);
-        self
-    }
 
     /// Attaches or replaces the per-profile CEF host pool, fingerprint profile manager, and
     /// proxy bridge manager on an existing factory.

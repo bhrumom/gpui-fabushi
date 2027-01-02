@@ -82,10 +82,6 @@ pub struct SuggestionManager {
 
 impl SuggestionManager {
     pub const KEY_PREMIUM_GRACE: &'static str = "PREMIUM_GRACE";
-    pub const KEY_BIRTHDAY_SETUP: &'static str = "BIRTHDAY_SETUP";
-    pub const KEY_USERPIC_SETUP: &'static str = "USERPIC_SETUP";
-    pub const KEY_BIRTHDAY_CONTACTS: &'static str = "BIRTHDAY_CONTACTS";
-    pub const KEY_LOW_CREDITS_SUBS: &'static str = "LOW_CREDITS_SUBS";
 
     pub fn new() -> Self {
         Self::default()

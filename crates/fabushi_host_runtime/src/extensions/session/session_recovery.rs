@@ -85,23 +85,6 @@ impl CachedBlobReadStore {
     }
 }
 
-pub fn cache_blob_reads<Get, Set, Flush>(
-    get_blob: Get,
-    set_blob: Set,
-    flush: Flush,
-) -> CachedBlobReadStore
-where
-    Get: Fn(Vec<u8>) -> BoxFuture<'static, BlobReadResult> + Send + Sync + 'static,
-    Set: Fn(Vec<u8>, Vec<u8>) -> BlobWriteFuture + Send + Sync + 'static,
-    Flush: Fn() -> BlobWriteFuture + Send + Sync + 'static,
-{
-    CachedBlobReadStore {
-        reads: Mutex::new(HashMap::new()),
-        get_source: Arc::new(get_blob),
-        set_source: Arc::new(set_blob),
-        flush_source: Arc::new(flush),
-    }
-}
 
 pub fn ensure_profile_file(
     db_path: impl AsRef<Path>,
@@ -142,9 +125,3 @@ pub fn ensure_settings_file(db_path: impl AsRef<Path>) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-pub fn boxed_blob_future<F>(future: F) -> BlobWriteFuture
-where
-    F: Future<Output = Result<(), String>> + Send + 'static,
-{
-    future.boxed()
-}

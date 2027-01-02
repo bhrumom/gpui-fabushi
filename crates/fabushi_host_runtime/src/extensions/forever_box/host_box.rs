@@ -237,9 +237,6 @@ impl HostBox {
             .and_then(|state| state.image_update_available)
     }
 
-    pub fn is_box_running(&self) -> bool {
-        self.inner.run_state() == "running"
-    }
 
     pub fn list_boxes(&self) -> Vec<(String, bool)> {
         self.inner.list_boxes()

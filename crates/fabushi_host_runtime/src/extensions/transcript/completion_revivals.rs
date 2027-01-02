@@ -88,30 +88,9 @@ impl CompletionRevivals {
         Self { runtime, state: Mutex::new(CompletionRevivalState::default()) }
     }
 
-    pub fn pending_subagent_completions(&self, agent_id: &str) -> Vec<SubagentCompletion> {
-        self.state.lock().unwrap().pending_subagent.get(agent_id).cloned().unwrap_or_default()
-    }
 
-    pub fn pending_shell_completions(&self, agent_id: &str) -> Vec<ShellCompletion> {
-        self.state.lock().unwrap().pending_shell.get(agent_id).cloned().unwrap_or_default()
-    }
 
-    pub fn clear_agent_pending_completions(&self, agent_id: &str) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.pending_subagent.remove(agent_id);
-        state.pending_shell.remove(agent_id);
-    }
 
-    /// Frozen SandHost health treats a completion revival that is actively
-    /// draining as background work even after its durable marker has been
-    /// removed. Read the single CompletionRevivals owner instead of inventing
-    /// a parallel Host-side busy flag.
-    pub fn has_mid_drain_revival(&self) -> bool {
-        !self.mid_drain_revival_agent_ids().is_empty()
-    }
 
     pub fn mid_drain_revival_agent_ids(&self) -> Vec<String> {
         let state = self
@@ -130,33 +109,6 @@ impl CompletionRevivals {
         agent_ids
     }
 
-    pub fn handle_background_subagent_completion(&self, completion: SubagentCompletion) {
-        if self.runtime.is_agent_deleted(&completion.parent_agent_id) {
-            self.runtime.report_revival(RevivalReport {
-                agent_id: completion.parent_agent_id.clone(),
-                kind: "subagent",
-                outcome: "dropped".into(),
-                completion_count: 1,
-                subagent_type: Some(completion.subagent_type.clone()),
-                subagent_agent_id: Some(completion.subagent_agent_id.clone()),
-                is_quiet_origin: completion.quiet_origin.is_some(),
-                reason: Some("agent_deleted".into()),
-                sent_message_count: None,
-            });
-            return;
-        }
-
-        let agent_id = completion.parent_agent_id.clone();
-        {
-            let mut state = self.state.lock().unwrap();
-            let queue = state.pending_subagent.entry(agent_id.clone()).or_default();
-            if queue.iter().any(|item| item.subagent_agent_id == completion.subagent_agent_id) {
-                return;
-            }
-            queue.push(completion);
-        }
-        self.revive_for_subagent_completions(&agent_id);
-    }
 
     pub fn revive_for_subagent_completions(&self, agent_id: &str) {
         if !self.runtime.can_execute() {
@@ -249,25 +201,6 @@ impl CompletionRevivals {
         }
     }
 
-    pub fn handle_background_shell_completion(&self, completion: ShellCompletion) {
-        if self.runtime.is_agent_gone(&completion.agent_id) {
-            self.runtime.report_revival(RevivalReport {
-                agent_id: completion.agent_id,
-                kind: "shell",
-                outcome: "dropped".into(),
-                completion_count: 1,
-                subagent_type: None,
-                subagent_agent_id: None,
-                is_quiet_origin: completion.quiet_origin.is_some(),
-                reason: Some("agent_gone".into()),
-                sent_message_count: None,
-            });
-            return;
-        }
-        let agent_id = completion.agent_id.clone();
-        self.state.lock().unwrap().pending_shell.entry(agent_id.clone()).or_default().push(completion);
-        self.revive_for_shell_completions(&agent_id);
-    }
 
     pub fn revive_for_shell_completions(&self, agent_id: &str) {
         if !self.runtime.can_execute() {

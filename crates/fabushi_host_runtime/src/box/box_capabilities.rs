@@ -93,94 +93,11 @@ where
     box_.max_windows().unwrap_or(1)
 }
 
-pub fn box_supports_multi_window<Ctx, Box>(box_: &Box) -> bool
-where
-    Box: CapableBox<Ctx>,
-{
-    box_max_windows::<Ctx, Box>(box_) > 1
-}
 
-pub fn box_agent_window_index<Ctx, Box>(box_: &Box, agent_id: &str) -> Option<u32>
-where
-    Box: CapableBox<Ctx>,
-{
-    box_.agent_window_index(agent_id)
-}
 
-pub fn box_terminals_folder<Ctx, Box>(box_: &Box) -> Option<String>
-where
-    Box: CapableBox<Ctx>,
-{
-    box_.terminals_folder()
-}
 
-pub fn box_is_available<Ctx, Box>(box_: &Box) -> Result<bool, Box::Error>
-where
-    Box: CapableBox<Ctx>,
-{
-    match box_.is_available() {
-        Some(result) => result,
-        None => Ok(true),
-    }
-}
 
-pub fn box_is_preparing<Ctx, Box>(box_: &Box, agent_id: &str) -> bool
-where
-    Box: CapableBox<Ctx>,
-{
-    box_.is_preparing(agent_id).unwrap_or(false)
-}
 
-pub fn box_description<Ctx, Box>(box_: &Box) -> Option<Box::Description>
-where
-    Box: CapableBox<Ctx>,
-{
-    box_.description()
-}
 
-pub fn box_apply_environment<Ctx, Box>(
-    box_: &mut Box,
-    ctx: &Ctx,
-    update: Box::EnvironmentUpdate,
-) -> Result<(), BoxCapabilityCallError<Box::Error>>
-where
-    Box: CapableBox<Ctx>,
-{
-    match box_.apply_environment(ctx, update) {
-        Some(result) => result.map_err(BoxCapabilityCallError::Inner),
-        None => Err(BoxCapabilityCallError::EnvironmentUnsupported(
-            BoxEnvironmentSyncUnsupportedError,
-        )),
-    }
-}
 
-pub fn box_load_mcp_servers<Ctx, Box>(
-    box_: &mut Box,
-    ctx: &Ctx,
-    config_json: &str,
-) -> Result<Box::McpLoadResult, BoxCapabilityCallError<Box::Error>>
-where
-    Box: CapableBox<Ctx>,
-{
-    match box_.load_mcp_servers(ctx, config_json) {
-        Some(result) => result.map_err(BoxCapabilityCallError::Inner),
-        None => Err(BoxCapabilityCallError::McpUnsupported(
-            BoxMcpUnsupportedError,
-        )),
-    }
-}
 
-pub fn box_mcp_resource_accessor<Ctx, Box>(
-    box_: &mut Box,
-    ctx: &Ctx,
-) -> Result<Box::McpAccessor, BoxCapabilityCallError<Box::Error>>
-where
-    Box: CapableBox<Ctx>,
-{
-    match box_.mcp_resource_accessor(ctx) {
-        Some(result) => result.map_err(BoxCapabilityCallError::Inner),
-        None => Err(BoxCapabilityCallError::McpUnsupported(
-            BoxMcpUnsupportedError,
-        )),
-    }
-}

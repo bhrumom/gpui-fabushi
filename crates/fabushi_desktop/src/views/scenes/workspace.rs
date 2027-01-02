@@ -1672,9 +1672,6 @@ impl ScenesWorkspace {
             .map(ToString::to_string)
     }
 
-    pub fn on_plugin_ram_mounted(&mut self, app_id: &str, cx: &mut Context<Self>) {
-        self.on_plugin_ram_mounted_with_sha(app_id, None, cx);
-    }
 
     pub fn on_plugin_ram_mounted_with_sha(
         &mut self,
@@ -1877,52 +1874,9 @@ impl ScenesWorkspace {
         cx.notify();
     }
 
-    pub fn set_external_moments_items(
-        &mut self,
-        items: Vec<ImmersiveFeedItem>,
-        cx: &mut Context<Self>,
-    ) {
-        self.state.set_external_items(items);
-        self.sync_active_stage(cx);
-        cx.notify();
-    }
 
-    pub fn set_available_publish_identities(
-        &mut self,
-        identities: Vec<ImmersiveAuthorInfo>,
-        active_actor_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.state
-            .set_publish_identities(identities, active_actor_id.as_deref());
-        cx.notify();
-    }
 
-    pub fn set_bot_avatar_resolver_entries(
-        &mut self,
-        bots: Vec<ImmersiveAuthorInfo>,
-        cx: &mut Context<Self>,
-    ) {
-        self.state.set_bot_avatar_entries(bots);
-        cx.notify();
-    }
 
-    pub fn set_filter_and_focus(
-        &mut self,
-        filter: ImmersiveFeedFilter,
-        focus_item_id: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let prev_active_id = self.state.active_item().map(|it| it.id);
-        self.state.set_filter(filter, focus_item_id.as_deref());
-        let new_active_id = self.state.active_item().map(|it| it.id);
-        if let Some(ref oid) = prev_active_id
-            && new_active_id.as_deref() != Some(oid.as_str())
-        {
-            self.freeze_outgoing_slot_immediately(oid);
-        }
-        self.transition_to_current_slide(cx);
-    }
 
     pub fn current_code_scenes(&self) -> Vec<CodeSceneDto> {
         self.state.all_scenes.clone()
@@ -3219,13 +3173,6 @@ impl ScenesWorkspace {
         self.resolve_stage_target_for_item(item, false)
     }
 
-    /// Returns the live WebView URL when the active item is ready to mount immediately.
-    pub fn active_stage_url(&self) -> Option<String> {
-        match self.active_stage_target()? {
-            ActiveStageTarget::Loopback(u) => Some(u),
-            ActiveStageTarget::HostedWeb { url, .. } => Some(url),
-        }
-    }
 
     fn insert_cover_cache_entry(&self, item_id: &str, decoded: Option<Arc<RenderImage>>) {
         let mut cache = self.cover_image_cache.borrow_mut();
@@ -3253,17 +3200,6 @@ impl ScenesWorkspace {
         self.poster_cache.get_ram(&poster_key)
     }
 
-    /// Resolves instant RAM-cached verified `.fapp` cover or `ScenePosterCache` bytes for the
-    /// currently focused slide (`0 ms`, zero UI-thread disk I/O).
-    pub fn resolve_active_poster_bytes(&self) -> Option<Arc<Vec<u8>>> {
-        let items = self.state.visible_items_arc();
-        let len = items.len();
-        if len == 0 {
-            return None;
-        }
-        let active = items.get(self.state.active_index.min(len - 1))?;
-        self.resolve_item_poster_bytes(active)
-    }
 
     #[cfg(target_os = "macos")]
     fn loading_subtitle_for_item(&self, item: &ImmersiveFeedItem) -> String {
@@ -4590,9 +4526,6 @@ impl ScenesWorkspace {
         self.focus_active_stage_surface(window, cx);
     }
 
-    pub fn reload_active_code_scene(&mut self, cx: &mut Context<Self>) {
-        self.reload_active_stage(cx);
-    }
 
     // -------------------------------------------------------------------------
     // Linux / Windows CEF 4-Tab Directional Lookahead Live Pool
@@ -6420,34 +6353,6 @@ impl ScenesWorkspace {
         }
     }
 
-    pub fn send_scene_command(&mut self, cmd: &str, cx: &mut Context<Self>) {
-        let mut mode_changed = false;
-        match cmd {
-            "toggle_pause" | "tour_toggle" => self.state.is_paused = !self.state.is_paused,
-            "replay" | "restart" | "tour_restart" => self.state.is_paused = false,
-            "explore" | "interact" => {
-                self.state.interaction_mode = SceneInteractionMode::Explore;
-                mode_changed = true;
-                if self.state.tour_supported {
-                    self.state.tour_state = TourPlaybackState::Interactive;
-                }
-            }
-            "browse" => {
-                self.state.interaction_mode = SceneInteractionMode::Browse;
-                mode_changed = true;
-            }
-            _ => {}
-        }
-        if mode_changed {
-            self.sync_host_scroll_ownership_for_active(cx);
-        }
-        if let Ok(cmd_lit) = serde_json::to_string(cmd) {
-            self.eval_scene_js(&format!(
-                "window.__FABUSHI_SCENE_HOST__ && window.__FABUSHI_SCENE_HOST__.command({cmd_lit});"
-            ));
-        }
-        cx.notify();
-    }
 
     pub fn emit_open_bot_chat(
         &mut self,

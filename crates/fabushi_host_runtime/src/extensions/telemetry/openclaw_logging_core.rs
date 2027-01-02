@@ -52,29 +52,8 @@ pub fn parse_log_level(s: &str, default: LogLevel) -> LogLevel {
     }
 }
 
-pub fn resolve_env_log_level(env_val: Option<&str>, verbose: bool) -> LogLevel {
-    if verbose {
-        return LogLevel::Debug;
-    }
-    match env_val {
-        Some(v) if !v.trim().is_empty() => parse_log_level(v, LogLevel::Info),
-        _ => LogLevel::Info,
-    }
-}
 
-pub fn is_level_enabled(threshold: LogLevel, target: LogLevel) -> bool {
-    if threshold == LogLevel::Silent {
-        return false;
-    }
-    target <= threshold && target != LogLevel::Silent
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConsoleStyle {
-    Plain,
-    Pretty,
-    Json,
-}
 
 pub struct ConsoleLineFormatter;
 

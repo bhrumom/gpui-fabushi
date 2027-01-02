@@ -49,23 +49,6 @@ impl<ResolveTimeZone, ResolveRules, ResolveUserFullName>
     }
 }
 
-pub fn create_host_request_context<ResolveTimeZone, ResolveRules, ResolveUserFullName>(
-    transcripts_folder: impl Into<String>,
-    resolve_user_time_zone: ResolveTimeZone,
-    resolve_rules: ResolveRules,
-    resolve_user_full_name: ResolveUserFullName,
-) -> HostRequestContextProvider<ResolveTimeZone, ResolveRules, ResolveUserFullName>
-where
-    ResolveTimeZone: Fn() -> Option<String>,
-    ResolveUserFullName: Fn() -> Option<String>,
-{
-    HostRequestContextProvider {
-        transcripts_folder: transcripts_folder.into(),
-        resolve_user_time_zone,
-        resolve_rules,
-        resolve_user_full_name,
-    }
-}
 
 pub fn resolve_time_zone() -> Option<String> {
     if let Ok(value) = env::var("TZ") {

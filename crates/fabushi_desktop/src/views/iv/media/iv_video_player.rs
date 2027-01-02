@@ -26,13 +26,7 @@ impl IvVideoPlayer {
         self.is_playing = !self.is_playing;
     }
 
-    pub fn seek_to(&mut self, seconds: f32) {
-        self.current_time_secs = seconds.clamp(0.0, self.total_duration_secs);
-    }
 
-    pub fn set_playback_rate(&mut self, rate: f32) {
-        self.playback_rate = rate.clamp(0.5, 2.0);
-    }
 }
 
 impl Render for IvVideoPlayer {

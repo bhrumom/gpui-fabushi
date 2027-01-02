@@ -22,7 +22,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub const DEFAULT_FABUSHI_MINIAPP_UPSTREAM_URL: &str = "http://127.0.0.1:18090";
-pub const MAX_PROXY_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PROXY_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FLAGSHIP_HTML_BYTES: usize = 4 * 1024 * 1024;
 
@@ -411,101 +410,6 @@ pub async fn proxy_well_known_manifest(
         .into_response()
 }
 
-/// ANY /api/v1/fabushi-miniapp/{*path}
-pub async fn proxy_api_path(
-    State(state): State<Arc<AppState>>,
-    method: Method,
-    Path(subpath): Path<String>,
-    req_headers: HeaderMap,
-    uri: Uri,
-    body: Bytes,
-) -> Response {
-    let clean_subpath = subpath.trim_start_matches('/');
-    if !is_safe_proxy_subpath(clean_subpath) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": "invalid_miniapp_proxy_path",
-                "message": "Invalid /api/v1/fabushi-miniapp subpath"
-            })),
-        )
-            .into_response();
-    }
-    let upstream = resolve_fabushi_miniapp_upstream_url();
-    let public_base = state.config.normalized_public_base_url();
-    let pq = match uri.query() {
-        Some(q) if !q.is_empty() => format!("/api/v1/fabushi-miniapp/{clean_subpath}?{q}"),
-        _ => format!("/api/v1/fabushi-miniapp/{clean_subpath}"),
-    };
-
-    match forward_to_upstream(
-        &upstream,
-        method.clone(),
-        &pq,
-        &req_headers,
-        body,
-        public_base,
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(err) => {
-            if method == Method::OPTIONS {
-                return (
-                    StatusCode::NO_CONTENT,
-                    [
-                        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
-                        (
-                            header::ACCESS_CONTROL_ALLOW_METHODS,
-                            "GET,POST,PUT,PATCH,DELETE,HEAD,OPTIONS",
-                        ),
-                        (header::ACCESS_CONTROL_ALLOW_HEADERS, "*"),
-                    ],
-                )
-                    .into_response();
-            }
-            if method == Method::GET || method == Method::HEAD {
-                if clean_subpath == "manifest.json" {
-                    let origin = build_public_origin(&req_headers, public_base);
-                    let manifest =
-                        fabushi_miniapp::fabushi_miniapp_capability_manifest(Some(&origin));
-                    return (
-                        StatusCode::OK,
-                        [(header::CACHE_CONTROL, "public, max-age=300")],
-                        Json(manifest),
-                    )
-                        .into_response();
-                }
-                if let Some((bytes, mime)) = embedded_flagship_asset(clean_subpath) {
-                    let resp_body = if method == Method::HEAD {
-                        Body::empty()
-                    } else {
-                        Body::from(bytes)
-                    };
-                    return Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, mime)
-                        .header(header::CACHE_CONTROL, "public, max-age=300")
-                        .body(resp_body)
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-                }
-            }
-            tracing::warn!(
-                subpath = %clean_subpath,
-                error = %err,
-                "fabushi_miniapp reverse proxy upstream unavailable"
-            );
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "error": "fabushi_miniapp_upstream_unavailable",
-                    "message": "Local fabushi_miniapp_server upstream is currently unavailable"
-                })),
-            )
-                .into_response()
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

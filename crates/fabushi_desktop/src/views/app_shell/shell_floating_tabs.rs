@@ -663,20 +663,6 @@ impl AppShell {
         out
     }
 
-    /// Returns MiniApp entities belonging to `chat_id` (floating windows first, then `chat_id`'s
-    /// own isolated right sidebar). Never includes MiniApps from other chats.
-    pub fn miniapp_entities_for_chat(&self, chat_id: u64) -> Vec<Entity<BotAttachWebView>> {
-        let mut out = self.floating_miniapp_entities_for_chat(chat_id);
-        let mut seen: HashSet<_> = out.iter().map(|e| e.entity_id()).collect();
-        if let Some(sp) = self.bot_fusion.side_panel_for_chat(chat_id) {
-            for tab in &sp.miniapp_tabs {
-                if seen.insert(tab.webview.entity_id()) {
-                    out.push(tab.webview.clone());
-                }
-            }
-        }
-        out
-    }
 
     /// Synchronizes per-chat floating window counts and isolated right-sidebar tab counts into the
     /// left `ChatSidebar`, including deferred restored chats not yet hydrated into memory.
@@ -2208,15 +2194,6 @@ impl AppShell {
         Some(sections.join("\n\n"))
     }
 
-    /// Collects the nonce-fenced context block ready to append to a local Fabushi bot's system prompt.
-    pub fn collect_chat_floating_tabs_context_fenced(
-        &self,
-        chat_id: u64,
-        cx: &App,
-    ) -> Option<String> {
-        let raw = self.collect_chat_floating_tabs_context(chat_id, cx)?;
-        fence_chat_floating_tabs_context(chat_id, &raw)
-    }
 }
 
 /// Runs a fast, bounded `eval_js` extraction on a live `BrowserSessionBackend` to capture visible

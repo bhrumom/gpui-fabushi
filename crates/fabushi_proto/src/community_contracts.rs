@@ -1664,19 +1664,6 @@ impl ModActionKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommunityReportReason {
-    #[default]
-    Spam,
-    Harassment,
-    Misinformation,
-    OffTopic,
-    RuleViolation,
-    UndisclosedBot,
-    NsfwUnmarked,
-    Other,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommunityRuleDto {
@@ -2333,58 +2320,6 @@ pub struct MarkNotificationsReadResponse {
 // 5. Additive ATProto / Bluesky Community Bridge DTOs
 // =============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AtProtoActorIdentityDto {
-    pub actor_id: String,
-    pub did: String,
-    pub atproto_handle: String,
-    pub pds_url: String,
-    pub signing_key_multikey: String,
-    #[serde(default)]
-    pub is_bot: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_did: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declaration_uri: Option<String>,
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AtProtoRecordLinkDto {
-    pub entity_kind: String,
-    pub entity_id: String,
-    pub at_uri: String,
-    pub cid: String,
-    pub author_did: String,
-    pub collection: String,
-    pub rkey: String,
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AtProtoBotRuntimeStatusDto {
-    pub bot_actor_id: String,
-    pub bot_did: String,
-    #[serde(default)]
-    pub autonomy_mode: BotAutonomyMode,
-    #[serde(default)]
-    pub max_loop_hops: u32,
-    #[serde(default)]
-    pub cooldown_ms: u64,
-    #[serde(default)]
-    pub last_jetstream_time_us: i64,
-    #[serde(default)]
-    pub hourly_reply_count: u32,
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AtProtoCreationCrosspostDto {
-    pub creation_id: String,
-    pub author_did: String,
-    pub creation_at_uri: String,
-    pub creation_cid: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bsky_post_uri: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bsky_post_cid: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ozone_label_val: Option<String>,
-}

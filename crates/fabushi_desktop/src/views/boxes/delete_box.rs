@@ -34,21 +34,8 @@ impl DeleteBoxView {
         }
     }
 
-    pub fn with_peer_name(mut self, name: impl Into<String>) -> Self {
-        self.peer_name = Some(name.into());
-        self
-    }
 
-    pub fn with_wipe_history(mut self, wipe: bool) -> Self {
-        self.is_wipe_history = wipe;
-        self
-    }
 
-    pub fn toggle_delete_for_everyone(&mut self) {
-        if self.can_delete_for_all {
-            self.delete_for_everyone = !self.delete_for_everyone;
-        }
-    }
 
     pub fn confirm(&mut self) {
         if self.is_closed {

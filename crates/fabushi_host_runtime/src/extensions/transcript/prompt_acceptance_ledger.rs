@@ -365,9 +365,6 @@ impl PromptAcceptanceLedger {
         self.loaded.as_ref().expect("loaded").gaps.clone()
     }
 
-    pub fn durability_degraded(&self) -> bool {
-        self.degraded_since_ms.is_some()
-    }
 
     pub fn dispose(&mut self) {
         self.persist();

@@ -12,12 +12,6 @@ use super::attachments_service::{
 use super::generate_image_service::GenerateImageAuth;
 use super::media_store::{MediaStoreLifecycleReporter, MediaStoreLifecycleWorker};
 
-pub const ATTACHMENTS_EXTENSION_ID: HostExtensionId = HostExtensionId::Attachments;
-pub const ATTACHMENTS_DEPENDENCIES: &[HostExtensionId] = &[
-    HostExtensionId::Auth,
-    HostExtensionId::ForeverBox,
-    HostExtensionId::Telemetry,
-];
 
 pub struct HostAttachmentsExtension {
     service: Arc<AttachmentsService>,
@@ -50,11 +44,6 @@ impl HostAttachmentsExtension {
         Ok(())
     }
 
-    pub fn stop_lifecycle_worker(&mut self) {
-        if let Some(worker) = self.lifecycle_worker.take() {
-            worker.stop();
-        }
-    }
 
     pub fn service(&self) -> Arc<AttachmentsService> {
         Arc::clone(&self.service)
@@ -69,17 +58,3 @@ impl HostAttachmentsExtension {
     }
 }
 
-pub fn start_attachments_extension(
-    auth: Arc<HostAuthExtension>,
-    box_: Arc<ForeverBoxService>,
-    report: Option<AttachmentDiagnosticReporter>,
-) -> Result<HostAttachmentsExtension, String> {
-    let auth: Arc<dyn GenerateImageAuth> = auth;
-    let box_: Arc<dyn AttachmentsBox> = box_;
-    let lifecycle_report = report.clone();
-    let mut extension = HostAttachmentsExtension::new(Arc::new(AttachmentsService::production(
-        auth, box_, report,
-    )));
-    extension.start_lifecycle_worker(lifecycle_report)?;
-    Ok(extension)
-}

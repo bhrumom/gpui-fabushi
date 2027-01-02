@@ -451,10 +451,6 @@ impl CdpViewportSurface {
         cx.notify();
     }
 
-    pub fn set_viewport_size(&mut self, width: u32, height: u32, cx: &mut Context<Self>) {
-        self.viewport_size = (width.max(1), height.max(1));
-        cx.notify();
-    }
 
     /// Forces the next paint pass to re-sync viewport bounds and capture a fresh frame
     /// (called on view transitions such as Full View <-> Split View).
@@ -584,17 +580,11 @@ impl CdpViewportSurface {
         (img_aspect - box_aspect).abs() / box_aspect.max(0.01) <= 0.06
     }
 
-    pub fn set_viewport_bounds_for_test(&self, bounds: Option<Bounds<Pixels>>) {
-        *self.viewport_bounds.lock() = bounds;
-    }
 
     pub fn viewport_bounds(&self) -> Option<Bounds<Pixels>> {
         *self.viewport_bounds.lock()
     }
 
-    pub fn last_frame_revision(&self) -> u64 {
-        self.frame_revision
-    }
 
     pub fn has_rendered_frame(&self) -> bool {
         self.rendered_frame.is_some()
@@ -1515,9 +1505,6 @@ impl CdpViewportSurface {
         cx.notify();
     }
 
-    pub fn is_auto_refresh_active(&self) -> bool {
-        self.auto_refresh_active
-    }
 
     pub fn ensure_auto_refresh(&mut self, interval: Duration, cx: &mut Context<Self>) {
         if !self.auto_refresh_active {

@@ -26,32 +26,6 @@ pub enum ExactSpeechClassification {
     Malformed(&'static str),
 }
 
-/// Classify a voice-consult payload without owning dispatch or retained state.
-pub fn classify_realtime_voice_consult_tool_call(
-    text: &str,
-    retained_exact_speech: &[String],
-) -> ExactSpeechClassification {
-    if !text.contains(EXACT_SPEECH_PREFIX) {
-        return ExactSpeechClassification::PeerConsult(text.to_string());
-    }
-    if !text.contains(EXACT_SPEECH_DIRECTIVE) || !text.contains(EXACT_SPEECH_INSTRUCTION) {
-        return ExactSpeechClassification::Malformed("missing required exact speech sentinels");
-    }
-
-    let Some(answer_pos) = text.find("Answer: \"") else {
-        return ExactSpeechClassification::Malformed("missing Answer: delimiter");
-    };
-    let rest = &text[answer_pos + "Answer: \"".len()..];
-    let Some(end_quote) = rest.rfind('"') else {
-        return ExactSpeechClassification::Malformed("unterminated Answer string");
-    };
-    let answer = &rest[..end_quote];
-    if retained_exact_speech.iter().any(|retained| retained == answer) {
-        ExactSpeechClassification::ExactSpeechEcho(answer.to_string())
-    } else {
-        ExactSpeechClassification::PeerConsult(answer.to_string())
-    }
-}
 
 pub const REALTIME_VOICE_MAX_TURN_CONTEXTS: usize = 32;
 
@@ -93,22 +67,7 @@ impl TurnContextTracker {
         true
     }
 
-    pub fn mark_audio(&mut self, turn_id: &str) -> bool {
-        let Some(turn) = self.turns.iter_mut().find(|turn| turn.turn_id == turn_id) else {
-            return false;
-        };
-        turn.has_audio = true;
-        true
-    }
 
-    pub fn close_turn(&mut self, turn_id: &str) -> bool {
-        let Some(turn) = self.turns.iter_mut().find(|turn| turn.turn_id == turn_id) else {
-            return false;
-        };
-        turn.closed = true;
-        turn.response_active = false;
-        true
-    }
 
     pub fn handle_barge_in(&mut self) -> bool {
         let mut cancelled = false;
@@ -122,10 +81,6 @@ impl TurnContextTracker {
         cancelled
     }
 
-    pub fn consume_audio_context(&mut self) -> Vec<RealtimeVoiceTurnContext> {
-        self.turns.retain(|turn| !(turn.closed && !turn.has_audio));
-        self.turns.iter().cloned().collect()
-    }
 
     pub fn len(&self) -> usize {
         self.turns.len()
@@ -188,53 +143,7 @@ impl RealtimeVoiceAudioQueue {
     }
 }
 
-pub fn validate_realtime_transcription_sdp(sdp: &str) -> Result<(), &'static str> {
-    let lines: Vec<&str> = sdp.lines().collect();
-    if lines.len() > REALTIME_TRANSCRIPTION_MAX_SDP_LINES {
-        return Err("SDP offer exceeds maximum line count of 4096");
-    }
-    let mut media_count = 0;
-    let mut has_active_audio = false;
-    for line in lines {
-        if line.len() > REALTIME_TRANSCRIPTION_MAX_SDP_LINE_BYTES {
-            return Err("SDP line exceeds 4096 bytes");
-        }
-        let Some(rest) = line.strip_prefix("m=") else {
-            continue;
-        };
-        media_count += 1;
-        if media_count > REALTIME_TRANSCRIPTION_MAX_MEDIA_SECTIONS {
-            return Err("SDP offer exceeds maximum of 8 media sections");
-        }
-        if rest.starts_with("video") {
-            return Err("video media sections are rejected by audio gateway");
-        }
-        if rest.starts_with("audio") {
-            let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.get(1).is_some_and(|port| *port != "0") {
-                has_active_audio = true;
-            }
-        }
-    }
-    if has_active_audio {
-        Ok(())
-    } else {
-        Err("SDP offer requires at least one active audio media stream")
-    }
-}
 
-pub fn validate_transcription_request(
-    audio: &[u8],
-    mime_type: &str,
-) -> Result<(), &'static str> {
-    if audio.is_empty() {
-        return Err("empty audio buffer: SandTranscribeEmptyAudioError");
-    }
-    if !mime_type.starts_with("audio/") {
-        return Err("invalid audio MIME type");
-    }
-    Ok(())
-}
 
 pub fn is_cjk_dominant(text: &str) -> bool {
     let total_chars = text.chars().count();
@@ -253,17 +162,6 @@ pub fn is_cjk_dominant(text: &str) -> bool {
     (cjk_count as f64 / total_chars as f64) > 0.30
 }
 
-pub fn resolve_edge_tts_voice(text: &str, default_voice: &str) -> (&'static str, &'static str) {
-    if is_cjk_dominant(text) {
-        ("zh-CN-XiaoxiaoNeural", "zh-CN")
-    } else {
-        let voice = match default_voice {
-            "en-US-MichelleNeural" => "en-US-MichelleNeural",
-            _ => "en-US-MichelleNeural",
-        };
-        (voice, "en-US")
-    }
-}
 
 pub use checkpoint::AttemptCheckpoint;
 pub use stream_attempt::{

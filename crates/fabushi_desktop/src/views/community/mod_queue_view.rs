@@ -155,17 +155,6 @@ impl BskyUserModerationPrefsState {
         bsky_can_toggle_adult_content(self.user_age_years)
     }
 
-    /// Updates user age and immediately locks adult content & all 4 adult labels to `Hide` if `< 18`.
-    pub fn set_user_age_years(&mut self, age: Option<u8>) {
-        self.user_age_years = age;
-        if !self.can_toggle_adult_content() {
-            self.adult_content_enabled = false;
-            for lbl in BSKY_CONTENT_FILTER_LABELS {
-                self.label_prefs
-                    .insert(lbl.to_string(), BskyLabelVisibilityPref::Hide);
-            }
-        }
-    }
 
     /// Toggles `adult_content_enabled`; returns `false` and enforces `Hide` lock when user is under 18.
     pub fn set_adult_content_enabled(&mut self, enabled: bool) -> bool {
@@ -201,31 +190,6 @@ impl BskyUserModerationPrefsState {
         true
     }
 
-    /// Subscribes to a validated labeler DID enforcing `BSKY_MODERATION_LABELER_CAP` (`20`)
-    /// with case-insensitive deduplication.
-    pub fn subscribe_labeler(&mut self, did: String) -> Result<usize, String> {
-        let trimmed = did.trim();
-        if trimmed.is_empty() {
-            return Err("Labeler DID cannot be empty".to_string());
-        }
-        if atproto_core::syntax::Did::parse(trimmed).is_err() {
-            return Err(format!("Invalid ATProto labeler DID: '{trimmed}'"));
-        }
-        if self
-            .subscribed_labelers
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(trimmed))
-        {
-            return Ok(self.subscribed_labelers.len());
-        }
-        if self.subscribed_labelers.len() >= BSKY_MODERATION_LABELER_CAP {
-            return Err(format!(
-                "Cannot subscribe to more than {BSKY_MODERATION_LABELER_CAP} labelers"
-            ));
-        }
-        self.subscribed_labelers.push(trimmed.to_string());
-        Ok(self.subscribed_labelers.len())
-    }
 
     /// Removes a subscribed labeler DID.
     pub fn unsubscribe_labeler(&mut self, did: &str) -> bool {
@@ -277,30 +241,6 @@ impl BskyUserModerationPrefsState {
         Ok(id)
     }
 
-    /// Updates an existing muted word entry by `id` (CRUD Update).
-    pub fn update_muted_word(
-        &mut self,
-        id: &str,
-        value: &str,
-        targets_tags_only: bool,
-        duration_label: &str,
-        exclude_following: bool,
-    ) -> bool {
-        let trimmed = value.trim();
-        if trimmed.is_empty() || grapheme_len(trimmed) > 1000 || trimmed.len() > 10_000 {
-            return false;
-        }
-        let Some(entry) = self.muted_words.iter_mut().find(|w| w.id == id) else {
-            return false;
-        };
-        entry.value = trimmed.to_string();
-        entry.targets_tags_only = targets_tags_only;
-        if !duration_label.trim().is_empty() {
-            entry.duration_label = duration_label.trim().to_string();
-        }
-        entry.exclude_following = exclude_following;
-        true
-    }
 
     /// Removes a muted word entry by `id` (CRUD Delete).
     pub fn remove_muted_word(&mut self, id: &str) -> bool {
@@ -364,9 +304,6 @@ impl BskyReportCategory {
         }
     }
 
-    pub fn includes_fake_bot() -> bool {
-        Self::ALL.contains(&Self::FakeAccountOrBot)
-    }
 }
 
 /// Validates an Ozone report details note against `BSKY_REPORT_MAX_REASON_G` (`2000` UAX #29 graphemes).

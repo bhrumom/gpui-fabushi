@@ -178,17 +178,6 @@ impl ModHoldTabHintState {
         }
     }
 
-    /// Replaces the displayed `1..=9` tab hint labels cleanly (clamped to 9 slots).
-    pub fn set_tab_hints(&mut self, items: Vec<(String, String)>) {
-        self.tab_hints = (1u8..=9)
-            .zip(items)
-            .map(|(slot, (target_id, label))| TabHintItem {
-                slot,
-                label,
-                target_id,
-            })
-            .collect();
-    }
 
     /// Begins tracking a `Mod` key hold at `now_ms`; hints remain hidden until 400ms elapses.
     pub fn on_mod_pressed(&mut self, now_ms: u64) {
@@ -217,25 +206,12 @@ impl ModHoldTabHintState {
         was_active
     }
 
-    /// Alias invoked when `ModifiersChangedEvent` indicates the primary modifier was released.
-    pub fn mod_released(&mut self) -> bool {
-        self.cancel_tab_hints()
-    }
 
     /// Hides the tab hints overlay without retaining any stale hold timer.
     pub fn hide_tab_hints(&mut self) -> bool {
         self.cancel_tab_hints()
     }
 
-    /// Selects a `1..=9` tab slot when a digit is pressed during `Mod`-hold and hides the overlay.
-    pub fn select_tab_hint(&mut self, digit: u8) -> Option<TabHintItem> {
-        if !(1..=9).contains(&digit) {
-            return None;
-        }
-        let item = self.tab_hints.iter().find(|h| h.slot == digit).cloned();
-        self.cancel_tab_hints();
-        item
-    }
 }
 
 /// Action emitted when the user activates an entry or closes [`UnifiedCommandPalette`].
@@ -578,38 +554,7 @@ impl CommandPaletteState {
         self.rebuild_results();
     }
 
-    /// Registers archived sessions into the `Archived` scope.
-    pub fn sync_archived_sessions(&mut self, sessions: &[(String, String)]) {
-        for (idx, (id, title)) in sessions.iter().enumerate() {
-            self.registry.register(CommandEntry {
-                id: format!("archived:{id}"),
-                title: title.clone(),
-                slash_alias: None,
-                category: "archived".to_string(),
-                order: 5000 + (idx as i32) * 10,
-                shortcut_hint: None,
-                keywords: vec!["archived".into(), id.clone(), title.to_lowercase()],
-            });
-        }
-        self.rebuild_results();
-    }
 
-    /// Registers workspace file paths into the `QuickOpen` (`⌘P`) scope.
-    pub fn sync_quick_open_files(&mut self, files: &[String]) {
-        for (idx, path) in files.iter().enumerate() {
-            let basename = path.rsplit('/').next().unwrap_or(path).to_string();
-            self.registry.register(CommandEntry {
-                id: format!("file:{path}"),
-                title: path.clone(),
-                slash_alias: None,
-                category: "quick_open".to_string(),
-                order: 6000 + (idx as i32) * 10,
-                shortcut_hint: None,
-                keywords: vec!["file".into(), "open".into(), basename],
-            });
-        }
-        self.rebuild_results();
-    }
 
     /// Feeds live chats, agents, channels, messages, files, routines, and settings from
     /// [`GlobalSearchResultItem`] into the single unified [`CommandRegistry`] (`All`/`Sessions`/
@@ -668,15 +613,6 @@ impl CommandPaletteState {
         self.sync_global_search_items(&gs.results);
     }
 
-    /// Opens the palette on the specified scope only if no blocking modal is active.
-    pub fn try_open_for_scope(&mut self, scope: PaletteScope, modal_blocked: bool) -> bool {
-        if modal_blocked {
-            self.close();
-            return false;
-        }
-        self.open(scope);
-        true
-    }
 
     /// Resolves any unified palette entry back into a [`GlobalSearchResultItem`] for root
     /// `AppShell` navigation (preserving original synced chat/message/file payloads losslessly).
@@ -1071,10 +1007,6 @@ impl UnifiedCommandPalette {
         self.language_id = language_id.into();
     }
 
-    pub fn open_scope(&mut self, scope: PaletteScope, cx: &mut Context<Self>) {
-        self.state.open(scope);
-        cx.notify();
-    }
 
     pub fn handle_palette_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
         if let Some(action) = self.state.handle_key_input(key, shift) {
@@ -1447,10 +1379,6 @@ impl Render for UnifiedCommandPalette {
     }
 }
 
-/// Builds a default dark theme palette for lightweight headless testing of the palette entity.
-pub fn default_palette_theme() -> TdesktopThemePalette {
-    TdesktopThemePalette::build(TdesktopThemeMode::Night, 0x0A84FF, 14, 12)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1477,15 +1405,6 @@ impl ShortcutChord {
         }
     }
 
-    pub fn normalized_key(&self) -> (bool, bool, bool, bool, String) {
-        (
-            self.ctrl,
-            self.alt,
-            self.shift,
-            self.meta,
-            self.code.trim().to_ascii_lowercase(),
-        )
-    }
 
     pub fn matches(
         &self,

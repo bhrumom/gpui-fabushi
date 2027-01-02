@@ -209,9 +209,6 @@ impl MiniAppRequest {
         }
     }
 
-    pub fn required_permission(&self) -> Option<MiniAppPermission> {
-        self.required_permissions().into_iter().next()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

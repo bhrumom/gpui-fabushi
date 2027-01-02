@@ -17,14 +17,6 @@ use crate::extensions::attachments::media_fetch::{
     read_remote_media_buffer, FetchMediaOptions,
 };
 
-pub const DEFAULT_INPUT_IMAGE_MIMES: &[&str] = &[
-    "image/jpeg",
-    "image/png",
-    "image/gif",
-    "image/webp",
-    "image/heic",
-    "image/heif",
-];
 
 pub const DEFAULT_INPUT_FILE_MIMES: &[&str] = &[
     "text/plain",
@@ -35,7 +27,6 @@ pub const DEFAULT_INPUT_FILE_MIMES: &[&str] = &[
     "application/pdf",
 ];
 
-pub const DEFAULT_INPUT_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 pub const DEFAULT_INPUT_FILE_MAX_BYTES: usize = 5 * 1024 * 1024;
 pub const DEFAULT_INPUT_FILE_MAX_CHARS: usize = 60_000;
 pub const DEFAULT_INPUT_MAX_REDIRECTS: usize = 3;

@@ -160,6 +160,10 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             71,
             crate::db::schema::MIGRATION_V71_ALIPAY_UPSTREAM_LINKS,
         ),
+        (
+            72,
+            crate::db::schema::MIGRATION_V72_TTL_EXPIRY_INDEXES,
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

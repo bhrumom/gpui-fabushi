@@ -66,19 +66,6 @@ impl AgentProjectMembership {
         Ok(true)
     }
 
-    pub fn prune_missing(
-        &self,
-        mut project_exists: impl FnMut(&str) -> bool,
-    ) -> io::Result<bool> {
-        let mut slugs = self.read();
-        let before = slugs.len();
-        slugs.retain(|slug| project_exists(slug));
-        if slugs.len() == before {
-            return Ok(false);
-        }
-        self.write(&slugs)?;
-        Ok(true)
-    }
 }
 
 pub fn get_agent_projects_path(agent_dir: impl AsRef<Path>) -> PathBuf {

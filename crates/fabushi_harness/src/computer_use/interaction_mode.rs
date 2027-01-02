@@ -605,7 +605,6 @@ impl VendorDisclosureConsent {
         self.consented_vendors.remove(&Self::normalize_vendor(vendor))
     }
 
-    pub fn revoke_all(&mut self) { self.consented_vendors.clear(); }
 
     /// Plain-language disclosure banner using canonical Fabushi branding.
     pub fn disclosure_banner(vendor: &str, scope: &CapturePrivacyScope) -> String {

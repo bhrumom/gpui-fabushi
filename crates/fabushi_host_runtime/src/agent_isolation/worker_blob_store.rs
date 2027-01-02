@@ -80,14 +80,6 @@ where
         self.set_blob_blocking(blob_id, blob_data)
     }
 
-    pub async fn set_blob_locally_only<Ctx>(
-        &self,
-        ctx: &Ctx,
-        blob_id: &[u8],
-        blob_data: &[u8],
-    ) -> Result<(), AgentWorkerPoolError<Backend::Error>> {
-        self.set_blob(ctx, blob_id, blob_data).await
-    }
 
     pub fn flush_blocking(&self) {}
 

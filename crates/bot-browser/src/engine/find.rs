@@ -73,12 +73,4 @@ impl FindState {
         changed
     }
 
-    pub fn hash_state(&self, h: &mut impl Hasher) {
-        match self {
-            Self::Closed { .. } => 0u8.hash(h),
-            Self::Editing { query } => (1u8, query).hash(h),
-            Self::Searching { query } => (2u8, query).hash(h),
-            Self::Found { query, active, total } => (3u8, query, *active, *total).hash(h),
-        }
-    }
 }

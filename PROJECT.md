@@ -41,7 +41,7 @@
 - **Self-Hosted Backend, Purity, Deployment, CI/CD & VM Linker Audit**: `/home/antigravity/bhrumom/gpui-fabushi/.agents/teamwork/explorer_server_deploy_release/handoff.md`
 
 ### 3. Mandatory Build Hygiene (`AGENTS.md`), VM RAM/Linker & Preservation Rules
-1. **Lean Cargo Profiles & Single `target/`**: Keep `debug = 0`, `strip = "debuginfo"`, `incremental = false` in root `Cargo.toml`; NEVER create extra `--target-dir` dirs; NEVER break tracked `.cargo/config.toml` (CI `ubuntu-24.04` uses `mold`).
+1. **Lean Cargo Profiles & Single `target/`**: Keep `debug = 0` in root `Cargo.toml`. Local `dev` / `release-fast` use `incremental = true`; `test` / `ci` / shipping `release` keep `incremental = false`. NEVER create extra `--target-dir` dirs; NEVER break tracked `.cargo/config.toml` (CI `ubuntu-24.04` uses `mold`).
 2. **CRITICAL Devbox Linux Linker Rule**: This NixOS devbox (`2` vCPUs, `7.8 GiB` RAM + `8 GiB` swap, `85 GiB` free) has `clang` and GNU `ld` (`/usr/bin/ld`), **NOT** `mold`/`lld`, whereas `.cargo/config.toml` specifies `-fuse-ld=mold`. On this devbox, check if `mold` is installed in PATH/nix-store; if absent, pass `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=""` (and for direct `rustc` probes omit `-fuse-ld=mold`, using `-C linker=clang -C debuginfo=0`) so Linux builds/tests link cleanly WITHOUT editing `.cargo/config.toml`!
 3. **Serialized Build Lock + Cleanup (`7.8 GiB` RAM VM)**: Run ALL `cargo`, `rustc`, and `verify_ledger_closure.py` invocations via:
    `flock /tmp/cargo_build.lock env CARGO_BUILD_JOBS=2 <cmd> && python3 scripts/clean_build_garbage.py`

@@ -348,30 +348,6 @@ impl DesignModePanelState {
         }
     }
 
-    pub fn to_mode_spec(
-        &self,
-        workspace_id: impl Into<String>,
-        fallback_viewport: (u32, u32),
-    ) -> Result<DesignModeSpec, DesignModeError> {
-        let overlay = self.to_overlay_spec();
-        let spec = if let Some(ref capture) = self.selected_capture {
-            capture.into_mode_spec(workspace_id, overlay)
-        } else {
-            DesignModeSpec {
-                workspace_id: workspace_id.into(),
-                viewport: DesignViewport {
-                    width_px: fallback_viewport.0,
-                    height_px: fallback_viewport.1,
-                    device_scale_factor_x100: 100,
-                    is_mobile: fallback_viewport.0 <= 640,
-                },
-                overlay,
-                last_capture: None,
-            }
-        };
-        spec.validate()?;
-        Ok(spec)
-    }
 
     pub fn build_handoff_payload(&self) -> Result<DesignModeChatHandoff, String> {
         let capture = self

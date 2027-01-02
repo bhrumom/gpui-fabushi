@@ -320,10 +320,6 @@ pub fn build_cua_pip_window_options_for_mode(
     }
 }
 
-/// Builds default platform [`WindowOptions`] for the expanded always-on-top CUA PiP window.
-pub fn build_cua_pip_window_options(cx: &App) -> WindowOptions {
-    build_cua_pip_window_options_for_mode(cx, CuaPipPresentationMode::ExpandedPip)
-}
 
 /// Opens a new always-on-top System PiP / Dynamic-Notch HUD GPUI window bound to `shared`.
 pub fn open_cua_pip_window(

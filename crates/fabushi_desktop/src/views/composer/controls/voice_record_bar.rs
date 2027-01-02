@@ -5,9 +5,6 @@
 use gpui::*;
 use serde::{Deserialize, Serialize};
 
-/// Update interval for voice recording duration and audio level (ms)
-/// Upstream: `constexpr auto kAudioVoiceUpdateView = crl::time(200);` (line 60)
-pub const AUDIO_VOICE_UPDATE_VIEW_MS: u64 = 200;
 
 /// Maximum recording duration in seconds (100 minutes = 6,000 seconds)
 /// Upstream: `constexpr auto kAudioVoiceMaxLength = 100 * 60;` (line 61)
@@ -17,28 +14,12 @@ pub const AUDIO_VOICE_MAX_LENGTH_SECS: u64 = 6000;
 /// Upstream: `constexpr auto kAnimationThreshold = 0.35;` (line 2690)
 pub const ANIMATION_THRESHOLD: f32 = 0.35;
 
-/// Lock arc curvature angle in degrees
-/// Upstream: `constexpr auto kLockArcAngle = 15.;` (line 69)
-pub const LOCK_ARC_ANGLE_DEG: f32 = 15.0;
 
-/// Normalized amplitude level quantization precision
-/// Upstream: `constexpr auto kPrecision = 10;` (line 67)
-pub const LEVEL_PRECISION: u16 = 10;
 
-/// Boundary tolerance for trimming audio playback
-/// Upstream: `constexpr auto kTrimPlaybackEpsilon = 0.0001;` (line 72)
-pub const TRIM_PLAYBACK_EPSILON: f64 = 0.0001;
 
 /// Style metrics from `history_view_voice_record_bar.style`
 pub const SIGNAL_RADIUS_PX: f32 = 5.0;
-pub const DURATION_SKIP_PX: f32 = 12.0;
-pub const LOCK_WIDTH_PX: f32 = 75.0;
 pub const LOCK_HEIGHT_PX: f32 = 133.0;
-pub const LOCK_ICON_WIDTH_PX: f32 = 14.0;
-pub const LOCK_ICON_HEIGHT_PX: f32 = 17.0;
-pub const CANCEL_BUTTON_WIDTH_PX: f32 = 100.0;
-pub const WAVEFORM_BG_RADIUS_PX: f32 = 7.0;
-pub const WAVEFORM_BAR_WIDTH_PX: f32 = 3.0;
 pub const SLIDE_CANCEL_THRESHOLD_PX: f32 = -80.0;
 
 /// Voice recording state machine
@@ -229,21 +210,6 @@ impl VoiceRecordBar {
         }
     }
 
-    /// Push audio sample and normalized level
-    pub fn record_updated(&mut self, level: u16, sample: u8) {
-        match &mut self.state {
-            VoiceRecordState::Holding {
-                level: l, samples, ..
-            }
-            | VoiceRecordState::Locked {
-                level: l, samples, ..
-            } => {
-                *l = level;
-                samples.push(sample);
-            }
-            _ => {}
-        }
-    }
 
     /// Toggle pause state in locked mode
     pub fn toggle_pause(&mut self) {
@@ -316,10 +282,6 @@ impl VoiceRecordBar {
         }
     }
 
-    /// Toggle view-once TTL setting
-    pub fn toggle_view_once(&mut self) {
-        self.view_once = !self.view_once;
-    }
 
     /// Format duration string as "M:SS" or "H:MM:SS"
     pub fn formatted_duration(&self) -> String {

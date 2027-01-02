@@ -110,57 +110,6 @@ fn format_ttl_badge(ttl_seconds: u32, lang_id: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_stage_top_bar<V: 'static>(
-    chat_id: Option<u64>,
-    title: &str,
-    subtitle: &str,
-    initials: &str,
-    avatar_url: Option<&str>,
-    active_fabushi_bot: Option<&FabushiBotSummaryDto>,
-    is_bot_chat: bool,
-    bot_activity_state: &str,
-    select_mode_active: bool,
-    selected_count: usize,
-    message_ttl_seconds: u32,
-    search_open: bool,
-    search_query: &str,
-    search_match_cursor: usize,
-    search_match_total: usize,
-    is_inspector_open: bool,
-    more_menu_open: bool,
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
-) -> AnyElement {
-    render_stage_top_bar_with_group(
-        chat_id,
-        title,
-        subtitle,
-        initials,
-        avatar_url,
-        active_fabushi_bot,
-        is_bot_chat,
-        false,
-        None,
-        bot_activity_state,
-        select_mode_active,
-        selected_count,
-        message_ttl_seconds,
-        search_open,
-        search_query,
-        search_match_cursor,
-        search_match_total,
-        is_inspector_open,
-        false,
-        more_menu_open,
-        palette,
-        lang_id,
-        cx,
-        on_action,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_stage_top_bar_with_group<V: 'static>(
@@ -3215,77 +3164,6 @@ pub struct ModelPickerOptionRow {
     pub is_mismatch: bool,
 }
 
-/// Builds the real selectable rows for the header model picker popover from live Settings models.
-/// Never synthesizes hardcoded fallback model names when Settings has no configured models.
-pub fn build_openbot_model_picker_rows(
-    props: &OpenBotModelPickerPopoverProps<'_>,
-    lang_id: &str,
-) -> Vec<ModelPickerOptionRow> {
-    let mut rows: Vec<ModelPickerOptionRow> = Vec::new();
-    let bot_override = props
-        .bot_override_model
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let settings_default = props.settings_default_model.trim();
-    let show_follow_row = props.can_override_bot_model || bot_override.is_some();
-
-    if show_follow_row && (!props.models.is_empty() || !settings_default.is_empty() || bot_override.is_some()) {
-        rows.push(ModelPickerOptionRow {
-            model_id: String::new(),
-            label: tr_str(lang_id, "跟随设置默认", "Follow Settings").to_string(),
-            badge: (!settings_default.is_empty()).then(|| settings_default.to_string()),
-            is_selected: bot_override.is_none(),
-            is_follow_settings: true,
-            is_mismatch: false,
-        });
-    }
-
-    if let Some(ov) = bot_override {
-        let in_live_catalog = props.models.iter().any(|m| m.eq_ignore_ascii_case(ov));
-        if !in_live_catalog {
-            rows.push(ModelPickerOptionRow {
-                model_id: ov.to_string(),
-                label: ov.to_string(),
-                badge: Some(tr_str(lang_id, "与设置不一致", "Mismatch").to_string()),
-                is_selected: true,
-                is_follow_settings: false,
-                is_mismatch: true,
-            });
-        }
-    }
-
-    let mut seen: Vec<String> = Vec::new();
-    for raw in props.models {
-        let m = raw.trim();
-        if m.is_empty() || seen.iter().any(|s| s.eq_ignore_ascii_case(m)) {
-            continue;
-        }
-        seen.push(m.to_string());
-        let is_selected = if show_follow_row {
-            bot_override.is_some_and(|ov| ov.eq_ignore_ascii_case(m))
-        } else {
-            !props.active_model.trim().is_empty() && props.active_model.trim().eq_ignore_ascii_case(m)
-        };
-        let badge = if !show_follow_row
-            && !settings_default.is_empty()
-            && settings_default.eq_ignore_ascii_case(m)
-        {
-            Some(tr_str(lang_id, "当前默认", "Default").to_string())
-        } else {
-            None
-        };
-        rows.push(ModelPickerOptionRow {
-            model_id: m.to_string(),
-            label: m.to_string(),
-            badge,
-            is_selected,
-            is_follow_settings: false,
-            is_mismatch: false,
-        });
-    }
-
-    rows
-}
 
 /// Renders OpenBot's two-column `ProviderModelPicker` dropdown popover anchored under the header model pill.
 pub fn render_openbot_model_picker_popover<V: 'static>(

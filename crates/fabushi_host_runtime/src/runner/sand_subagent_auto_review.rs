@@ -14,8 +14,6 @@ use super::sand_computer_auto_review::{
 };
 
 pub const SAND_SUBAGENT_CLASSIFIER_TARGET_ACTION: &str = "sand_subagent";
-pub const SAND_SUBAGENT_CLASSIFIER_ERROR_REASON: &str =
-    "An error occurred while classifying this task action. Please review manually.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentReviewTarget {
@@ -51,22 +49,6 @@ pub fn build_sand_subagent_launch_review_target(
     })
 }
 
-pub fn build_sand_subagent_steer_review_target(
-    subagent_id: &str,
-    prompt: &str,
-) -> Option<SubagentReviewTarget> {
-    let prompt = prompt.trim();
-    let subagent_id = subagent_id.trim();
-    if prompt.is_empty() || subagent_id.is_empty() {
-        return None;
-    }
-    Some(SubagentReviewTarget {
-        action: "steer".into(),
-        prompt: prompt.into(),
-        subagent_id: Some(subagent_id.into()),
-        subagent_type: None,
-    })
-}
 
 pub fn build_sand_subagent_risk_target(
     target: &SubagentReviewTarget,

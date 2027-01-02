@@ -8,7 +8,7 @@ license.workspace = true
 fabushi_core = { workspace = true }
 fabushi_proto = { workspace = true }
 opencode_core = { path = "../opencode_core" }
-fabushi_community = { workspace = true, features = ["sqlite"] }
+fabushi_community = { workspace = true, features = ["storage"] }
 atproto_core = { workspace = true }
 zstd = { workspace = true }
 fabushi_media = { workspace = true }
@@ -18,7 +18,7 @@ serde_json = { workspace = true }
 base64 = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
 tracing = { workspace = true }

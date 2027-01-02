@@ -69,10 +69,6 @@ impl SnapshotCaptureOptions {
         }
     }
 
-    pub fn with_root_selector(mut self, selector: impl Into<String>) -> Self {
-        self.root_selector = Some(selector.into());
-        self
-    }
 }
 
 /// Document vertical scroll metrics used to generate trailing viewport fold hints.

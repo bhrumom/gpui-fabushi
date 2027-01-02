@@ -53,17 +53,6 @@ pub struct BotReply {
     pub protect_content: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InlineQuery {
-    pub id: String,
-    pub bot_id: ActorId,
-    pub sender_id: ActorId,
-    pub query: String,
-    pub offset: Option<String>,
-    pub conversation_id: Option<ConversationId>,
-    pub created_at_ms: i64,
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

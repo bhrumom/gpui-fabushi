@@ -31,27 +31,7 @@ impl SandAgentDb {
         )
     }
 
-    pub fn subscribe_sand_profile(
-        &self,
-        listener: AgentDbListener,
-    ) -> AgentDbSubscription {
-        subscribe_agent_db_listener(
-            &self.db_path,
-            AgentDbListenerChannel::Profile,
-            listener,
-        )
-    }
 
-    pub fn subscribe_awaiting_user_response(
-        &self,
-        listener: AgentDbListener,
-    ) -> AgentDbSubscription {
-        subscribe_agent_db_listener(
-            &self.db_path,
-            AgentDbListenerChannel::Awaiting,
-            listener,
-        )
-    }
 
     pub fn get_sand_profile(&self) -> Result<SandProfile, AgentDbProjectionError> {
         Ok(parse_profile(self.read_kv(KV_PROFILE)?.as_deref()))
@@ -288,22 +268,6 @@ impl SandAgentDb {
         self.read_version(KV_LEGACY_BLOB_RETIREMENT)
     }
 
-    pub fn has_legacy_conversation_blobs(&self) -> Result<bool, AgentDbProjectionError> {
-        if self.is_closed() {
-            return Ok(false);
-        }
-        let guard = self
-            .connection
-            .lock()
-            .map_err(|_| AgentDbProjectionError::OwnerPoisoned)?;
-        let Some(db) = guard.as_ref() else {
-            return Ok(false);
-        };
-        Ok(db
-            .query_row(HAS_LEGACY_BLOB_SQL, [], |_| Ok(()))
-            .optional()?
-            .is_some())
-    }
 
     pub fn retire_legacy_conversation_blobs(
         &self,

@@ -69,25 +69,6 @@ pub fn generic_sand_shell_auto_review_summary(surface: &str) -> &'static str {
     }
 }
 
-pub fn describe_sand_shell_auto_review_action(
-    surface: &str,
-    description: Option<&str>,
-    working_directory: Option<&str>,
-) -> String {
-    let location = shell_location_phrase(surface);
-    let description = description.map(normalize_whitespace);
-    let cwd = working_directory
-        .map(|cwd| format!(" from {}", compact(cwd, 100)))
-        .unwrap_or_default();
-    if let Some(description) = description.filter(|value| !value.is_empty()) {
-        let head = trim_terminal_punctuation(&description);
-        return compact(&format!("{head} {location}{cwd}"), 340);
-    }
-    compact(
-        &format!("{}{cwd}", generic_sand_shell_auto_review_summary(surface)),
-        340,
-    )
-}
 
 pub fn redact_mcp_value(value: &Value, key: Option<&str>, depth: usize) -> Value {
     if key.is_some_and(contains_secret_key) {
@@ -156,24 +137,6 @@ pub fn redact_mcp_value(value: &Value, key: Option<&str>, depth: usize) -> Value
     }
 }
 
-pub fn summarize_sand_mcp_auto_review_action(
-    server_display_name: &str,
-    tool_name: &str,
-    mcp_arguments: Option<&Value>,
-) -> String {
-    let server = compact(server_display_name, 80);
-    let tool = compact(tool_name, 80);
-    let payload = redact_mcp_value(mcp_arguments.unwrap_or(&json!({})), None, 0);
-    let details = compact_head_and_tail(
-        &serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into()),
-        300,
-    );
-    format!(
-        "Use {} tool {} with {details}",
-        if server.is_empty() { "a connected service" } else { &server },
-        if tool.is_empty() { "action" } else { &tool },
-    )
-}
 
 pub fn generic_sand_mcp_auto_review_summary(server_display_name: &str) -> String {
     let server = compact(server_display_name, 80);
@@ -290,23 +253,6 @@ pub fn fallback_sand_mcp_auto_review_summary(
     }
 }
 
-pub fn describe_sand_mcp_auto_review_action(
-    description: Option<&str>,
-    server_display_name: &str,
-    tool_name: &str,
-    mcp_arguments: Option<&Value>,
-) -> String {
-    let description = description.map(normalize_whitespace);
-    let server = compact(server_display_name, 80);
-    if let Some(description) = description.filter(|value| !value.is_empty()) {
-        let head = trim_terminal_punctuation(&description);
-        if !server.is_empty() && !mentions_server(head, &server) {
-            return compact(&format!("{head} with {server}"), 340);
-        }
-        return compact(head, 340);
-    }
-    fallback_sand_mcp_auto_review_summary(server_display_name, tool_name, mcp_arguments)
-}
 
 pub fn summarize_sand_automation_write_action(
     operation: &str,
@@ -337,39 +283,6 @@ pub fn summarize_sand_automation_write_action(
     format!("{verb} the routine “{name}”{paused} to run {when}: “{instruction}”")
 }
 
-pub fn summarize_sand_cloud_agent_action(
-    action: &str,
-    prompt: &str,
-    agent_id: Option<&str>,
-    image_count: usize,
-    interrupt: bool,
-    repo_url: Option<&str>,
-    title: Option<&str>,
-) -> String {
-    let instruction = compact_head_and_tail(&redact_inline_secrets(prompt), 240);
-    let images = if image_count > 0 {
-        format!(
-            " with {image_count} attached image{} it can see",
-            if image_count == 1 { "" } else { "s" }
-        )
-    } else {
-        String::new()
-    };
-    if action == "reply" {
-        let target = agent_id.map(|id| compact(id, 40)).unwrap_or_default();
-        let target = if target.is_empty() { "a cloud agent" } else { &target };
-        let interrupt = if interrupt { " (interrupt)" } else { "" };
-        return format!("Send a follow-up to cloud agent {target}{interrupt}{images}: “{instruction}”");
-    }
-    let repo = repo_url.map(|url| compact(url, 120)).unwrap_or_default();
-    let titled = title
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .map(|title| format!(" “{}”", compact(title, 80)))
-        .unwrap_or_default();
-    let where_text = if repo.is_empty() { String::new() } else { format!(" on {repo}") };
-    format!("Launch a cloud agent{titled}{where_text}{images}: “{instruction}”")
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudLifecycleAction {
@@ -380,28 +293,6 @@ pub enum CloudLifecycleAction {
     Delete,
 }
 
-pub fn summarize_sand_cloud_agent_lifecycle_action(
-    action: CloudLifecycleAction,
-    agent_id: &str,
-    title: Option<&str>,
-) -> String {
-    let target = compact(agent_id, 40);
-    let target = if target.is_empty() { "a cloud agent" } else { &target };
-    match action {
-        CloudLifecycleAction::Rename => {
-            let title = title
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .map(|title| format!(" to “{}”", compact(title, 80)))
-                .unwrap_or_default();
-            format!("Rename cloud agent {target}{title}")
-        }
-        CloudLifecycleAction::Cancel => format!("Cancel the active run of cloud agent {target}"),
-        CloudLifecycleAction::Archive => format!("Archive cloud agent {target}"),
-        CloudLifecycleAction::Unarchive => format!("Unarchive cloud agent {target}"),
-        CloudLifecycleAction::Delete => format!("Permanently delete cloud agent {target}"),
-    }
-}
 
 pub fn summarize_sand_subagent_action(action: &str, prompt: &str) -> String {
     let instruction = compact_head_and_tail(&redact_inline_secrets(prompt), 240);

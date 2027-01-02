@@ -6,7 +6,6 @@ use uuid::Uuid;
 use super::box_tool_access::{RunnerBoxResourcePort, RunnerBoxWriteRequest};
 
 pub const MCP_TEXT_FILE_THRESHOLD_BYTES: usize = 40_000;
-pub const SAND_SHELL_FILE_OUTPUT_THRESHOLD_BYTES: usize = MCP_TEXT_FILE_THRESHOLD_BYTES;
 pub const MAX_OUTPUT_FILE_SIZE: usize = 1_000_000;
 pub const AGENT_TOOLS_DIR: &str = ".sand/tools";
 

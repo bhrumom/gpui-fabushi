@@ -565,10 +565,6 @@ impl CuaFusionSessionController {
         ElementTablePublish::Full(table)
     }
 
-    pub fn latest_element_table(&self, session_id: &str) -> Option<CompactElementTable> {
-        let mut guard = self.inner.lock();
-        guard.get_or_create(session_id).1.element_tables.back().cloned()
-    }
 
     pub fn mark_session_stopped(&self, session_id: &str, now_ms: u64) {
         let mut guard = self.inner.lock();

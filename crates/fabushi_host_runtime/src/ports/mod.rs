@@ -90,21 +90,8 @@ impl AudioOutputPort {
         Ok(())
     }
 
-    pub fn pop_audio(&self) -> Option<Vec<u8>> {
-        let mut pending = self.pending_frames.lock().ok()?;
-        let frame = pending.pop_front()?;
-        self.pending_bytes
-            .fetch_sub(frame.len(), Ordering::Release);
-        Some(frame)
-    }
 
-    pub fn pending_chunk_count(&self) -> usize {
-        self.pending_frames.lock().map(|queue| queue.len()).unwrap_or(0)
-    }
 
-    pub fn pending_byte_count(&self) -> usize {
-        self.pending_bytes.load(Ordering::Acquire)
-    }
 
     pub fn overflow_count(&self) -> usize {
         self.overflow_count.load(Ordering::Acquire)

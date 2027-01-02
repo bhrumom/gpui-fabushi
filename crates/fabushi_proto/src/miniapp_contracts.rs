@@ -10,8 +10,6 @@ use serde::{Deserialize, Serialize};
 
 /// Reserved official `@BotFather` user ID (`UserId(777_001)`).
 pub const BOTFATHER_USER_ID: i64 = 777_001;
-/// Canonical `@BotFather` username.
-pub const BOTFATHER_USERNAME: &str = "BotFather";
 
 /// Canonical Fabushi geometric avatar shapes (`profile.json` -> `avatarShape`).
 pub const FABUSHI_AVATAR_SHAPES: [&str; 8] = [
@@ -318,9 +316,6 @@ pub const CLOUD_STORAGE_MAX_KEY_BYTES: usize = 128;
 pub const CLOUD_STORAGE_MAX_VALUE_BYTES: usize = 4096;
 pub const CLOUD_STORAGE_MAX_TOTAL_BYTES: usize = 5 * 1024 * 1024;
 
-/// Fabushi Desktop `Data::BotApp` prolong & refresh intervals.
-pub const MINIAPP_PROLONG_TIMEOUT_SECS: u64 = 60;
-pub const MINIAPP_REFRESH_BOTS_TIMEOUT_SECS: u64 = 3600;
 
 fn default_true() -> bool {
     true

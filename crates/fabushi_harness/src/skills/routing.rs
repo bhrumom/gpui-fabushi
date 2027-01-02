@@ -331,22 +331,6 @@ impl SkillRoleRouter {
         Ok(self.skills.get(&key).expect("just inserted"))
     }
 
-    /// Loads and security-scans all discovered skills from an existing [`FabushiSkillsManager`].
-    pub fn load_from_manager(manager: &FabushiSkillsManager) -> Result<Self, SkillsError> {
-        let index = manager.build_progressive_index(super::manager::SkillIndexBudget {
-            max_entries: 256,
-            max_tokens: 64_000,
-        });
-        let mut router = Self::new();
-        for entry in index.entries {
-            if let Ok(Some((raw, _))) = manager.load_skill_body(&entry.slug) {
-                if let Ok(parsed) = parse_skill_document(&entry.slug, &raw) {
-                    router.register(parsed);
-                }
-            }
-        }
-        Ok(router)
-    }
 
     pub fn len(&self) -> usize {
         self.skills.len()

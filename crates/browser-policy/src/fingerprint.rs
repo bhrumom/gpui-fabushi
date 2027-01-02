@@ -404,15 +404,7 @@ impl FingerprintProfileSpec {
         derive_domain_seed(&self.noise_seed_hex, domain)
     }
 
-    /// Derives a stable 64-hex Chromium-style `MediaDeviceInfo.deviceId` for `(kind, index)`.
-    pub fn media_device_id(&self, kind: &str, index: u32) -> String {
-        derive_stable_media_device_id(&self.noise_seed_hex, kind, index)
-    }
 
-    /// Whether `noise_seed_hex` is a valid non-zero 256-bit (64-hex-char) seed.
-    pub fn has_valid_seed(&self) -> bool {
-        is_valid_noise_seed_hex(&self.noise_seed_hex)
-    }
 }
 
 const fn default_true() -> bool {

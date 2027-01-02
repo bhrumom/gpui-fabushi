@@ -94,11 +94,6 @@ impl BloubBotEngine {
         Self::new(bloub_to_engine_shape(shape), expr, state)
     }
 
-    #[inline]
-    pub fn with_eye_scale(mut self, eye_scale: f64) -> Self {
-        self.set_eye_scale(eye_scale);
-        self
-    }
 
     #[inline]
     pub fn set_eye_scale(&mut self, eye_scale: f64) {
@@ -107,11 +102,6 @@ impl BloubBotEngine {
         }
     }
 
-    #[inline]
-    pub fn with_initial_phase(mut self, phase_sec: f64) -> Self {
-        self.set_initial_phase(phase_sec);
-        self
-    }
 
     #[inline]
     pub fn set_initial_phase(&mut self, phase_sec: f64) {

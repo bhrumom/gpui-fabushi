@@ -691,13 +691,6 @@ mod imp {
     }
 
     impl FocusStealGuard {
-        /// Returns `true` if a reflexive focus steal was detected and snapped back so far.
-        pub fn did_restore(&self) -> bool {
-            if self.ended || self.lease_id == 0 {
-                return false;
-            }
-            unsafe { fabushi_focus_steal_guard_did_restore(self.lease_id) }
-        }
 
         /// Ends the guard early and returns `true` if a focus restore fired while guarded.
         pub fn finish(mut self) -> bool {

@@ -1166,10 +1166,6 @@ impl BrowserAutomationSession {
             || self.backend().backend_kind() == BrowserBackendKind::ChromeExtension
     }
 
-    /// Wraps untrusted webpage text from a browser tab with a fresh cryptographic nonce fence.
-    pub fn fence_untrusted_webpage_text(source: &str, text: &str) -> String {
-        wrap_untrusted_browser_payload(source, text)
-    }
 
     /// Enforces the zero-Vault-exposure boundary on Chrome extension tabs:
     /// refuses `submit_secret` / `vault_fill` / autofill with clear human-takeover guidance
@@ -3335,9 +3331,6 @@ impl BrowserSessionRegistry {
         *self.extension_hub.write() = Some(hub);
     }
 
-    pub fn clear_extension_hub(&self) {
-        *self.extension_hub.write() = None;
-    }
 
     pub fn extension_hub(&self) -> Option<Arc<ExtensionHub>> {
         self.extension_hub.read().clone()

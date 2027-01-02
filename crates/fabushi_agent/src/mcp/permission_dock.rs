@@ -78,11 +78,6 @@ impl ToolPermissionDock {
         }
     }
 
-    pub fn with_policy(policy: AutoReviewPolicy) -> Self {
-        let dock = Self::new();
-        *dock.shared_policy.write() = policy;
-        dock
-    }
 
     pub fn push_request(&mut self, req_id: String) {
         if !self.pending_requests.contains(&req_id) {
@@ -135,9 +130,6 @@ impl ToolPermissionDock {
         out
     }
 
-    pub fn pending_shared_count(&self) -> usize {
-        self.list_shared_pending().len()
-    }
 
     pub fn resolve_shared(&self, req_id: &str, allow: bool) -> Option<ToolPermissionRequest> {
         let mut shared = self.shared_pending.write();
@@ -151,17 +143,8 @@ impl ToolPermissionDock {
         req
     }
 
-    pub fn resolved_shared_history(&self) -> Vec<(String, bool, DateTime<Utc>)> {
-        self.shared_pending.read().resolved_history.clone()
-    }
 
-    pub fn auto_review_policy(&self) -> AutoReviewPolicy {
-        self.shared_policy.read().clone()
-    }
 
-    pub fn set_auto_review_policy(&self, policy: AutoReviewPolicy) {
-        *self.shared_policy.write() = policy;
-    }
 
     pub fn set_tool_tier(&self, tool_name: impl Into<String>, tier: ToolApprovalTier) {
         self.shared_policy.write().set_tool_tier(tool_name, tier);

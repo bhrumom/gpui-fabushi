@@ -82,9 +82,6 @@ pub fn try_load_cli_session_from(path: &Path) -> Result<Option<CliSession>, CliE
     Ok(Some(parsed))
 }
 
-pub fn load_cli_session() -> Option<CliSession> {
-    load_cli_session_from(&resolve_session_path())
-}
 
 pub fn load_cli_session_from(path: &Path) -> Option<CliSession> {
     try_load_cli_session_from(path).ok().flatten()

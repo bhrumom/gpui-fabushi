@@ -122,9 +122,6 @@ impl InputPacingConfig {
         Duration::from_millis(self.clamped().multi_click_gap_ms)
     }
 
-    pub fn key_gap_duration(&self) -> Duration {
-        Duration::from_millis(self.clamped().key_gap_ms)
-    }
 
     pub fn clipboard_restore_duration(&self) -> Duration {
         Duration::from_millis(self.clamped().clipboard_paste_restore_ms)

@@ -55,10 +55,6 @@ use crate::views::composer::{
 pub const MIN_COMPOSER_HEIGHT: f32 = 44.0;
 pub const MAX_COMPOSER_HEIGHT: f32 = 192.0;
 pub const LINE_HEIGHT: f32 = 20.0;
-pub const ACTION_BTN_WIDTH: f32 = 44.0;
-pub const ACTION_BTN_HEIGHT: f32 = 46.0;
-pub const OPENBOT_COMPOSER_PILL_HEIGHT: f32 = 48.0;
-pub const OPENBOT_COMPOSER_EXPANDED_MIN_HEIGHT: f32 = 96.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HermesSlashOption {
@@ -982,10 +978,6 @@ impl CanonicalComposer {
         self.sync_autocomplete();
     }
 
-    pub fn clear_fapp_slash_commands(&mut self) {
-        self.fapp_slash_commands.clear();
-        self.sync_autocomplete();
-    }
 
     pub fn set_bot_dollar_candidates(
         &mut self,
@@ -1005,21 +997,6 @@ impl CanonicalComposer {
         self.dollar_ac_selected = 0;
     }
 
-    pub fn open_dollar_picker(&mut self) {
-        if self.bot_dollar_items.is_empty() {
-            return;
-        }
-        let cur_text = self.text().to_string();
-        if !cur_text.ends_with('$') {
-            if !cur_text.is_empty() && !cur_text.ends_with(' ') {
-                self.editor.insert_at_cursor(&mut self.ime_machine, " $");
-            } else {
-                self.editor.insert_at_cursor(&mut self.ime_machine, "$");
-            }
-        }
-        self.is_input_focused = true;
-        self.sync_autocomplete();
-    }
 
     pub fn set_hermes_slash_enabled(&mut self, enabled: bool) {
         if self.is_compose_isolated && enabled {
@@ -1180,14 +1157,6 @@ impl CanonicalComposer {
         total_lines.max(from_measured).max(1)
     }
 
-    /// Returns `true` when the OpenBot composer editor content exceeds the `136px` vertical scroll cap.
-    pub fn is_openbot_editor_scrollable(&self) -> bool {
-        let font_px = self.palette.scaled_px(self.palette.font_size_px as f32).max(12.0);
-        let line_h = (font_px * 1.46).round().max(22.0);
-        let est_h = (self.estimate_wrapped_visual_lines() as f32) * line_h;
-        est_h > OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX
-            || self.measured_editor_height.get() > OPENBOT_COMPOSER_EDITOR_MAX_HEIGHT_PX
-    }
 
     fn now_ms() -> u64 {
         std::time::SystemTime::now()
@@ -1455,44 +1424,10 @@ impl CanonicalComposer {
         self.prompt_queue.drain_mutations()
     }
 
-    pub fn on_queue_mutation_succeeded(&mut self, attempt: Attempt) {
-        let _ = self.prompt_queue.on_mutation_succeeded(attempt);
-        self.apply_queue_editor_side_effects();
-    }
 
-    pub fn on_queue_mutation_failed(
-        &mut self,
-        attempt: Attempt,
-        network_ambiguous: bool,
-        now_ms: u64,
-        error: impl Into<String>,
-    ) {
-        let _ = self
-            .prompt_queue
-            .on_mutation_failed(attempt, network_ambiguous, now_ms, error);
-        self.apply_queue_editor_side_effects();
-    }
 
-    pub fn on_queue_synced(
-        &mut self,
-        server_ids: Vec<String>,
-        delivered_ids: Vec<String>,
-        now_ms: u64,
-    ) {
-        let _ = self
-            .prompt_queue
-            .on_synced(server_ids, delivered_ids, now_ms);
-        self.apply_queue_editor_side_effects();
-    }
 
-    pub fn tick_prompt_queue(&mut self, now_ms: u64) {
-        let _ = self.prompt_queue.tick(now_ms);
-        self.apply_queue_editor_side_effects();
-    }
 
-    pub fn take_queue_unrevert_request(&mut self) -> bool {
-        self.prompt_queue.take_unrevert_request()
-    }
 
     pub fn handle_queue_bar_action(&mut self, action: QueueBarAction, now_ms: u64) {
         let draft_stash = if !self.prompt_queue.is_editing() && !self.text().is_empty() {
@@ -1653,13 +1588,6 @@ impl CanonicalComposer {
         }
     }
 
-    /// Advances write-behind coalescing (250ms window) for the [`DraftJournal`].
-    pub fn tick_draft_journal(&mut self, now_ms: u64) -> Result<bool, DraftJournalError> {
-        match self.draft_journal.as_mut() {
-            Some(journal) => journal.tick_flush(now_ms),
-            None => Ok(false),
-        }
-    }
 
     /// Synchronously flushes dirty drafts to disk (`.tmp -> sync_all -> rename -> 0600`)
     /// on Hide / Close / Quit / SessionEnd / Explicit lifecycle transitions.

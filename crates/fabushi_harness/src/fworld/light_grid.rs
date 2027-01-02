@@ -141,10 +141,6 @@ impl SpatialLightGrid {
         self.cell_size
     }
 
-    #[inline]
-    pub fn cell_count(&self) -> usize {
-        self.cells.len()
-    }
 
     /// Returns the 4 nearest / highest-influence lights around `pos` with zero heap allocations.
     pub fn query_nearest_4(&self, pos: [f32; 3]) -> [FWorldLight; 4] {

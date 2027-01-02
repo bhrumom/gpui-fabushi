@@ -30,27 +30,9 @@ impl CallsGroupSubtitle {
         }
     }
 
-    pub fn push_caption(&mut self, speaker_id: u64, speaker_name: &str, text: &str, duration_ms: u64) {
-        if !self.is_enabled {
-            return;
-        }
-        if self.active_captions.len() >= self.max_captions {
-            self.active_captions.remove(0);
-        }
-        self.active_captions.push(SubtitleSegment {
-            speaker_id,
-            speaker_name: speaker_name.to_string(),
-            text: text.to_string(),
-            timestamp_ms: chrono::Utc::now().timestamp_millis(),
-            duration_ms,
-        });
-    }
 
     pub fn purge_expired(&mut self, now_ms: i64) {
         self.active_captions.retain(|c| now_ms - c.timestamp_ms < c.duration_ms as i64);
     }
 
-    pub fn current_display_text(&self) -> Option<String> {
-        self.active_captions.last().map(|c| format!("{}: {}", c.speaker_name, c.text))
-    }
 }

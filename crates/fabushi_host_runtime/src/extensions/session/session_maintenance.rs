@@ -513,6 +513,3 @@ fn hex(value: &[u8]) -> String {
     value.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-pub fn legacy_member_path(root: &Path, agent_id: &str) -> PathBuf {
-    root.join(agent_id).join(default_legacy_member_dirname())
-}

@@ -111,6 +111,30 @@ class TestVerifyLedgerClosure(unittest.TestCase):
             viols = vlc.validate_capability_coverage(tmp, {"shards": [{"subsystem": "main"}]})
             self.assertTrue(any("unreachable from runtime" in v for v in viols))
 
+    def test_inherited_ledger_paths_resolve_to_migrated_crates(self):
+        self.assertEqual(
+            vlc.resolve_inherited_ledger_path("inherited/mahayana-messaging/src/wallet.rs"),
+            "crates/fabushi_messaging_core/src/wallet.rs",
+        )
+        self.assertEqual(
+            vlc.resolve_inherited_ledger_path("inherited/mahayana-messaging/src/payment.rs"),
+            "crates/fabushi_messaging_core/src/payment.rs",
+        )
+        self.assertEqual(
+            vlc.resolve_inherited_ledger_path("source/host/src/device_pairing_tokens.rs"),
+            "crates/fabushi_host_runtime/src/device_pairing_tokens.rs",
+        )
+        self.assertEqual(
+            vlc.resolve_inherited_ledger_path("inherited/node-agent-coordinator/src/tdrp/polls.rs"),
+            "crates/fabushi_node_coordinator/src/tdrp/polls_todo.rs",
+        )
+        self.assertTrue(
+            os.path.isfile(os.path.join(REPO_ROOT, "crates/fabushi_messaging_core/src/wallet.rs"))
+        )
+        self.assertTrue(
+            os.path.isfile(os.path.join(REPO_ROOT, "crates/fabushi_messaging_core/src/payment.rs"))
+        )
+
     def test_live_repository_capability_coverage_validates_cleanly(self):
         with open(os.path.join(REPO_ROOT, "docs/specs/ledger/index.json"), "r", encoding="utf-8") as f:
             master_index = json.load(f)

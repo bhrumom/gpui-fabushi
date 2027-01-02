@@ -18,27 +18,11 @@ pub struct CallsGroupItem {
 }
 
 impl CallsGroupItem {
-    pub fn from_participant(state: &ParticipantState, has_video: bool, is_screen_share: bool) -> Self {
-        Self {
-            participant_id: state.id,
-            name: state.name.clone(),
-            has_video,
-            is_screen_share,
-            is_pinned: false,
-            mute_state: state.mute_state,
-            volume: state.volume,
-            audio_energy: state.audio_level,
-        }
-    }
 
     pub fn set_pinned(&mut self, pinned: bool) {
         self.is_pinned = pinned;
     }
 
-    pub fn update_audio(&mut self, energy: f32, mute: MuteState) {
-        self.audio_energy = energy;
-        self.mute_state = mute;
-    }
 
     pub fn display_title(&self) -> String {
         if self.is_screen_share {

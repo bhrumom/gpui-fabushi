@@ -311,10 +311,6 @@ pub fn engine_root_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("browser-engine")
 }
 
-/// Folder for the expected `<cef>.<rev>` engine install under `data_dir`.
-pub fn expected_engine_dir(data_dir: &Path) -> PathBuf {
-    engine_root_dir(data_dir).join(expected_engine_version())
-}
 
 /// Folder for the expected `<cef>.<rev>` engine install directly under `engine_root`.
 pub fn expected_engine_dir_in_root(engine_root: &Path) -> PathBuf {
@@ -617,10 +613,6 @@ pub fn uninstall_all_engines(engine_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes stale older engine versions under `<data_dir>/browser-engine/`.
-pub fn gc_old_engine_versions(data_dir: &Path) {
-    gc_old_engine_versions_in_root(&engine_root_dir(data_dir));
-}
 
 /// Removes stale older engine versions and abandoned `.old-`/`.stage-` folders under `engine_root`.
 pub fn gc_old_engine_versions_in_root(engine_root: &Path) {

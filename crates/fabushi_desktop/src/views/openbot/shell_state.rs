@@ -9,7 +9,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub const PAGE_RAIL_WIDTH_PX: f32 = 52.0;
-pub const AGENT_SETTINGS_MIN_PX: f32 = 360.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -103,8 +102,6 @@ pub const PAGE_RAIL_DEFAULT_PINNED_PAGES: [OpenBotPage; 4] = [
     OpenBotPage::Crm,
 ];
 
-/// Exact 3 hideable bottom `PageRail` items (`PageRail.tsx:L465`).
-pub const PAGE_RAIL_HIDEABLE_ITEMS: [&str; 3] = ["credits", "marketplace", "help"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -438,77 +435,16 @@ impl PageRailState {
         }
     }
 
-    pub fn set_pinned_pages(&mut self, pages: Vec<OpenBotPage>) {
-        let mut unique = Vec::new();
-        for page in pages {
-            if page.is_pinnable() && !unique.contains(&page) {
-                unique.push(page);
-            }
-        }
-        self.pinned_pages = unique;
-    }
 
-    pub fn unpinned_pinnable_pages(&self) -> Vec<OpenBotPage> {
-        PAGE_RAIL_PINNABLE_PAGES
-            .into_iter()
-            .filter(|page| !self.pinned_pages.contains(page))
-            .collect()
-    }
 
     pub fn is_hidden(&self, item: PageRailHideableItem) -> bool {
         self.hidden_items.contains(&item)
     }
 
-    pub fn hide_item(&mut self, item: PageRailHideableItem) {
-        if !self.hidden_items.contains(&item) {
-            self.hidden_items.push(item);
-        }
-    }
 
-    pub fn show_item(&mut self, item: PageRailHideableItem) {
-        self.hidden_items.retain(|existing| *existing != item);
-    }
 
-    pub fn set_hidden_items(&mut self, items: Vec<PageRailHideableItem>) {
-        let mut unique = Vec::new();
-        for item in items {
-            if !unique.contains(&item) {
-                unique.push(item);
-            }
-        }
-        self.hidden_items = unique;
-    }
 
-    pub fn hover_workflows(&mut self) {
-        self.preloaded_workflows = true;
-    }
 
-    /// Splits provider `UsageRings` into directly visible rings and overflow rings based on vertical budget.
-    pub fn partition_usage_rings<'a>(
-        &self,
-        rings: &'a [UsageRingMetric],
-        available_height_px: f32,
-    ) -> (&'a [UsageRingMetric], &'a [UsageRingMetric]) {
-        let base_sz =
-            if self.usage_ring_spec.size_px.is_finite() && self.usage_ring_spec.size_px > 0.0 {
-                self.usage_ring_spec.size_px
-            } else {
-                28.0
-            };
-        let slot_h = base_sz + 6.0;
-        let safe_avail = if available_height_px.is_finite() {
-            available_height_px.max(slot_h)
-        } else {
-            slot_h
-        };
-        let max_slots = ((safe_avail / slot_h).floor() as usize).max(1);
-        if rings.len() <= max_slots {
-            (rings, &[])
-        } else {
-            let visible_count = max_slots.saturating_sub(1).max(1).min(rings.len());
-            rings.split_at(visible_count)
-        }
-    }
 }
 
 /// Live connection state of a local or remote OpenBot server.
@@ -586,13 +522,6 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Resul
     write_res
 }
 
-/// Loads a JSON preference file, silently falling back to `T::default()` if missing or corrupt.
-pub fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
-    let Ok(bytes) = fs::read(path) else {
-        return T::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
-}
 
 #[derive(Debug, Clone)]
 pub struct OpenBotShellState {

@@ -72,13 +72,7 @@ impl HostDelegateError {
         Self::new(RPC_ERR_AUTH_CANCELLED, "AUTH_CANCELLED", message)
     }
 
-    pub fn scope_denied(message: impl Into<String>) -> Self {
-        Self::new(RPC_ERR_SCOPE_DENIED, "SCOPE_DENIED", message)
-    }
 
-    pub fn payment_cancelled(message: impl Into<String>) -> Self {
-        Self::new(RPC_ERR_PAYMENT_CANCELLED, "PAYMENT_CANCELLED", message)
-    }
 
     pub fn payment_failed(message: impl Into<String>) -> Self {
         Self::new(RPC_ERR_PAYMENT_FAILED, "PAYMENT_FAILED", message)
@@ -104,9 +98,6 @@ impl HostDelegateError {
         Self::new(RPC_ERR_INVALID_PARAMS, "INVALID_PARAMS", message)
     }
 
-    pub fn offline_unavailable(message: impl Into<String>) -> Self {
-        Self::new(RPC_ERR_OFFLINE_UNAVAILABLE, "OFFLINE_UNAVAILABLE", message)
-    }
 
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(RPC_ERR_INTERNAL_ERROR, "INTERNAL_ERROR", message)

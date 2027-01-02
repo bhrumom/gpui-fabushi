@@ -111,6 +111,64 @@ impl ServerDatabase {
             .with_reader(|conn| Self::query_reactions_conn(conn, chat_id, message_id, viewer))
     }
 
+    /// One query for a history page instead of one reaction lookup per message.
+    pub fn list_message_reactions_for_page(
+        &self,
+        chat_id: ChatId,
+        message_ids: &[MsgId],
+        viewer: UserId,
+    ) -> Result<std::collections::HashMap<i64, Vec<ReactionDetailDto>>> {
+        let mut out = std::collections::HashMap::new();
+        if message_ids.is_empty() {
+            return Ok(out);
+        }
+        self.pool.with_reader(|conn| {
+            let placeholders = (2..=message_ids.len() + 1)
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT message_id, emoji, user_id FROM message_reactions
+                 WHERE chat_id = ?1 AND message_id IN ({placeholders})
+                 ORDER BY message_id ASC, created_at_ms ASC"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
+            let mut params_vec: Vec<i64> = Vec::with_capacity(message_ids.len() + 1);
+            params_vec.push(chat_id.0);
+            params_vec.extend(message_ids.iter().map(|m| m.0));
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params_vec.iter().copied()), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? as u64,
+                    ))
+                })
+                .map_err(|e| TelegramError::Database(e.to_string()))?;
+            for row in rows {
+                let (mid, em, uid) = row.map_err(|e| TelegramError::Database(e.to_string()))?;
+                let by_emoji = out.entry(mid).or_insert_with(Vec::new);
+                if let Some(entry) = by_emoji.iter_mut().find(|d| d.emoji == em) {
+                    entry.count += 1;
+                    entry.user_ids.push(uid);
+                    if uid == viewer.0 {
+                        entry.chosen = true;
+                    }
+                } else {
+                    by_emoji.push(ReactionDetailDto {
+                        emoji: em,
+                        count: 1,
+                        chosen: uid == viewer.0,
+                        user_ids: vec![uid],
+                    });
+                }
+            }
+            Ok(out)
+        })
+    }
+
     fn query_reactions_tx(
         tx: &Transaction<'_>,
         chat_id: ChatId,

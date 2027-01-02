@@ -48,9 +48,6 @@ pub enum GatewayRole {
 }
 
 impl GatewayRole {
-    pub fn is_operator(&self) -> bool {
-        matches!(self, Self::Operator)
-    }
 
     pub fn is_node(&self) -> bool {
         matches!(self, Self::Node)
@@ -401,66 +398,6 @@ impl Write for GatewayStream {
     }
 }
 
-pub fn start_gateway_server(deps: GatewayServerDeps) -> io::Result<GatewayServer> {
-    let tls_config = deps
-        .config
-        .tls
-        .as_ref()
-        .map(build_tls_server_config)
-        .transpose()?;
-    let port = deps.config.port.unwrap_or(0);
-    let listener = TcpListener::bind((deps.config.host.as_str(), port))?;
-    listener.set_nonblocking(true)?;
-    let local = listener.local_addr()?;
-    let wake_addr = match local.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::from(([127, 0, 0, 1], local.port())),
-        IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], local.port())),
-        _ => local,
-    };
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread_stop = Arc::clone(&stop);
-    let deps = Arc::new(deps);
-    let thread_deps = Arc::clone(&deps);
-    let thread = thread::spawn(move || {
-        while !thread_stop.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    // The listener is nonblocking so the accept loop can observe shutdown.
-                    // On BSD/macOS accepted descriptors may retain nonblocking behavior, while
-                    // rustls' StreamOwned performs a blocking handshake over Read/Write.
-                    // Normalize every accepted socket before handing it to either HTTP or TLS.
-                    if stream.set_nonblocking(false).is_err() {
-                        continue;
-                    }
-                    let connection_deps = Arc::clone(&thread_deps);
-                    let connection_stop = Arc::clone(&thread_stop);
-                    let connection_tls = tls_config.clone();
-                    thread::spawn(move || {
-                        let stream = match connection_tls {
-                            Some(config) => match ServerConnection::new(config) {
-                                Ok(connection) => GatewayStream::Tls(StreamOwned::new(connection, stream)),
-                                Err(_) => return,
-                            },
-                            None => GatewayStream::Plain(stream),
-                        };
-                        let _ = handle_connection(stream, &connection_deps, &connection_stop);
-                    });
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) if thread_stop.load(Ordering::Acquire) => break,
-                Err(_) => thread::sleep(Duration::from_millis(10)),
-            }
-        }
-    });
-    Ok(GatewayServer {
-        port: local.port(),
-        stop,
-        wake_addr,
-        thread: Some(thread),
-    })
-}
 
 #[derive(Debug)]
 pub(crate) struct HttpRequest {

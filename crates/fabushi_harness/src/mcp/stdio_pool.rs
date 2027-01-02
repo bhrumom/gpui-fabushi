@@ -364,34 +364,7 @@ impl StdioMcpPool {
             .unwrap_or_default()
     }
 
-    /// Reaps any dead or idle stdio MCP child processes past `idle_ttl` immediately.
-    pub async fn reap_idle_now(&self) -> usize {
-        let (reaped, _) = Self::reap_idle_inner(&self.state, self.idle_ttl).await;
-        if reaped > 0 {
-            self.reaper_notify.notify_one();
-        }
-        reaped
-    }
 
-    /// Shuts down and reaps the process mapped to `logical_id` if no other logical ID shares it.
-    pub async fn shutdown_server(&self, logical_id: &str) {
-        let to_kill = {
-            let mut guard = self.state.lock().await;
-            let Some(fp) = guard.logical_to_fp.remove(logical_id) else {
-                return;
-            };
-            let still_referenced = guard.logical_to_fp.values().any(|other| other == &fp);
-            if still_referenced {
-                None
-            } else {
-                guard.by_fingerprint.remove(&fp).map(|e| e.process)
-            }
-        };
-        if let Some(proc_handle) = to_kill {
-            proc_handle.terminate().await;
-            self.reaper_notify.notify_one();
-        }
-    }
 
     /// Shuts down all pooled stdio MCP child processes cleanly.
     pub async fn shutdown_all(&self) {

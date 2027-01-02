@@ -167,10 +167,6 @@ impl ChunkedUploadSession {
         Ok(())
     }
 
-    /// Legacy alias for mark_part_received.
-    pub fn mark_chunk_received(&mut self, chunk_index: u32) -> Result<()> {
-        self.mark_part_received(chunk_index)
-    }
 
     /// Checks if a specific part has been successfully received.
     pub fn is_part_received(&self, part_index: u32) -> bool {
@@ -181,10 +177,6 @@ impl ChunkedUploadSession {
         }
     }
 
-    /// Legacy alias for is_part_received.
-    pub fn is_chunk_received(&self, chunk_index: u32) -> bool {
-        self.is_part_received(chunk_index)
-    }
 
     /// Returns a list of all missing part indices that must be requested/re-sent.
     pub fn missing_parts(&self) -> Vec<u32> {
@@ -197,10 +189,6 @@ impl ChunkedUploadSession {
         missing
     }
 
-    /// Legacy alias for missing_parts.
-    pub fn missing_chunks(&self) -> Vec<u32> {
-        self.missing_parts()
-    }
 
     /// Returns whether all parts have been received.
     pub fn is_complete(&self) -> bool {

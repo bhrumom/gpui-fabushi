@@ -215,15 +215,6 @@ impl ProductionTranscriptRuntime {
         &self.session_runtime
     }
 
-    pub fn bind_shared_group_remote_executor(
-        &self,
-        executor: Option<GroupMemberTurnExecutor>,
-    ) {
-        *self
-            .shared_group_remote_executor
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = executor;
-    }
 
     pub fn shared_group_remote_executor(&self) -> Option<GroupMemberTurnExecutor> {
         self.shared_group_remote_executor
@@ -232,15 +223,6 @@ impl ProductionTranscriptRuntime {
             .clone()
     }
 
-    pub fn bind_shared_group_room_entry_publisher(
-        &self,
-        publisher: Option<SharedGroupRoomEntryPublisher>,
-    ) {
-        *self
-            .shared_group_room_entry_publisher
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = publisher;
-    }
 
     pub fn publish_shared_group_room_entry(
         &self,
@@ -287,17 +269,6 @@ impl ProductionTranscriptRuntime {
         Ok(entries)
     }
 
-    pub fn retire_idle_live_session(
-        &self,
-        sessions: &Arc<ProductionSessionWorkers>,
-        agent_id: &str,
-    ) -> Result<bool, String> {
-        if self.lock_state().lifecycle.is_running(agent_id) {
-            return Ok(false);
-        }
-        self.session_runtime
-            .retire_inactive_session(sessions, agent_id)
-    }
 
     pub fn pending_wake_store(&self) -> Option<&SandPendingWakeStore> {
         self.pending_wake_store.as_ref()
@@ -403,21 +374,6 @@ impl ProductionTranscriptRuntime {
             .quiesce_for_upgrade(running.len())
     }
 
-    pub fn upgrade_resume_agent_ids(&self) -> Vec<String> {
-        let mut agent_ids = self
-            .upgrade_resume_store
-            .as_ref()
-            .map(|store| {
-                store
-                    .list_pending()
-                    .into_iter()
-                    .map(|marker| marker.agent_id)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        agent_ids.sort();
-        agent_ids
-    }
 
     pub fn is_quiescing_for_upgrade(&self) -> bool {
         self.upgrade_recreate_resume.is_quiescing_for_upgrade()
@@ -514,27 +470,6 @@ impl ProductionTranscriptRuntime {
         })
     }
 
-    /// Admit a non-Cursor Coordinator-routed prompt into the authoritative
-    /// Host/Session send pipeline without pretending provider execution happened
-    /// on the Host lane. The Coordinator starts the independent Runner only
-    /// after this durable admission returns.
-    pub fn accept_routed_send<Persist, Persisted>(
-        &self,
-        args: &Value,
-        persist_accepted: Persist,
-    ) -> Result<RoutedSendAcceptance, ProductionSendError>
-    where
-        Persist: Fn(&Value) -> Result<Persisted, ProductionSendError>,
-        Persisted: Into<PersistedSendContext>,
-    {
-        self.accept_routed_send_with_queue_observers(
-            args,
-            persist_accepted,
-            |_| false,
-            |_| {},
-            |_| {},
-        )
-    }
 
     pub fn accept_routed_send_with_queue_observers<
         Persist,
@@ -840,91 +775,10 @@ impl ProductionTranscriptRuntime {
         }
     }
 
-    pub fn require_routed_turn_lease(
-        &self,
-        agent_id: &str,
-        stream_id: &str,
-    ) -> Result<(), ProductionSendError> {
-        let state = self.lock_state();
-        match state.routed_turn_leases.get(stream_id) {
-            Some(lease) if lease.agent_id == agent_id => Ok(()),
-            Some(_) => Err(ProductionSendError::Conflict(format!(
-                "routed stream lease agent mismatch: {stream_id}"
-            ))),
-            None => Err(ProductionSendError::Rejected(format!(
-                "routed provider stream has no admitted Host turn lease: {stream_id}"
-            ))),
-        }
-    }
 
-    pub fn settle_routed_turn(
-        &self,
-        agent_id: &str,
-        stream_id: &str,
-        now_ms: u64,
-    ) -> Result<Option<RoutedTurnSettlement>, ProductionSendError> {
-        let mut state = self.lock_state();
-        let Some(lease) = state.routed_turn_leases.remove(stream_id) else {
-            return Ok(None);
-        };
-        if lease.agent_id != agent_id {
-            state
-                .routed_turn_leases
-                .insert(stream_id.to_string(), lease);
-            return Err(ProductionSendError::Conflict(format!(
-                "routed stream lease agent mismatch: {stream_id}"
-            )));
-        }
-        let (settlement, next) = state
-            .turn_dispatch
-            .settle_and_start_next(&lease.ticket, lease.generation, now_ms);
-        let watchdog = match settlement {
-            RunSettlement::ZombieSettled { watchdog, .. } => Some(watchdog),
-            RunSettlement::ActiveSettled { .. } | RunSettlement::Unknown => None,
-        };
-        let _ = state.lifecycle.end_session_run_with_kind(
-            agent_id,
-            now_ms,
-            lease.is_group_member_turn,
-        );
-        drop(state);
-        self.emit_agent_run_lifecycle("ended", stream_id);
-        self.turn_ready.notify_all();
-        Ok(Some(RoutedTurnSettlement { watchdog, next }))
-    }
 
-    pub fn has_routed_turn_lease(&self, agent_id: &str, stream_id: &str) -> bool {
-        self.lock_state()
-            .routed_turn_leases
-            .get(stream_id)
-            .is_some_and(|lease| lease.agent_id == agent_id)
-    }
 
-    pub fn routed_human_handoff_conversation_id(
-        &self,
-        agent_id: &str,
-        stream_id: &str,
-    ) -> Option<String> {
-        self.lock_state()
-            .routed_turn_leases
-            .get(stream_id)
-            .filter(|lease| lease.agent_id == agent_id)
-            .and_then(|lease| lease.human_handoff_conversation_id.clone())
-    }
 
-    pub fn execute_send<Dispatch, Persist, Persisted>(
-        &self,
-        args: &Value,
-        dispatch: Dispatch,
-        persist_accepted: Persist,
-    ) -> Result<Value, ProductionSendError>
-    where
-        Dispatch: FnOnce() -> Result<Value, ProductionSendError>,
-        Persist: Fn(&Value) -> Result<Persisted, ProductionSendError>,
-        Persisted: Into<PersistedSendContext>,
-    {
-        self.execute_send_with_watchdog(args, dispatch, persist_accepted, |_| false)
-    }
 
     pub fn execute_send_with_watchdog<Dispatch, Persist, Persisted, Watchdog>(
         &self,
@@ -1317,17 +1171,6 @@ impl ProductionTranscriptRuntime {
             .end_provider_run_with_kind(agent_id, is_group_member_turn);
     }
 
-    pub fn track_runner_activity_update(
-        &self,
-        agent_id: &str,
-        update: &ActivityUpdate,
-        now_ms: u64,
-    ) {
-        let mut state = self.lock_state();
-        state.lifecycle.track_activity_from_update(agent_id, update, now_ms);
-        state.lifecycle.track_composing_from_update(agent_id, update);
-        state.lifecycle.track_retrying_from_update(agent_id, update);
-    }
 
     pub fn set_active_remote_member(
         &self,
@@ -1384,106 +1227,8 @@ impl ProductionTranscriptRuntime {
         Ok(entry)
     }
 
-    /// Append a generated send for an explicitly unbound compatibility
-    /// producer. The generic session owner still applies its deletion and
-    /// archive fence; no session identity is invented for the entry.
-    pub fn append_generated_send_message_entry_compatibility(
-        &self,
-        sessions: &ProductionSessionWorkers,
-        agent_id: &str,
-        message: &Value,
-        timestamp_ms: u64,
-        reply_thread_target: Option<&str>,
-        is_fork: bool,
-    ) -> Result<Value, String> {
-        let entries = sessions.read_agent_transcript_entries(agent_id)?;
-        let entry = self
-            .lock_state()
-            .pipeline
-            .prepare_generated_send_message_entry(
-                agent_id,
-                &entries,
-                message,
-                reply_thread_target,
-                is_fork,
-                timestamp_ms,
-            );
-        entry
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "generated send pipeline did not produce an entry id".to_string())?;
-        sessions.append_agent_transcript_entries(
-            agent_id,
-            std::slice::from_ref(&entry),
-        )?;
-        Ok(entry)
-    }
 
-    /// Append a generated send and release its durable media fence in the same
-    /// session-owner transaction.
-    pub fn append_generated_send_message_entry_with_media_custody(
-        &self,
-        sessions: &ProductionSessionWorkers,
-        agent_id: &str,
-        session_key: &str,
-        message: &Value,
-        timestamp_ms: u64,
-        reply_thread_target: Option<&str>,
-        is_fork: bool,
-        expected_lifecycle_revision: &str,
-        media_work_id: &str,
-    ) -> Result<Value, String> {
-        let entries = sessions.read_agent_transcript_entries(agent_id)?;
-        let mut entry = self
-            .lock_state()
-            .pipeline
-            .prepare_generated_send_message_entry(
-                agent_id,
-                &entries,
-                message,
-                reply_thread_target,
-                is_fork,
-                timestamp_ms,
-            );
-        entry
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "generated send pipeline did not produce an entry id".to_string())?;
-        entry["sessionKey"] = Value::String(session_key.trim().to_string());
-        sessions.append_agent_transcript_entries_and_release_media(
-            agent_id,
-            session_key,
-            std::slice::from_ref(&entry),
-            expected_lifecycle_revision,
-            media_work_id,
-        )?;
-        Ok(entry)
-    }
 
-    pub fn append_generated_send_message(
-        &self,
-        sessions: &ProductionSessionWorkers,
-        agent_id: &str,
-        session_key: &str,
-        message: &Value,
-        timestamp_ms: u64,
-        reply_thread_target: Option<&str>,
-        is_fork: bool,
-    ) -> Result<String, String> {
-        self.append_generated_send_message_entry(
-            sessions,
-            agent_id,
-            session_key,
-            message,
-            timestamp_ms,
-            reply_thread_target,
-            is_fork,
-        )?
-        .get("id")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| "generated send pipeline did not produce an entry id".to_string())
-    }
 
     pub fn resolve_box_request_tracking(&self, request_id: &str) -> bool {
         self.lock_state()
@@ -1579,9 +1324,6 @@ impl ProductionTranscriptRuntime {
         }
     }
 
-    pub fn roster_process_epoch(&self) -> &str {
-        self.replica_writer.process_epoch()
-    }
 
     pub fn next_replica_stamp(
         &self,
@@ -1598,20 +1340,8 @@ impl ProductionTranscriptRuntime {
         self.lock_state().pipeline.next_turn_epoch(agent_id)
     }
 
-    pub fn in_flight_run_count(&self, agent_id: &str) -> u64 {
-        self.lock_state().lifecycle.in_flight_count(agent_id)
-    }
 
-    pub fn queued_turn_count(&self, agent_id: &str) -> usize {
-        self.lock_state()
-            .turn_dispatch
-            .queued_task_ids(agent_id)
-            .len()
-    }
 
-    pub fn active_turn_lane(&self, agent_id: &str) -> Option<RunLane> {
-        self.lock_state().turn_dispatch.active_lane(agent_id)
-    }
 
     pub fn active_turn_source(&self, agent_id: &str) -> Option<String> {
         self.lock_state()
@@ -1620,9 +1350,6 @@ impl ProductionTranscriptRuntime {
             .map(ToOwned::to_owned)
     }
 
-    pub fn is_turn_dispatch_idle(&self, agent_id: &str) -> bool {
-        self.lock_state().turn_dispatch.is_idle(agent_id)
-    }
 
     pub fn is_agent_running(&self, agent_id: &str) -> bool {
         self.lock_state().lifecycle.is_running(agent_id)

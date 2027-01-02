@@ -363,22 +363,6 @@ impl SettingsService {
         )
     }
 
-    pub fn set_mcp_custom_instructions_by_server_id(
-        &self,
-        value: BTreeMap<String, String>,
-    ) -> Result<bool, String> {
-        let normalized = value
-            .into_iter()
-            .filter(|(id, _)| is_server_id(id))
-            .map(|(id, value)| {
-                (id, Value::String(clamp_mcp_custom_instruction(&value)))
-            })
-            .collect::<Map<String, Value>>();
-        self.set_json_field(
-            "mcpCustomInstructionsByServerId",
-            Some(Value::Object(normalized)),
-        )
-    }
 
     pub fn get_mcp_disabled_tools_by_server_id(
         &self,
@@ -386,28 +370,6 @@ impl SettingsService {
         normalize_disabled_tools(self.load().get("mcpDisabledToolsByServerId"))
     }
 
-    pub fn set_mcp_disabled_tools_by_server_id(
-        &self,
-        value: BTreeMap<String, Vec<String>>,
-    ) -> Result<bool, String> {
-        let mut normalized = Map::new();
-        for (id, tools) in value {
-            if !is_server_id(&id) {
-                continue;
-            }
-            let tools = dedupe_non_empty(tools);
-            if !tools.is_empty() {
-                normalized.insert(
-                    id,
-                    Value::Array(tools.into_iter().map(Value::String).collect()),
-                );
-            }
-        }
-        self.set_json_field(
-            "mcpDisabledToolsByServerId",
-            Some(Value::Object(normalized)),
-        )
-    }
 
     pub fn get_mcp_custom_instructions_account_scope(&self) -> Option<String> {
         self.load()
@@ -417,24 +379,6 @@ impl SettingsService {
             .map(str::to_string)
     }
 
-    pub fn scope_to_account(&self, account_scope: &str) -> Result<bool, String> {
-        let account_scope = account_scope.trim();
-        if account_scope.is_empty() {
-            return self.clear_account_scope();
-        }
-        let mut settings = self.load();
-        if settings
-            .get("mcpCustomInstructionsAccountScope")
-            .and_then(Value::as_str)
-            == Some(account_scope)
-        {
-            return Ok(false);
-        }
-        apply_account_scope(&mut settings, account_scope);
-        self.persist(&settings).map_err(|error| error.to_string())?;
-        self.notify_changes(vec!["mcpCustomInstructionsAccountScope".into()]);
-        Ok(true)
-    }
 
     pub fn clear_account_scope(&self) -> Result<bool, String> {
         let mut settings = self.load();
@@ -449,116 +393,8 @@ impl SettingsService {
         Ok(true)
     }
 
-    pub fn get_raw_mcp_custom_instruction(&self, name: &str) -> Option<String> {
-        self.get_mcp_custom_instructions().get(name).cloned()
-    }
 
-    pub fn get_raw_mcp_custom_instruction_by_server_id(
-        &self,
-        id: &str,
-    ) -> Option<String> {
-        self.get_mcp_custom_instructions_by_server_id()
-            .get(id)
-            .cloned()
-    }
 
-    pub fn migrate_mcp_custom_instruction_to_server_id(
-        &self,
-        server_id: &str,
-        display_name: &str,
-    ) -> Result<bool, String> {
-        if !is_server_id(server_id) {
-            return Ok(false);
-        }
-        let mut settings = self.load();
-        let mut by_id =
-            normalize_server_instructions(settings.get("mcpCustomInstructionsByServerId"));
-        if by_id.contains_key(server_id) {
-            return Ok(false);
-        }
-        let legacy = normalize_legacy_instructions(settings.get("mcpCustomInstructions"));
-        let Some(value) = legacy.get(display_name).cloned() else {
-            return Ok(false);
-        };
-        by_id.insert(server_id.into(), value);
-        settings.insert(
-            "mcpCustomInstructionsByServerId".into(),
-            string_map_value(by_id),
-        );
-        self.persist(&settings).map_err(|error| error.to_string())?;
-        self.notify_changes(vec!["mcpCustomInstructionsByServerId".into()]);
-        Ok(true)
-    }
 
-    pub fn set_mcp_custom_instruction_by_server_id(
-        &self,
-        server_id: &str,
-        display_name: &str,
-        value: &str,
-        mirror_legacy_name: bool,
-    ) -> Result<bool, String> {
-        if !is_server_id(server_id) {
-            return Ok(false);
-        }
-        let value = clamp_mcp_custom_instruction(value);
-        let mut settings = self.load();
-        let mut by_id =
-            normalize_server_instructions(settings.get("mcpCustomInstructionsByServerId"));
-        let mut legacy =
-            normalize_legacy_instructions(settings.get("mcpCustomInstructions"));
-        by_id.insert(server_id.into(), value.clone());
-        if mirror_legacy_name {
-            if value.trim().is_empty()
-                && default_mcp_custom_instruction(display_name).is_empty()
-            {
-                legacy.remove(display_name);
-            } else {
-                legacy.insert(display_name.into(), value);
-            }
-        } else {
-            legacy.remove(display_name);
-        }
-        settings.insert(
-            "mcpCustomInstructionsByServerId".into(),
-            string_map_value(by_id),
-        );
-        settings.insert("mcpCustomInstructions".into(), string_map_value(legacy));
-        self.persist(&settings).map_err(|error| error.to_string())?;
-        self.notify_changes(vec![
-            "mcpCustomInstructionsByServerId".into(),
-            "mcpCustomInstructions".into(),
-        ]);
-        Ok(true)
-    }
 
-    pub fn delete_mcp_custom_instruction_by_server_id(
-        &self,
-        server_id: &str,
-        display_name: &str,
-        delete_legacy_name: bool,
-    ) -> Result<bool, String> {
-        let mut settings = self.load();
-        let mut by_id =
-            normalize_server_instructions(settings.get("mcpCustomInstructionsByServerId"));
-        let mut legacy =
-            normalize_legacy_instructions(settings.get("mcpCustomInstructions"));
-        let mut changed = by_id.remove(server_id).is_some();
-        if delete_legacy_name {
-            changed |= legacy.remove(display_name).is_some();
-        }
-        if !changed {
-            return Ok(false);
-        }
-        settings.insert(
-            "mcpCustomInstructionsByServerId".into(),
-            string_map_value(by_id),
-        );
-        settings.insert("mcpCustomInstructions".into(), string_map_value(legacy));
-        self.persist(&settings).map_err(|error| error.to_string())?;
-        self.notify_changes(vec![
-            "mcpCustomInstructionsByServerId".into(),
-            "mcpCustomInstructions".into(),
-        ]);
-        Ok(true)
-    }
 }

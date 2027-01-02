@@ -10,12 +10,3 @@ impl SandGatewayCommandError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum GatewayError {
-    #[error("gateway is unreachable: {0}")]
-    Unreachable(String),
-    #[error("{0}")]
-    Command(#[from] SandGatewayCommandError),
-    #[error("gateway protocol error: {0}")]
-    Protocol(String),
-}

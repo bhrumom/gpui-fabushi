@@ -200,16 +200,6 @@ impl PtsEngine {
         crate::sync::diff::SyncDifferenceService::new(self.db.clone()).get_difference(req)
     }
 
-    /// Legacy catch-up query wrapper.
-    pub fn get_difference_legacy(
-        &self,
-        chat_id: ChatId,
-        from_pts: u64,
-        limit: u32,
-    ) -> Result<SyncGetDifferenceResponse> {
-        let req = SyncGetDifferenceRequest::new(chat_id, from_pts, limit);
-        self.get_difference(&req)
-    }
 
     /// Manually prunes old journal entries preserving at least `keep_limit` latest updates.
     pub fn prune_journal(

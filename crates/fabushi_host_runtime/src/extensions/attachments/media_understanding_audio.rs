@@ -79,16 +79,6 @@ impl Default for AudioInputBudget {
 }
 
 impl AudioInputBudget {
-    pub fn validate_payload_size(&self, byte_count: usize) -> Result<(), String> {
-        if byte_count > self.max_bytes {
-            Err(format!(
-                "Audio payload size {byte_count} exceeds maximum allowed budget {}",
-                self.max_bytes
-            ))
-        } else {
-            Ok(())
-        }
-    }
 }
 
 pub fn resolve_audio_input_budget_for_config(

@@ -13,11 +13,7 @@ pub mod state;
 /// from smart single-click element lock to rectangular marquee drag selection.
 pub const DRAG_THRESHOLD_PX: f32 = 6.0;
 
-/// Logical pixel padding added around a locked selection before clamping to display bounds.
-pub const CAPTURE_PADDING_PX: f32 = 12.0;
 
-/// Maximum long-edge resolution (physical px) for the primary cropped target image.
-pub const MAX_CAPTURE_LONG_EDGE_PX: u32 = 1568;
 
 /// Maximum long-edge resolution (physical px) for optional surrounding window context.
 pub const MAX_CONTEXT_LONG_EDGE_PX: u32 = 1024;

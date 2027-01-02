@@ -16,18 +16,9 @@ pub const DEFAULT_REMOTE_MODEL_CATALOG_URL: &str =
 pub const RETIRED_DEFAULT_REMOTE_MODEL_CATALOG_URL: &str =
     "https://catalog.openclaw.ai/models/v1/catalog.json";
 
-pub const REMOTE_MODEL_CATALOG_STATE_KEY: &str = "modelCatalog.remote.v3";
-pub const PREVIOUS_REMOTE_MODEL_CATALOG_STATE_KEY: &str = "modelCatalog.remote.v2";
-pub const LEGACY_REMOTE_MODEL_CATALOG_STATE_KEY: &str = "modelCatalog.remote";
 
 pub const REMOTE_MODEL_CATALOG_TTL_MS: u64 = 6 * 60 * 60 * 1000; // 6 hours
-pub const REMOTE_MODEL_CATALOG_TIMEOUT_MS: u64 = 15_000; // 15 seconds
-pub const REMOTE_MODEL_CATALOG_MAX_BYTES: usize = 4 * 1024 * 1024; // 4 MB
 
-/// Whether remote catalog refreshing is enabled in configuration.
-pub fn is_remote_model_catalog_refresh_enabled(enabled: Option<bool>) -> bool {
-    enabled.unwrap_or(true)
-}
 
 /// Resolves effective remote catalog URL from configuration.
 pub fn resolve_remote_catalog_url(configured: Option<&str>) -> String {
@@ -37,13 +28,6 @@ pub fn resolve_remote_catalog_url(configured: Option<&str>) -> String {
     }
 }
 
-/// Whether a catalog downloaded from `source_url` may serve the configured catalog source.
-pub fn is_remote_catalog_source_active(configured: Option<&str>, source_url: &str) -> bool {
-    let active_url = resolve_remote_catalog_url(configured);
-    source_url == active_url
-        || (active_url == DEFAULT_REMOTE_MODEL_CATALOG_URL
-            && source_url == RETIRED_DEFAULT_REMOTE_MODEL_CATALOG_URL)
-}
 
 /// Normalizes provider id to lowercase trimmed string.
 pub fn normalize_model_catalog_provider_id(provider: &str) -> String {
@@ -59,10 +43,6 @@ pub fn build_model_catalog_merge_key(provider: &str, model_id: &str) -> String {
     )
 }
 
-/// Checks whether stored snapshot is still fresh according to TTL.
-pub fn is_remote_catalog_fresh(checked_at_ms: u64, current_time_ms: u64) -> bool {
-    current_time_ms.saturating_sub(checked_at_ms) < REMOTE_MODEL_CATALOG_TTL_MS
-}
 
 /// Cost metrics for a model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -179,71 +159,7 @@ pub struct RemoteModelCatalogProjection {
     pub recommendations: BTreeMap<String, Vec<String>>,
 }
 
-/// Projects a wire bundle into authoritative provider, pricing, and recommendation tables.
-pub fn project_remote_model_catalog(bundle: &RemoteModelCatalogWireBundle) -> RemoteModelCatalogProjection {
-    let mut projection = RemoteModelCatalogProjection::default();
-    match bundle {
-        RemoteModelCatalogWireBundle::V1 { providers, pricing, .. } => {
-            projection.providers = providers.clone();
-            if let Some(p) = pricing {
-                for (k, cost) in p {
-                    projection.pricing.insert(
-                        k.clone(),
-                        RemoteModelCatalogPrice {
-                            cost: cost.clone(),
-                            explicit: false,
-                        },
-                    );
-                }
-            }
-            for (p_id, p_def) in providers {
-                if let Some(rec) = &p_def.recommended_models {
-                    projection.recommendations.insert(p_id.clone(), rec.clone());
-                }
-            }
-        }
-        RemoteModelCatalogWireBundle::V2 { providers, models, .. }
-        | RemoteModelCatalogWireBundle::V3 { providers, models, .. } => {
-            for (p_id, p_def) in providers {
-                let mut stripped = p_def.clone();
-                stripped.models = Vec::new();
-                projection.providers.insert(p_id.clone(), stripped);
-                if let Some(rec) = &p_def.recommended_models {
-                    projection.recommendations.insert(p_id.clone(), rec.clone());
-                }
-            }
-            for model in models {
-                for (p_id, p_def) in projection.providers.iter_mut() {
-                    p_def.models.push(model.clone());
-                    let key = build_model_catalog_merge_key(p_id, &model.id);
-                    if let Some(cost) = &model.cost {
-                        projection.pricing.insert(
-                            key,
-                            RemoteModelCatalogPrice {
-                                cost: cost.clone(),
-                                explicit: true,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
-    projection
-}
 
-/// Stored state row in database / machine state.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RemoteModelCatalogStoreRow {
-    pub id: u64,
-    pub bundle_json: String,
-    pub generated_at: u64,
-    pub min_version: Option<String>,
-    pub source_url: String,
-    pub etag: Option<String>,
-    pub last_modified: Option<String>,
-    pub checked_at: u64,
-}
 
 /// Normalized planned row in effective catalog.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -310,67 +226,3 @@ pub fn merge_remote_model_with_trusted_transport(
     merged
 }
 
-/// Plans effective model catalog rows, resolving provider filters, suppressions, and conflicts.
-pub fn plan_manifest_model_catalog_rows(
-    providers: &[ModelCatalogProviderDef],
-    trusted_overrides: Option<&BTreeMap<String, ModelCatalogProviderDef>>,
-    provider_filters: Option<&[String]>,
-    suppressions: &[ManifestModelCatalogSuppressionEntry],
-) -> ManifestModelCatalogPlan {
-    let mut plan = ManifestModelCatalogPlan::default();
-    let mut seen_keys = BTreeSet::new();
-
-    let suppressed_keys: BTreeSet<String> = suppressions
-        .iter()
-        .map(|s| s.merge_key.to_lowercase())
-        .collect();
-
-    for prov in providers {
-        let p_norm = normalize_model_catalog_provider_id(&prov.id);
-        if let Some(filters) = provider_filters {
-            if !filters.iter().any(|f| f.eq_ignore_ascii_case(&p_norm)) {
-                continue;
-            }
-        }
-
-        let trusted_prov = trusted_overrides.and_then(|t| t.get(&p_norm));
-
-        for model in &prov.models {
-            let key = build_model_catalog_merge_key(&p_norm, &model.id);
-            if suppressed_keys.contains(&key) {
-                continue;
-            }
-
-            if !seen_keys.insert(key) {
-                plan.conflicts.push(ManifestModelCatalogConflict {
-                    provider: p_norm.clone(),
-                    model_id: model.id.clone(),
-                });
-                continue;
-            }
-
-            let trusted_model = trusted_prov.and_then(|tp| {
-                tp.models.iter().find(|tm| tm.id.eq_ignore_ascii_case(&model.id))
-            });
-
-            let effective = merge_remote_model_with_trusted_transport(
-                model,
-                trusted_model,
-                trusted_prov.and_then(|tp| tp.base_url.as_deref()).or(prov.base_url.as_deref()),
-                trusted_prov.and_then(|tp| tp.api.as_deref()).or(prov.api.as_deref()),
-            );
-
-            plan.rows.push(NormalizedModelCatalogRow {
-                provider: p_norm.clone(),
-                model_id: effective.id,
-                name: effective.name,
-                context_tokens: effective.context_tokens.or(effective.context_window).unwrap_or(8192),
-                base_url: effective.base_url,
-                api: effective.api,
-            });
-        }
-    }
-
-    plan.suppressions = suppressions.to_vec();
-    plan
-}

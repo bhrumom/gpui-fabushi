@@ -55,13 +55,7 @@ pub fn has_banned_scheme(url: &str) -> bool {
     }
 }
 
-pub fn is_workspace_scheme(input: &str) -> bool {
-    strip_ascii_prefix(input.trim(), "workspace:").is_some()
-}
 
-pub fn is_artifact_scheme(input: &str) -> bool {
-    strip_ascii_prefix(input.trim(), "artifact:").is_some()
-}
 
 pub fn is_html_path(path: &str) -> bool {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -80,10 +74,6 @@ pub fn root_is_windows(root: &str) -> bool {
         || t.starts_with("//")
 }
 
-/// Stable, session-scoped display prefix for remote workspace files (`preview-path.ts:12-14`).
-pub fn workspace_prefix(session_id: &str) -> String {
-    format!("{WORKSPACE_SCHEME}://{}/", session_id.to_ascii_lowercase())
-}
 
 /// Encodes each path segment for URLs while preserving `/` separators.
 pub fn encode_rel_path(path: &str) -> String {
@@ -140,68 +130,7 @@ pub fn preview_url(grant_host: &str, rel_path: &str, suffix: &str) -> String {
     format!("{PREVIEW_SCHEME}://{grant_host}/{encoded}{suffix}")
 }
 
-/// Computes a portable workspace-relative path from an already-normalized absolute `target` and
-/// workspace `root`, returning `None` if `target` is outside `root` or fails preview path rules.
-pub fn relative_to_root(target: &str, root: &str) -> Option<String> {
-    let t = target.replace('\\', "/");
-    let r = root.replace('\\', "/");
-    let r = r.trim_end_matches('/');
-    if r.is_empty() || t.len() <= r.len() {
-        return None;
-    }
-    let is_win = root_is_windows(root);
-    let matches_prefix = if is_win {
-        t.as_bytes()[..r.len()].eq_ignore_ascii_case(r.as_bytes())
-    } else {
-        t.as_bytes()[..r.len()] == *r.as_bytes()
-    };
-    if !matches_prefix || t.as_bytes().get(r.len()) != Some(&b'/') {
-        return None;
-    }
-    let rel = &t[r.len() + 1..];
-    preview_path_valid(rel, is_win).then(|| rel.to_owned())
-}
 
-/// Computes a sanitized response MIME type (plus UTF-8 charset when applicable).
-/// When `prefer_server` is `false` (remote workspace previews), derives MIME strictly from the
-/// file extension (`mime_for_path`) and NEVER trusts `server_ct` (`serve.ts:78`, `review-rd281.md`).
-pub fn sanitize_response_mime(server_ct: &str, path: &str, prefer_server: bool) -> String {
-    let (ext_mime, ext_charset) = mime_for_path(path);
-    if !prefer_server {
-        return match ext_charset {
-            Some(cs) => format!("{ext_mime}; charset={cs}"),
-            None => ext_mime.to_owned(),
-        };
-    }
-    let base = server_ct
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let valid_token = !base.is_empty()
-        && base.contains('/')
-        && base.len() <= 128
-        && base.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'+' | b'.'));
-    if valid_token && base != "application/octet-stream" {
-        let is_textual = base.starts_with("text/")
-            || base.ends_with("javascript")
-            || base.ends_with("+xml")
-            || base == "application/json";
-        if is_textual {
-            let cs = ext_charset.unwrap_or("utf-8");
-            return format!("{base}; charset={cs}");
-        }
-        return base;
-    }
-    if ext_mime != "application/octet-stream" {
-        return match ext_charset {
-            Some(cs) => format!("{ext_mime}; charset={cs}"),
-            None => ext_mime.to_owned(),
-        };
-    }
-    "application/octet-stream".into()
-}
 
 /// Validates a portable workspace-relative path (`preview-path.ts:2-9`), rejecting drive letters,
 /// empty/dot segments, backslashes, control characters, and (when `windows_rules` is true)
@@ -357,42 +286,7 @@ pub fn artifact_view_path(item: &ArtifactItem) -> String {
     format!("{ARTIFACT_ROUTE}{}/view/{}", item.id, item.path)
 }
 
-/// Parses `artifact://art_<id>/<path>` (`artifact-link.ts:45-47`).
-pub fn artifact_address(address: &str) -> Option<ArtifactItem> {
-    let rest = address.strip_prefix("artifact://")?;
-    parse_artifact_parts(rest)
-}
 
-/// Recognizes an artifact view link on `server_url` (or relative `/api/experimental/artifacts/...`)
-/// and normalizes it to `artifact://<id>/<path>` (`artifact-link.ts:22-43`).
-pub fn artifact_link(href: &str, server_url: &str) -> Option<String> {
-    let rest = if let Some(r) = href.strip_prefix(ARTIFACT_ROUTE) {
-        r
-    } else {
-        let server_origin = crate::destination_origin(server_url)?;
-        let href_origin = crate::destination_origin(href)?;
-        if !server_origin.eq_ignore_ascii_case(&href_origin) {
-            return None;
-        }
-        let server_after = server_url.trim().split_once("://")?.1;
-        let server_path = server_after
-            .find('/')
-            .map(|i| server_after[i..].split(['?', '#']).next().unwrap_or(""))
-            .unwrap_or("")
-            .trim_end_matches('/');
-        let href_after = href.trim().split_once("://")?.1;
-        let href_path = href_after.find('/').map(|i| &href_after[i..])?;
-        let prefix = format!("{server_path}{ARTIFACT_ROUTE}");
-        href_path.strip_prefix(&prefix)?
-    };
-    let (id, tail) = rest.split_once("/view")?;
-    let path = match tail {
-        "" => "",
-        s => s.strip_prefix('/')?,
-    };
-    let item = parse_artifact_parts(&format!("{id}/{path}"))?;
-    Some(format!("{ARTIFACT_SCHEME}://{}/{}", item.id, item.path))
-}
 
 /// Translates `oc-preview://<host>/<path>[?q][#h]` for an artifact grant into `(display_url, server_route)`,
 /// stripping query & fragment so page scripts cannot inject server query parameters (`artifact-link.ts:50-57`).

@@ -283,25 +283,6 @@ impl AgentAvatarProps {
         self
     }
 
-    pub fn with_mood_flags(
-        mut self,
-        failed_turn: bool,
-        waiting_input: bool,
-        is_working: bool,
-        recent_reply: bool,
-        asleep: bool,
-        connecting: bool,
-    ) -> Self {
-        self.mood = compute_agent_avatar_mood(
-            failed_turn,
-            waiting_input,
-            is_working,
-            recent_reply,
-            asleep,
-            connecting,
-        );
-        self
-    }
 
     pub fn with_url(mut self, url: Option<String>) -> Self {
         self.avatar_url = url.filter(|s| !s.trim().is_empty());
@@ -374,31 +355,7 @@ impl AgentAvatarProps {
         self
     }
 
-    pub fn optical_box_px(&self) -> f32 {
-        let sz = if self.size_px.is_finite() {
-            self.size_px.clamp(8.0, 512.0)
-        } else {
-            32.0
-        };
-        sz * AVATAR_OPTICAL_BOX_RATIO
-    }
 
-    pub fn optical_offset_px(&self) -> f32 {
-        if let Some(explicit) = self.optical_offset_override_px.filter(|v| v.is_finite()) {
-            explicit
-        } else {
-            let sz = if self.size_px.is_finite() {
-                self.size_px.clamp(8.0, 512.0)
-            } else {
-                32.0
-            };
-            if (sz - CONVERSATION_TITLE_AVATAR_SIZE).abs() < 0.1 {
-                CONVERSATION_TITLE_OPTICAL_OFFSET_PX
-            } else {
-                sz * AVATAR_OPTICAL_OFFSET_RATIO
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2960,9 +2917,6 @@ impl ChannelPictureEditorState {
         self.has_image() || self.known_icon().is_some()
     }
 
-    pub fn icon_names() -> [&'static str; 20] {
-        CHANNEL_ICON_NAMES
-    }
 
     pub fn select_icon(&mut self, name: ChannelIconName) -> ChannelIcon {
         let hue = self.active_hue();
@@ -2999,122 +2953,12 @@ impl ChannelPictureEditorState {
         Ok(out)
     }
 
-    pub fn remove_image(&mut self) {
-        self.image_url = None;
-    }
 
     pub fn reset(&mut self) {
         self.image_url = None;
         self.icon = None;
     }
 
-    pub fn render_popover(&self, panel_width_px: f32, dark_scheme: bool) -> Div {
-        let pop_w = (panel_width_px - 30.0).clamp(240.0, EDITOR_MAX_WIDTH_PX);
-        let bg_rgb = if dark_scheme { 0x1A1A1A } else { 0xF5F5F6 };
-        let border_rgb = if dark_scheme { 0x333335 } else { 0xE3E3E6 };
-        let text_sec = if dark_scheme { 0xDCDCDC } else { 0x3A3A3C };
-        let chosen = self.chosen_icon();
-        let hue = self.active_hue();
-
-        let mut icon_rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .px(px(10.0))
-            .pb(px(12.0));
-        for row_chunk in ChannelIconName::ALL.chunks(CHANNEL_ICON_GRID_COLS) {
-            let mut row = div().flex().items_center().gap(px(4.0));
-            for &icon_name in row_chunk {
-                let selected = chosen.is_some_and(|c| c.name == icon_name);
-                row = row.child(
-                    div()
-                        .flex_1()
-                        .h(px(44.0))
-                        .rounded(px(8.0))
-                        .when(selected, |el| el.bg(rgb(border_rgb)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(render_channel_icon_tile(
-                            KnownChannelIcon {
-                                name: icon_name,
-                                hue,
-                            },
-                            32.0,
-                            6.0,
-                            dark_scheme,
-                        )),
-                );
-            }
-            icon_rows = icon_rows.child(row);
-        }
-
-        let mut hue_rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .px(px(10.0))
-            .pb(px(12.0));
-        for hue_chunk in AVATAR_HUE_CHOICES.chunks(CHANNEL_ICON_COLOR_GRID_COLS) {
-            let mut row = div().flex().items_center().gap(px(2.0));
-            for choice in hue_chunk {
-                let selected = chosen.is_some_and(|c| c.hue == choice.hue);
-                let swatch_rgb = parse_hex_u32(avatar_hue_swatch(choice.hue), 0x3B93F0);
-                row = row.child(
-                    div()
-                        .w(px(30.0))
-                        .h(px(32.0))
-                        .rounded(px(8.0))
-                        .when(selected, |el| el.bg(rgb(border_rgb)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .w(px(18.0))
-                                .h(px(18.0))
-                                .rounded_full()
-                                .bg(rgb(swatch_rgb)),
-                        ),
-                );
-            }
-            hue_rows = hue_rows.child(row);
-        }
-
-        div()
-            .w(px(pop_w))
-            .rounded(px(EDITOR_RADIUS_PX))
-            .bg(rgb(bg_rgb))
-            .border_1()
-            .border_color(rgb(border_rgb))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .h(px(40.0))
-                    .px(px(13.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(13.0))
-                    .text_color(rgb(text_sec))
-                    .child("ICON")
-                    .when(self.can_reset(), |el| el.child("↺")),
-            )
-            .child(icon_rows)
-            .child(div().h(px(1.0)).bg(rgb(border_rgb)))
-            .child(
-                div()
-                    .h(px(40.0))
-                    .px(px(13.0))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.0))
-                    .text_color(rgb(text_sec))
-                    .child("COLOR"),
-            )
-            .child(hue_rows)
-    }
 }
 
 pub const EDITOR_MAX_WIDTH_PX: f32 = 284.0;
@@ -3304,41 +3148,7 @@ impl AgentAvatarEditorState {
 }
 
 impl AgentAvatarEditorState {
-    pub fn select_auto_color(&mut self) -> AvatarEditorPatch {
-        self.hue = None;
-        self.color = None;
-        AvatarEditorPatch {
-            avatar_seed: None,
-            avatar_hue: Some(None),
-            avatar_color: Some(None),
-            cleared_custom_avatar: false,
-        }
-    }
 
-    pub fn select_color_choice(&mut self, choice: AvatarColorChoice) -> AvatarEditorPatch {
-        match choice {
-            AvatarColorChoice::Hue { hue, .. } => {
-                self.hue = Some(hue);
-                self.color = None;
-                AvatarEditorPatch {
-                    avatar_seed: None,
-                    avatar_hue: Some(Some(hue)),
-                    avatar_color: Some(None),
-                    cleared_custom_avatar: false,
-                }
-            }
-            AvatarColorChoice::Preset { hue, color, .. } => {
-                self.hue = hue;
-                self.color = Some(color.to_string());
-                AvatarEditorPatch {
-                    avatar_seed: None,
-                    avatar_hue: Some(hue),
-                    avatar_color: Some(Some(color.to_string())),
-                    cleared_custom_avatar: false,
-                }
-            }
-        }
-    }
 
     pub fn upload_image_bytes(
         &mut self,
@@ -3350,9 +3160,6 @@ impl AgentAvatarEditorState {
         Ok(normalized)
     }
 
-    pub fn remove_custom_image(&mut self) {
-        self.avatar_url = None;
-    }
 }
 
 pub fn render_avatar_editor_popover(

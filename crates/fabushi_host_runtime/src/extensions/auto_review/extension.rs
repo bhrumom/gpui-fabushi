@@ -18,17 +18,7 @@ use super::auto_review_service::{
     AutoReviewUpdateSink,
 };
 
-pub const AUTO_REVIEW_DEPENDENCIES: &[HostExtensionId] = &[
-    HostExtensionId::Auth,
-    HostExtensionId::Experiments,
-    HostExtensionId::Settings,
-    HostExtensionId::Telemetry,
-    HostExtensionId::Transcript,
-];
 
-pub fn auto_review_extension_id() -> HostExtensionId {
-    HostExtensionId::AutoReview
-}
 
 pub fn parse_local_auto_review_mode(value: Option<&str>) -> Option<SandAutoReviewMode> {
     match value.map(str::trim) {
@@ -90,24 +80,6 @@ impl HostAutoReviewExtension {
     }
 }
 
-pub fn start_auto_review_extension(
-    sessions: Arc<ProductionSessionWorkers>,
-    experiments: Arc<HostExperimentsExtension>,
-    settings: Arc<SettingsService>,
-    host_generation: impl Into<String>,
-    on_update: AutoReviewUpdateSink,
-    telemetry: AutoReviewTelemetrySink,
-) -> HostAutoReviewExtension {
-    start_auto_review_extension_with_expire_sweep_telemetry(
-        sessions,
-        experiments,
-        settings,
-        host_generation,
-        on_update,
-        telemetry,
-        None,
-    )
-}
 
 pub fn start_auto_review_extension_with_expire_sweep_telemetry(
     sessions: Arc<ProductionSessionWorkers>,
@@ -138,13 +110,7 @@ pub fn start_auto_review_extension_with_expire_sweep_telemetry(
     }
 }
 
-pub fn no_op_auto_review_update_sink() -> AutoReviewUpdateSink {
-    Arc::new(|_: &str, _: Value| {})
-}
 
-pub fn no_op_auto_review_telemetry_sink() -> AutoReviewTelemetrySink {
-    Arc::new(|_: &SandAutoReviewEvent| {})
-}
 
 fn now_ms() -> u64 {
     SystemTime::now()

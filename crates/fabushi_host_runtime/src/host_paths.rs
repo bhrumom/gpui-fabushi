@@ -9,7 +9,6 @@ pub const SAND_PRODUCTION_DATA_DIRNAME: &str = ".grokbot";
 pub const SAND_USER_DATA_DIR_ENV: &str = "SAND_USER_DATA_DIR";
 pub const SAND_DATA_DIRNAME: &str = "sand-data";
 pub const USER_DATA_DIR_FLAG: &str = "--user-data-dir";
-pub const SAND_BOX_HOME_DIR: &str = "/home/box";
 pub const SAND_BOX_DATA_ROOT: &str = "/home/box/sand-data";
 pub const SAND_BOX_MODEL_VISIBLE_DATA_ROOT: &str = "/home/box/agent-data";
 
@@ -40,14 +39,6 @@ pub fn sand_variant_from_env(env: &BTreeMap<String, String>) -> SandVariant {
     }
 }
 
-pub fn to_model_visible_path(path: &Path) -> PathBuf {
-    let root = Path::new(SAND_BOX_DATA_ROOT);
-    if !path.starts_with(root) {
-        return path.to_path_buf();
-    }
-    let relative = path.strip_prefix(root).unwrap_or(Path::new(""));
-    Path::new(SAND_BOX_MODEL_VISIBLE_DATA_ROOT).join(relative)
-}
 
 fn symlink_dir(target: &Path, alias: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -200,13 +191,7 @@ pub fn reanchor_sand_path(stored_path: &Path) -> PathBuf {
     output
 }
 
-pub fn get_gateway_discovery_path() -> PathBuf {
-    get_sand_root_dir().join("gateway.json")
-}
 
-pub fn get_host_lock_path() -> PathBuf {
-    get_sand_root_dir().join("host.lock")
-}
 
 pub fn get_host_secrets_path() -> PathBuf {
     get_sand_root_dir().join("host-secrets.json")
@@ -220,9 +205,6 @@ pub fn get_host_node_auth_path() -> PathBuf {
     get_sand_root_dir().join("host-node-auth.json")
 }
 
-pub fn get_host_upgrade_marker_path() -> PathBuf {
-    get_sand_root_dir().join(".sand-host-upgrade.json")
-}
 
 pub fn get_host_crash_marker_path() -> PathBuf {
     get_sand_root_dir().join(".sand-host-crash.json")

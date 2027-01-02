@@ -11,8 +11,6 @@ use super::RectParts;
 /// Upstream: `GroupedMedia::kMaxSize = 10` (`history_view_media_grouped.h:L22`)
 pub const MAX_GROUP_SIZE: usize = 10;
 pub const K_MAX_GROUPED_MEDIA_ITEMS: usize = MAX_GROUP_SIZE;
-pub const GROUP_WIDTH_MIN: f32 = 120.0;
-pub const GROUP_WIDTH_MAX: f32 = 420.0;
 pub const GROUP_ITEM_SKIP: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

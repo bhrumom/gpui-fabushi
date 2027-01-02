@@ -103,22 +103,6 @@ impl ProductionAgentStore {
         }
     }
 
-    pub fn subscribe_to_metadata(
-        &self,
-        key: ProductionAgentMetadataKey,
-        callback: ProductionMetadataListener,
-    ) -> AgentDbSubscription {
-        let db = Arc::clone(&self.db);
-        let key_name = key.as_str().to_string();
-        let callback_for_listener = Arc::clone(&callback);
-        self.db.subscribe_metadata(
-            key_name.clone(),
-            Arc::new(move || {
-                let value = db.get_metadata(&key_name).ok().flatten();
-                callback_for_listener(value);
-            }),
-        )
-    }
 
     pub fn set_metadata(
         &self,
@@ -139,33 +123,7 @@ impl ProductionAgentStore {
             .map_err(|error| error.to_string())
     }
 
-    pub fn get_id(&self) -> String {
-        self.get_metadata(ProductionAgentMetadataKey::AgentId)
-            .ok()
-            .flatten()
-            .and_then(|value| value.as_str().map(ToOwned::to_owned))
-            .unwrap_or_else(|| self.agent_id.clone())
-    }
 
-    /// Frozen AgentStore2.getLastRequestIdFromConversation semantics. Missing
-    /// turn blobs are skipped and the newest agent turn with a request id wins.
-    pub fn get_last_request_id_from_conversation(&self) -> Result<Option<String>, String> {
-        let checkpoint = self.latest_checkpoint_bytes().unwrap_or_default();
-        let structure = decode_conversation_state_recovery_fields(&checkpoint)
-            .map_err(|error| format!("invalid ConversationStateStructure checkpoint: {error}"))?;
-        for turn_id in structure.turns.iter().rev() {
-            let Some(turn_blob) = self.get_blob(turn_id)? else {
-                continue;
-            };
-            if let Some(ConversationTurnStructureFields::Agent { request_id, .. }) =
-                decode_conversation_turn_structure_fields(&turn_blob)
-                    .map_err(|error| format!("invalid ConversationTurnStructure blob: {error}"))?
-            {
-                return Ok(request_id);
-            }
-        }
-        Ok(None)
-    }
 
     /// Shipping equivalent of AgentStore2.getFullConversation. It hydrates the
     /// store's current in-memory checkpoint leniently, matching the frozen API's
@@ -189,80 +147,6 @@ impl ProductionAgentStore {
             .map_err(|error| error.to_string())
     }
 
-    /// Frozen AgentStore2.getFullConversationWithSubagents semantics. Inline
-    /// persisted states are the fallback; valid ref blobs override them. A
-    /// missing ref is fatal only when no inline entry exists for that subagent.
-    pub fn get_full_conversation_with_subagents(
-        &self,
-    ) -> Result<
-        (
-            ResolvedConversationState,
-            BTreeMap<String, ProductionResolvedSubagentState>,
-        ),
-        String,
-    > {
-        let conversation_state = self.get_full_conversation()?;
-        let checkpoint = self.latest_checkpoint_bytes().unwrap_or_default();
-        let structure = decode_conversation_state_recovery_fields(&checkpoint)
-            .map_err(|error| format!("invalid ConversationStateStructure checkpoint: {error}"))?;
-
-        let mut persisted = BTreeMap::<String, SubagentPersistedStateFields>::new();
-        for (subagent_id, bytes) in structure.subagent_states {
-            persisted.insert(
-                subagent_id,
-                decode_subagent_persisted_state_fields(&bytes)
-                    .map_err(|error| format!("invalid inline subagent state: {error}"))?,
-            );
-        }
-
-        let mut missing = Vec::new();
-        for (subagent_id, blob_id) in structure.subagent_state_refs {
-            match self.get_blob(&blob_id)? {
-                Some(bytes) => {
-                    persisted.insert(
-                        subagent_id,
-                        decode_subagent_persisted_state_fields(&bytes)
-                            .map_err(|error| format!("invalid referenced subagent state: {error}"))?,
-                    );
-                }
-                None if persisted.contains_key(&subagent_id) => {}
-                None => missing.push(encode_hex(&blob_id)),
-            }
-        }
-        if !missing.is_empty() {
-            return Err(format!(
-                "subagent state ref blob not found: {}",
-                missing.join(",")
-            ));
-        }
-
-        let resolver = SessionConversationState::new(self.db.busy_timeout_ms());
-        let mut subagent_states = BTreeMap::new();
-        for (subagent_id, state) in persisted {
-            let Some(root_blob) = state.conversation_state else {
-                continue;
-            };
-            let resolved = resolver
-                .resolve_conversation_state_bytes_lenient(
-                    Arc::clone(&self.blob_store.pool),
-                    &self.agent_id,
-                    self.db.db_path(),
-                    &self.blob_db_path,
-                    &root_blob,
-                )
-                .map_err(|error| error.to_string())?;
-            subagent_states.insert(
-                subagent_id,
-                ProductionResolvedSubagentState {
-                    conversation_state: resolved,
-                    created_timestamp_ms: state.created_timestamp_ms,
-                    last_used_timestamp_ms: state.last_used_timestamp_ms,
-                    subagent_type: state.subagent_type,
-                },
-            );
-        }
-        Ok((conversation_state, subagent_states))
-    }
 
     /// Frozen AgentStore2.tryResetFromDb semantics: bad metadata, missing blob,
     /// or malformed protobuf resets the in-memory checkpoint and returns false.
@@ -346,16 +230,6 @@ impl ProductionAgentStore {
         Ok(root_blob_id)
     }
 
-    pub async fn handle_checkpoint_bytes_and_confirm_user_message_async(
-        &self,
-        checkpoint: &[u8],
-        message_id: &str,
-    ) -> Result<Vec<u8>, String> {
-        self.handle_checkpoint_bytes_and_confirm_user_message_blocking(
-            checkpoint,
-            message_id,
-        )
-    }
 
     pub fn handle_checkpoint_bytes_blocking(
         &self,
@@ -396,12 +270,6 @@ impl ProductionAgentStore {
         self.handle_checkpoint_bytes_blocking(checkpoint)
     }
 
-    pub fn handle_checkpoint_bytes(
-        &self,
-        checkpoint: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        self.handle_checkpoint_bytes_blocking(checkpoint)
-    }
 
     pub fn latest_root_blob_id(&self) -> Vec<u8> {
         self.state

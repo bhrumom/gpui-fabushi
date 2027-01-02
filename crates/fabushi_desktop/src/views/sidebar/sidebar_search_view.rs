@@ -604,27 +604,6 @@ pub fn render_apps_catalog_section_with_recent<V: 'static>(
     out
 }
 
-pub fn render_apps_catalog_section<V: 'static>(
-    query: &str,
-    apps: &[SidebarCatalogAppItem],
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    cx: &mut Context<V>,
-    on_open_botfather: impl Fn(&mut V, &mut Context<V>) + Clone + 'static,
-    _on_install_open_app: impl Fn(&mut V, SidebarCatalogAppItem, &mut Context<V>) + Clone + 'static,
-    on_open_app_only: impl Fn(&mut V, SidebarCatalogAppItem, &mut Context<V>) + Clone + 'static,
-) -> Vec<AnyElement> {
-    render_apps_catalog_section_with_recent(
-        query,
-        &[],
-        apps,
-        palette,
-        lang_id,
-        cx,
-        on_open_botfather,
-        on_open_app_only,
-    )
-}
 
 pub fn render_search_results_list<V: 'static>(
     query: &str,

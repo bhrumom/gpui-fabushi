@@ -307,7 +307,7 @@ fn test_shell_source_ast_tab_compliance() {
         "open_alipay_web_auth must guard against self.alipay_is_loading to prevent self-cancelling in-flight alipay_start"
     );
     assert!(
-        content.contains("else if self.auth_wizard_tab == AuthWizardTab::AlipayQr {\n                            self.open_alipay_web_auth(cx);"),
+        content.contains("else if self.auth_wizard_tab == AuthWizardTab::AlipayQr {\n                        self.open_alipay_web_auth(cx);"),
         "Enter key on AuthWizardTab::AlipayQr must trigger open_alipay_web_auth instead of submit_login"
     );
     assert!(

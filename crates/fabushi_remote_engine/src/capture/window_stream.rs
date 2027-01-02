@@ -86,15 +86,6 @@ impl WindowStreamCodec {
         }
     }
 
-    pub fn to_capture_format(self) -> CaptureFormat {
-        match self {
-            Self::Jpeg { quality } => CaptureFormat::Jpeg {
-                quality: quality.clamp(20, 95),
-            },
-            Self::Png => CaptureFormat::Png,
-            Self::Bgra8 => CaptureFormat::Bgra8,
-        }
-    }
 }
 
 /// Active native capture backend backing a live window/desktop stream.
@@ -420,10 +411,6 @@ impl BoundedFrameRing {
         self.frames.push_back(frame);
     }
 
-    /// Pops the oldest unread frame in FIFO order.
-    pub fn pop_oldest(&mut self) -> Option<Arc<StreamedFrame>> {
-        self.frames.pop_front()
-    }
 
     /// Drains any stale intermediate frames and returns only the newest frame (latest-frame policy).
     pub fn take_latest(&mut self) -> Option<Arc<StreamedFrame>> {
@@ -605,29 +592,7 @@ impl WindowStreamSession {
         self.inner.lock().ring.peek_latest()
     }
 
-    /// Drains any stale buffered frames and pops the freshest frame (latest-frame drop policy).
-    pub fn drain_latest_frame(&self) -> Option<Arc<StreamedFrame>> {
-        self.inner.lock().ring.take_latest()
-    }
 
-    /// Captures a frame only when the dynamic FPS interval has elapsed since the previous capture.
-    pub fn capture_if_due(&self) -> EngineResult<Option<Arc<StreamedFrame>>> {
-        let due = {
-            let guard = self.inner.lock();
-            match guard.last_capture_instant {
-                None => true,
-                Some(prev) => {
-                    let min_interval =
-                        Duration::from_millis((1000u64 / u64::from(guard.config.max_fps.max(1))).max(1));
-                    prev.elapsed() >= min_interval
-                }
-            }
-        };
-        if !due {
-            return Ok(None);
-        }
-        self.capture_next_frame()
-    }
 
     /// Immediately captures or polls the next dirty frame for this stream session.
     ///

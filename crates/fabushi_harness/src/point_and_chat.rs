@@ -135,13 +135,6 @@ impl PointAndChatHarnessConfig {
         Ok(target)
     }
 
-    /// Loads configuration from the environment-detected Fabushi config home.
-    pub fn load_default() -> Result<Self, String> {
-        let paths = BrandConfigPaths::detect().ok_or_else(|| {
-            "Unable to detect home directory for Fabushi Point and Chat config".to_string()
-        })?;
-        Self::load_from_brand_paths(&paths)
-    }
 
     /// Saves configuration to the environment-detected `~/.fabushi/point_and_chat.json`.
     pub fn save_default(&self) -> Result<PathBuf, String> {

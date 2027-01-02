@@ -6,9 +6,6 @@
 
 use std::time::Duration;
 
-/// Anonymous namespace constants from `history_view_chat_section.cpp:L147-L150`
-pub const K_SHOW_MEMBERS_DROPDOWN_TIMEOUT_MS: u64 = 300;
-pub const K_SCROLL_TO_VOICE_AFTER_SCROLLED_MS: Duration = Duration::from_millis(1000);
 pub const K_PSA_ABOUT_PREFIX: &str = "cloud_lng_about_psa_";
 
 /// Special Message IDs for navigation requests

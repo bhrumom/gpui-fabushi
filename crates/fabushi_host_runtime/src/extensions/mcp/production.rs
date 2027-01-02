@@ -39,42 +39,6 @@ pub fn is_legacy_mcp_auth_file(name: &str) -> bool {
     name == LEGACY_MCP_AUTH_FILENAME || name.starts_with(&format!("{LEGACY_MCP_AUTH_FILENAME}."))
 }
 
-pub fn cleanup_legacy_mcp_auth_credentials(
-    root_dir: &Path,
-) -> (LegacyMcpAuthCleanupOutcome, usize) {
-    let entries = match fs::read_dir(root_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (LegacyMcpAuthCleanupOutcome::NotFound, 0);
-        }
-        Err(_) => return (LegacyMcpAuthCleanupOutcome::Error, 0),
-    };
-    let mut removed = 0usize;
-    let mut saw_error = false;
-    for entry in entries {
-        let Ok(entry) = entry else {
-            saw_error = true;
-            continue;
-        };
-        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-            continue;
-        };
-        if !is_legacy_mcp_auth_file(&name) {
-            continue;
-        }
-        match fs::remove_file(entry.path()) {
-            Ok(()) => removed += 1,
-            Err(_) => saw_error = true,
-        }
-    }
-    if saw_error {
-        (LegacyMcpAuthCleanupOutcome::Error, removed)
-    } else if removed > 0 {
-        (LegacyMcpAuthCleanupOutcome::Deleted, removed)
-    } else {
-        (LegacyMcpAuthCleanupOutcome::NotFound, 0)
-    }
-}
 
 pub const DASHBOARD_GET_TEAMS_PATH: &str = "/aiserver.v1.DashboardService/GetTeams";
 pub const DASHBOARD_PUBLISH_PLUGIN_PATH: &str =
@@ -362,13 +326,3 @@ impl PollingPort for RealPluginSkillsPolling {
     }
 }
 
-pub fn create_production_skill_publish(
-    sand_root_dir: impl Into<std::path::PathBuf>,
-    backend_url: impl Into<String>,
-    auth: Arc<HostAuthExtension>,
-    plugin_skills: Arc<SandPluginSkillsService>,
-) -> SandSkillPublishService {
-    let client: Arc<dyn SkillPublishClient> =
-        Arc::new(CursorSkillPublishClient::new(backend_url, auth));
-    SandSkillPublishService::new(sand_root_dir, client, plugin_skills)
-}

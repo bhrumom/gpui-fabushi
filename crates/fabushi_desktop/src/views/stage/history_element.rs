@@ -14,9 +14,6 @@ use serde::{Deserialize, Serialize};
 /// C++ upstream reference: `history_view_element.cpp:L105`.
 pub const K_ATTACH_MESSAGE_TO_PREVIOUS_SECONDS_DELTA: i64 = 900;
 
-/// Maximum line width in pixels before truncation/scroll fallback.
-/// C++ upstream reference: `history_view_element.cpp:L106`.
-pub const K_MAX_SHOWN_LINE: i32 = 1024 * 1024;
 
 /// Standard bubble max width in pixels (`ui/chat/chat.style:L14`).
 pub const MSG_MAX_WIDTH: f32 = 430.0;
@@ -41,20 +38,11 @@ pub const BUBBLE_RADIUS_SMALL: f32 = 4.0;
 pub struct ElementFlags(pub u16);
 
 impl ElementFlags {
-    pub const SERVICE_MESSAGE: u16 = 0x0001;
     pub const NEEDS_RESIZE: u16 = 0x0002;
     pub const ATTACHED_TO_PREVIOUS: u16 = 0x0004;
     pub const ATTACHED_TO_NEXT: u16 = 0x0008;
     pub const BUBBLE_ATTACHED_TO_PREVIOUS: u16 = 0x0010;
     pub const BUBBLE_ATTACHED_TO_NEXT: u16 = 0x0020;
-    pub const HIDDEN_BY_GROUP: u16 = 0x0040;
-    pub const SPECIAL_ONLY_EMOJI: u16 = 0x0080;
-    pub const CUSTOM_EMOJI_REPAINTING: u16 = 0x0100;
-    pub const SCHEDULED_UNTIL_ONLINE: u16 = 0x0200;
-    pub const TOPIC_ROOT_REPLY: u16 = 0x0400;
-    pub const MEDIA_OVERRIDDEN: u16 = 0x0800;
-    pub const HEAVY_CUSTOM_EMOJI: u16 = 0x1000;
-    pub const SUMMARY_SHOWN: u16 = 0x2000;
 
     pub fn new() -> Self {
         Self(0)
@@ -159,22 +147,6 @@ impl BubbleRounding {
     }
 }
 
-/// Check whether a message should attach to the previous message from the same sender
-/// based on sender identity and timestamp delta (`history_view_element.cpp:L105`).
-pub fn should_attach_to_previous(
-    prev_sender_id: Option<u64>,
-    current_sender_id: u64,
-    prev_date: Option<i64>,
-    current_date: i64,
-) -> bool {
-    match (prev_sender_id, prev_date) {
-        (Some(prev_id), Some(prev_ts)) => {
-            prev_id == current_sender_id
-                && (current_date - prev_ts).abs() <= K_ATTACH_MESSAGE_TO_PREVIOUS_SECONDS_DELTA
-        }
-        _ => false,
-    }
-}
 
 /// Margin metrics for message bubbles in pixels (`ui/chat/chat.style:L52-L53`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -197,15 +169,6 @@ impl ElementMargins {
         }
     }
 
-    /// Service message margins (`msgServiceMargin: margins(10px, 10px, 10px, 2px)`).
-    pub fn for_service() -> Self {
-        Self {
-            left: 10.0,
-            top: 10.0,
-            right: 10.0,
-            bottom: 2.0,
-        }
-    }
 }
 
 /// Padding metrics for message bubble content (`ui/chat/chat.style:L25`).

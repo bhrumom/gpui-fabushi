@@ -329,25 +329,9 @@ impl AutomationPluginPackageRequest {
         self
     }
 
-    pub fn with_ui_schema(mut self, schema: Value) -> Self {
-        self.ui_schema = Some(schema);
-        self
-    }
 
-    pub fn with_logic_wasm(mut self, wasm_bytes: Vec<u8>) -> Self {
-        self.logic_wasm = Some(wasm_bytes);
-        self
-    }
 
-    pub fn with_network_allow_hosts(mut self, hosts: Vec<String>) -> Self {
-        self.network_allow_hosts = hosts;
-        self
-    }
 
-    pub fn with_trust_tier(mut self, tier: AppTrustTier) -> Self {
-        self.trust_tier = tier;
-        self
-    }
 }
 
 /// Options for packaging a persisted [`WorkflowRecord`] into a standard `.zip` automation plugin

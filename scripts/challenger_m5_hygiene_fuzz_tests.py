@@ -7,7 +7,7 @@ Milestone 5 Iteration 2 Gate: Build Garbage & Compiler Fuzzing Challenger.
 
 Objectives & Fuzzing Scenarios:
 1. Multi-crate compiler cache stability across repeated runs and `cargo check --workspace`
-2. Safe compiler artifact retention policy (.rcgu.o, incremental, dSYM, test binaries pruned;
+2. Safe compiler artifact retention policy (.rcgu.o, non-local incremental, dSYM, test binaries pruned;
    .rmeta, .rlib, .fingerprint strictly preserved to prevent E0460/E0463 regressions)
 3. Hostile filesystem edge cases:
    - Deep nested directories (25+ levels deep) under target/
@@ -448,15 +448,21 @@ class TestBuildHygieneFuzzSuite(unittest.TestCase):
 
     def test_11_deeply_nested_paths_under_target(self):
         """Test deeply nested directories (25+ levels deep) under target/ incremental caches."""
-        deep_inc = os.path.join(self.tmp_target, "debug", "incremental", *[f"nest_{i}" for i in range(25)])
+        deep_inc = os.path.join(self.tmp_target, "ci", "incremental", *[f"nest_{i}" for i in range(25)])
         os.makedirs(deep_inc, exist_ok=True)
         with open(os.path.join(deep_inc, "deep_cache.bin"), "w") as f:
             f.write("deeply nested incremental cache content")
 
+        local_inc = os.path.join(self.tmp_target, "debug", "incremental", "fabushi_desktop-keep")
+        os.makedirs(local_inc, exist_ok=True)
+        with open(os.path.join(local_inc, "keep.bin"), "w") as f:
+            f.write("local incremental cache content")
+
         c, b = clean_build_garbage.clean_target_dir(self.tmp_target, force=True)
-        self.assertEqual(c, 1, "Should clean exactly 1 incremental cache bundle")
+        self.assertEqual(c, 1, "Should clean exactly 1 non-local incremental cache bundle")
         self.assertGreater(b, 0, "Freed bytes should be > 0")
-        self.assertFalse(os.path.exists(os.path.join(self.tmp_target, "debug", "incremental")), "Incremental dir must be removed")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp_target, "ci", "incremental")), "CI incremental dir must be removed")
+        self.assertTrue(os.path.exists(local_inc), "Local debug incremental cache must be preserved under the cap")
 
     def test_12_space_and_unicode_filenames(self):
         """Test handling of space-containing and unicode/emoji filenames."""

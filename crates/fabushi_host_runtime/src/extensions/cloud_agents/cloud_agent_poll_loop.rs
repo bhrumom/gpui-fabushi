@@ -423,11 +423,6 @@ impl CloudAgentTeamAdminPolicyCache {
             });
     }
 
-    pub fn wait_for_refresh_for_testing(&self) {
-        while self.refreshing.load(Ordering::Acquire) {
-            std::thread::yield_now();
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -481,10 +476,6 @@ impl CloudAgentCompletionPoller {
         self
     }
 
-    pub fn with_random(mut self, random: Arc<dyn Fn() -> f64 + Send + Sync>) -> Self {
-        self.random = random;
-        self
-    }
 
     pub fn dispose(&self) {
         self.disposed.store(true, Ordering::Release);

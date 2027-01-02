@@ -40,12 +40,6 @@ impl SecretsAuditManager {
         );
     }
 
-    pub fn get_channel_env_vars(&self, channel_id: &str) -> Vec<String> {
-        self.channel_env_vars
-            .get(&channel_id.to_ascii_lowercase())
-            .cloned()
-            .unwrap_or_default()
-    }
 
     pub fn audit_json_value(&self, root: &Value, prefix: &str) -> Vec<SecretAuditFinding> {
         let mut findings = Vec::new();

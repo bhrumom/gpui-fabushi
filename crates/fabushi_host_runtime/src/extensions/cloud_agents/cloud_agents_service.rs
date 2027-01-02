@@ -840,12 +840,6 @@ impl SandCloudAgentManager {
         self.model_catalog.list_models()
     }
 
-    pub fn launched_ids_snapshot(&self) -> BTreeSet<String> {
-        self.launched_ids
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
 
     pub fn remember_managed_id(&self, bc_id: &str) {
         self.launched_ids

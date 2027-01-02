@@ -17,11 +17,6 @@ fn reporter_slot() -> &'static RwLock<Option<SessionDiagnosticsReporter>> {
     REPORTER.get_or_init(|| RwLock::new(None))
 }
 
-pub fn pin_session_diagnostics_reporter(reporter: Option<SessionDiagnosticsReporter>) {
-    if let Ok(mut slot) = reporter_slot().write() {
-        *slot = reporter;
-    }
-}
 
 pub fn report_session_diagnostic(report: &SessionDiagnostic) {
     let reporter = reporter_slot()

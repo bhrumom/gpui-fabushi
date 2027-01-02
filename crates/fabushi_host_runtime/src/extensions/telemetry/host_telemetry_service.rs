@@ -251,18 +251,6 @@ impl HostStructuredLogTurnTelemetry {
         }
     }
 
-    pub fn note_retry(&mut self, delay_ms: Option<u64>, cause: Option<&str>) {
-        if self.finalized {
-            return;
-        }
-        self.retry_count = self.retry_count.saturating_add(1);
-        self.backoff_total_ms = self
-            .backoff_total_ms
-            .saturating_add(delay_ms.unwrap_or_default());
-        if let Some(cause) = cause.filter(|value| !value.is_empty()) {
-            self.retry_cause = Some(cause.to_string());
-        }
-    }
 
     pub fn finalize(
         &mut self,
@@ -468,26 +456,7 @@ impl HostStructuredLogTelemetry {
         self.report_projection(&box_log_ship_telemetry(report))
     }
 
-    pub fn report_auto_review_approval(
-        &self,
-        report: &AutoReviewApprovalReport,
-    ) -> io::Result<()> {
-        self.report_projection(&auto_review_approval_telemetry(report))
-    }
 
-    pub fn report_auto_review_display_recheck_failed(
-        &self,
-        conversation_id: &str,
-    ) -> io::Result<()> {
-        self.report_projection(&HostTelemetryProjection {
-            level: Some("info"),
-            event: Some("sand.auto_review.display_recheck_failed"),
-            metadata: BTreeMap::from([
-                ("conversation_id".into(), conversation_id.to_string()),
-                ("surface".into(), "computer".into()),
-            ]),
-        })
-    }
 
     pub fn report_auto_review_expire_sweep_failed(
         &self,
@@ -597,29 +566,14 @@ impl HostStructuredLogTelemetry {
         self.report_projection(&automation_fire_dropped_telemetry(report))
     }
 
-    pub fn report_local_exec_refused(&self, report: &LocalExecRefusedReport) -> io::Result<()> {
-        self.report_projection(&local_exec_refused_telemetry(report))
-    }
 
-    pub fn report_local_exec_provider(&self, report: &LocalExecProviderReport) -> io::Result<()> {
-        self.report_projection(&local_exec_provider_telemetry(report))
-    }
 
-    pub fn report_local_exec_failed(&self, report: &LocalExecFailedReport) -> io::Result<()> {
-        self.report_projection(&local_exec_failed_telemetry(report))
-    }
 
-    pub fn report_webauthn_proxy(&self, report: &WebAuthnProxyReport) -> io::Result<()> {
-        self.report_projection(&webauthn_proxy_telemetry(report))
-    }
 
     pub fn report_memory_synthesis(&self, report: &MemorySynthesisReport) -> io::Result<()> {
         self.report_projection(&memory_synthesis_telemetry(report))
     }
 
-    pub fn report_host_startup(&self, metadata: BTreeMap<String, String>) -> io::Result<()> {
-        self.report_projection(&host_startup_telemetry(metadata, HOST_BUILT_AT_MS))
-    }
 
     pub fn report_subagent_revival(&self, report: &SubagentRevivalReport) -> io::Result<()> {
         self.report_projection(&subagent_revival_telemetry(report))
@@ -633,35 +587,14 @@ impl HostStructuredLogTelemetry {
         self.report_projection(&pending_wake_telemetry(report))
     }
 
-    pub fn report_box_disk_pressure(&self, report: &DiskPressureReport) -> io::Result<()> {
-        let mut projection = disk_pressure_telemetry(report);
-        projection.event = Some("sand.box.disk_pressure");
-        self.report_projection(&projection)
-    }
 
     pub fn report_host_diagnostic(&self, report: &HostDiagnostic) -> io::Result<()> {
         self.report_projection(&host_diagnostic_telemetry(report))
     }
 
-    pub fn report_host_crash(&self, kind: &str) -> io::Result<()> {
-        self.report_projection(&HostTelemetryProjection {
-            level: Some("error"),
-            event: Some("sand.host.crash"),
-            metadata: BTreeMap::from([("kind".into(), kind.to_string())]),
-        })
-    }
 
-    pub fn report_host_event_bus_failure(&self, report: &HostEventBusReport) -> io::Result<()> {
-        self.report_projection(&host_event_bus_telemetry(report))
-    }
 
-    pub fn report_gateway_command_timing(&self, report: &GatewayCommandReport) -> io::Result<()> {
-        self.report_projection(&gateway_command_timing_telemetry(report))
-    }
 
-    pub fn report_gateway_command_error(&self, report: &GatewayCommandReport) -> io::Result<()> {
-        self.report_projection(&gateway_command_error_telemetry(report))
-    }
 
     pub fn report_session_diagnostic(
         &self,
@@ -670,9 +603,6 @@ impl HostStructuredLogTelemetry {
         self.report_projection(&session_diagnostic_telemetry(report))
     }
 
-    pub fn report_conversation_gc(&self, report: &ConversationGcReport) -> io::Result<()> {
-        self.report_projection(&conversation_gc_telemetry(report))
-    }
 
     pub fn report_send_dispatch(&self, report: &SendDispatchReport) -> io::Result<()> {
         self.report_projection(&send_dispatch_telemetry(report))
@@ -739,31 +669,7 @@ impl HostStructuredLogTelemetry {
         self.report_projection(&computer_use_usage_telemetry(fields))
     }
 
-    pub fn report_host_upgrade(&self, metadata: BTreeMap<String, String>) -> io::Result<()> {
-        let level = if metadata.get("outcome").map(String::as_str) == Some("failed") {
-            "warn"
-        } else {
-            "info"
-        };
-        self.report_projection(&HostTelemetryProjection {
-            level: Some(level),
-            event: Some("sand.host.upgrade"),
-            metadata,
-        })
-    }
 
-    pub fn report_host_upgrade_confirmed(&self, metadata: BTreeMap<String, String>) -> bool {
-        let level = if metadata.get("outcome").map(String::as_str) == Some("failed") {
-            "warn"
-        } else {
-            "info"
-        };
-        self.ship_confirmed_projection(&HostTelemetryProjection {
-            level: Some(level),
-            event: Some("sand.host.upgrade"),
-            metadata,
-        })
-    }
 
     pub fn report_desktop_health(
         &self,
@@ -783,69 +689,9 @@ impl HostStructuredLogTelemetry {
         self.report_projection(&projection)
     }
 
-    pub fn report_box_store_sync_cycle(
-        &self,
-        level: &str,
-        metadata: &BTreeMap<String, String>,
-    ) -> io::Result<()> {
-        let level = match level {
-            "warn" => "warn",
-            "error" => "error",
-            _ => "info",
-        };
-        self.report_projection(&HostTelemetryProjection {
-            level: Some(level),
-            event: Some("sand.box_store_sync"),
-            metadata: metadata.clone(),
-        })
-    }
 
-    pub fn report_box_store_db_capture(
-        &self,
-        level: &str,
-        metadata: &BTreeMap<String, String>,
-    ) -> io::Result<()> {
-        let level = match level {
-            "warn" => "warn",
-            "error" => "error",
-            _ => "info",
-        };
-        self.report_projection(&HostTelemetryProjection {
-            level: Some(level),
-            event: Some("sand.box_store_db_capture"),
-            metadata: metadata.clone(),
-        })
-    }
 
-    pub fn report_box_store_manifest_conflict(
-        &self,
-        level: &str,
-        metadata: &BTreeMap<String, String>,
-    ) -> io::Result<()> {
-        let level = match level {
-            "warn" => "warn",
-            "error" => "error",
-            _ => "info",
-        };
-        self.report_projection(&HostTelemetryProjection {
-            level: Some(level),
-            event: Some("sand.box_store_manifest_conflict"),
-            metadata: metadata.clone(),
-        })
-    }
 
-    pub fn report_chrome_session_stage(
-        &self,
-        level: &str,
-        metadata: &BTreeMap<String, String>,
-    ) -> io::Result<()> {
-        let level = if level == "warn" { "warn" } else { "info" };
-        self.report_projection(&HostTelemetryProjection {
-            level: Some(level),
-            event: Some("sand.chrome_session_stage"),
-            metadata: metadata.clone(),
-        })
-    }
 
     pub fn report_mcp_discovery_failed(
         &self,
@@ -858,13 +704,6 @@ impl HostStructuredLogTelemetry {
         self.report_projection(&connector_auth_telemetry(report, "host"))
     }
 
-    pub fn report_box_copy_in(
-        &self,
-        level: &'static str,
-        metadata: BTreeMap<String, String>,
-    ) -> io::Result<()> {
-        self.report_projection(&box_copy_in_telemetry(level, metadata))
-    }
 
     pub fn report_box_recreate_decided(
         &self,
@@ -880,13 +719,7 @@ impl HostStructuredLogTelemetry {
         self.report_projection(&automation_lifecycle_telemetry(report))
     }
 
-    pub fn report_agent_open(&self, report: &AgentOpenReport) -> io::Result<()> {
-        self.report_projection(&agent_open_telemetry(report))
-    }
 
-    pub fn report_invariant_violation(&self, report: &SandInvariantReport) -> io::Result<()> {
-        self.report_projection(&invariant_violation_telemetry(report))
-    }
 
     pub fn report_journal_outcome(&self, report: &JournalOutcomeReport) -> io::Result<()> {
         self.report_projection(&journal_outcome_telemetry(report))
@@ -909,117 +742,13 @@ impl HostStructuredLogTelemetry {
         self.report_projection(&bot_block_detail_telemetry(report))
     }
 
-    pub fn report_mcp_auth_cleanup(&self, outcome: &str, removed_count: usize) -> io::Result<()> {
-        self.report_projection(&HostTelemetryProjection {
-            level: Some(if outcome == "error" { "warn" } else { "info" }),
-            event: Some("sand.mcp_auth_cleanup"),
-            metadata: BTreeMap::from([
-                ("outcome".into(), outcome.to_string()),
-                ("removed_count".into(), removed_count.to_string()),
-            ]),
-        })
-    }
 
-    pub fn report_local_tool_permission_stranded_retirement(&self) -> io::Result<()> {
-        self.report_projection(&HostTelemetryProjection {
-            level: Some("warn"),
-            event: Some("sand.client_resource"),
-            metadata: BTreeMap::from([
-                ("domain".into(), "permissions".into()),
-                ("operation".into(), "resolveLocalToolPermission".into()),
-                ("state".into(), "failed".into()),
-                ("failure_code".into(), "permissions/stranded-ask-retired".into()),
-                ("boundary".into(), "host".into()),
-                ("retry_owner".into(), "none".into()),
-            ]),
-        })
-    }
 
-    pub fn report_skill_publish_edge_failed(&self, stage: &str, error_class: &str) -> io::Result<()> {
-        self.report_projection(&HostTelemetryProjection {
-            level: Some("warn"),
-            event: Some("sand.skill_publish.edge_failed"),
-            metadata: BTreeMap::from([
-                ("stage".into(), stage.to_string()),
-                ("error_class".into(), error_class.to_string()),
-            ]),
-        })
-    }
 
-    pub fn report_plugin_skills_sync(
-        &self,
-        trigger: &str,
-        outcome: &str,
-        changed: bool,
-        skill_count: usize,
-        error_class: Option<&str>,
-        duration_ms: i64,
-    ) -> io::Result<()> {
-        let mut metadata = BTreeMap::from([
-            ("trigger".into(), trigger.to_string()),
-            ("outcome".into(), outcome.to_string()),
-            ("changed".into(), changed.to_string()),
-            ("skill_count".into(), skill_count.to_string()),
-            ("duration_ms".into(), duration_ms.to_string()),
-        ]);
-        if let Some(error_class) = error_class {
-            metadata.insert("error_class".into(), error_class.to_string());
-        }
-        self.report_projection(&HostTelemetryProjection {
-            level: Some(if outcome == "failed" { "warn" } else { "info" }),
-            event: Some("sand.plugin_skills.sync"),
-            metadata,
-        })
-    }
 
-    pub fn report_teach_recording_cap_stop_failed(&self, report: &Value) -> io::Result<()> {
-        let mut metadata = BTreeMap::new();
-        if let Some(error_class) = report.get("errorClass").and_then(Value::as_str) {
-            metadata.insert("error_class".into(), error_class.to_string());
-        }
-        self.report_projection(&HostTelemetryProjection {
-            level: Some("warn"),
-            event: Some("sand.teach.cap_stop_failed"),
-            metadata,
-        })
-    }
 
-    pub fn report_teach_recording_start_failed(&self, report: &Value) -> io::Result<()> {
-        let mut metadata = BTreeMap::new();
-        if let Some(kind) = report.get("kind").and_then(Value::as_str) {
-            metadata.insert("kind".into(), kind.to_string());
-        }
-        if let Some(error_class) = report.get("errorClass").and_then(Value::as_str) {
-            metadata.insert("error_class".into(), error_class.to_string());
-        }
-        if let Some(window_index) = report.get("windowIndex").and_then(Value::as_u64) {
-            metadata.insert("window_index".into(), window_index.to_string());
-        }
-        if let Some(entry_point) = report.get("entryPoint").and_then(Value::as_str) {
-            metadata.insert("entry_point".into(), entry_point.to_string());
-        }
-        self.report_projection(&HostTelemetryProjection {
-            level: Some("warn"),
-            event: Some("sand.teach.recording_start_failed"),
-            metadata,
-        })
-    }
 
-    pub fn report_search_index_health(&self, report: &Value) -> io::Result<()> {
-        self.sink.emit(&PersistedHostTelemetryRecord {
-            channel: "structured_log".into(),
-            event: "sand.search_index_health".into(),
-            payload: report.clone(),
-        })
-    }
 
-    pub fn report_host_extension_diagnostic(&self, diagnostic: &Value) -> io::Result<()> {
-        self.sink.emit(&PersistedHostTelemetryRecord {
-            channel: "structured_log".into(),
-            event: "sand.host_extension_diagnostic".into(),
-            payload: diagnostic.clone(),
-        })
-    }
 
     pub fn report_child_process_spawn_sample(
         &self,
@@ -1043,24 +772,7 @@ impl HostStructuredLogTelemetry {
         self.report_projection(&experiments_diagnostic_telemetry(diagnostic))
     }
 
-    pub fn report_automation_shadow_prune(&self, report: &Value) -> io::Result<()> {
-        self.sink.emit(&PersistedHostTelemetryRecord {
-            channel: "structured_log".into(),
-            event: "sand.automation_shadow_prune".into(),
-            payload: report.clone(),
-        })
-    }
 
-    pub fn report_box_boot_stage_confirmed(&self, stage: &str, duration_ms: u64) -> bool {
-        let mut metadata = BTreeMap::new();
-        metadata.insert("stage".into(), stage.to_string());
-        metadata.insert("duration_ms".into(), duration_ms.to_string());
-        self.ship_confirmed_projection(&HostTelemetryProjection {
-            level: Some("info"),
-            event: Some("sand.box.boot_stage_confirmed"),
-            metadata,
-        })
-    }
 }
 
 pub const REPORT_CONNECTOR_AUTH_GATEWAY_METHOD: &str = "reportConnectorAuth";
@@ -1120,67 +832,6 @@ fn connector_auth_error_from_json(value: &Value) -> Result<SandErrorValue, Conne
     Ok(error)
 }
 
-pub fn dispatch_connector_auth_gateway(
-    logs: &HostStructuredLogTelemetry,
-    method: &str,
-    args: &Value,
-) -> Option<Result<Value, ConnectorAuthGatewayError>> {
-    if method != REPORT_CONNECTOR_AUTH_GATEWAY_METHOD {
-        return None;
-    }
-    let phase = match args.get("phase").and_then(Value::as_str) {
-        Some(value) => value.to_string(),
-        None => {
-            return Some(Err(ConnectorAuthGatewayError::BadRequest(
-                "reportConnectorAuth requires string phase".into(),
-            )));
-        }
-    };
-    let outcome = match args.get("outcome").and_then(Value::as_str) {
-        Some(value) => value.to_string(),
-        None => {
-            return Some(Err(ConnectorAuthGatewayError::BadRequest(
-                "reportConnectorAuth requires string outcome".into(),
-            )));
-        }
-    };
-    let server_name = match connector_auth_optional_string(args, "serverName") {
-        Ok(value) => value,
-        Err(error) => return Some(Err(error)),
-    };
-    let server_id = match connector_auth_optional_string(args, "serverId") {
-        Ok(value) => value,
-        Err(error) => return Some(Err(error)),
-    };
-    let reauth = match args.get("reauth") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(value)) => Some(*value),
-        Some(_) => {
-            return Some(Err(ConnectorAuthGatewayError::BadRequest(
-                "reportConnectorAuth requires boolean reauth when present".into(),
-            )));
-        }
-    };
-    let error = match args.get("error") {
-        None | Some(Value::Null) => None,
-        Some(value) => match connector_auth_error_from_json(value) {
-            Ok(value) => Some(value),
-            Err(error) => return Some(Err(error)),
-        },
-    };
-    Some(
-        logs.report_connector_auth(&ConnectorAuthReport {
-            phase,
-            outcome,
-            server_name,
-            server_id,
-            reauth,
-            error,
-        })
-        .map(|_| json!({ "reported": true }))
-        .map_err(|error| ConnectorAuthGatewayError::Internal(error.to_string())),
-    )
-}
 
 pub const REPORT_MCP_DISCOVERY_FAILED_GATEWAY_METHOD: &str = "reportMcpDiscoveryFailed";
 
@@ -1190,53 +841,6 @@ pub enum McpDiscoveryFailedGatewayError {
     Internal(String),
 }
 
-pub fn dispatch_mcp_discovery_failed_gateway(
-    logs: &HostStructuredLogTelemetry,
-    method: &str,
-    args: &Value,
-) -> Option<Result<Value, McpDiscoveryFailedGatewayError>> {
-    if method != REPORT_MCP_DISCOVERY_FAILED_GATEWAY_METHOD {
-        return None;
-    }
-    let error_class = match args
-        .get("errorClass")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(value) => value.to_string(),
-        None => {
-            return Some(Err(McpDiscoveryFailedGatewayError::BadRequest(
-                "reportMcpDiscoveryFailed requires non-empty errorClass".into(),
-            )));
-        }
-    };
-    let elapsed_ms = match args.get("elapsedMs").and_then(Value::as_f64) {
-        Some(value) if value.is_finite() && value >= 0.0 => value,
-        _ => {
-            return Some(Err(McpDiscoveryFailedGatewayError::BadRequest(
-                "reportMcpDiscoveryFailed requires finite non-negative elapsedMs".into(),
-            )));
-        }
-    };
-    let served_stale = match args.get("servedStale").and_then(Value::as_bool) {
-        Some(value) => value,
-        None => {
-            return Some(Err(McpDiscoveryFailedGatewayError::BadRequest(
-                "reportMcpDiscoveryFailed requires boolean servedStale".into(),
-            )));
-        }
-    };
-    Some(
-        logs.report_mcp_discovery_failed(&McpDiscoveryFailedReport {
-            error_class,
-            elapsed_ms,
-            served_stale,
-        })
-        .map(|_| json!({ "reported": true }))
-        .map_err(|error| McpDiscoveryFailedGatewayError::Internal(error.to_string())),
-    )
-}
 
 #[derive(Clone)]
 pub struct HostProductAnalytics {
@@ -2171,44 +1775,7 @@ impl HostTelemetryService {
         }
     }
 
-    pub fn start_host_crash_marker_forwarding(
-        &self,
-        store: FileHostCrashMarkerStore,
-    ) -> io::Result<bool> {
-        if self.disposed.load(Ordering::Acquire) {
-            return Err(io::Error::other(
-                "Host telemetry service is already disposed",
-            ));
-        }
-        if !self.started.load(Ordering::Acquire) {
-            return Err(io::Error::other("Host telemetry service is not started"));
-        }
-        let mut runtime = self
-            .runtime
-            .lock()
-            .map_err(|_| io::Error::other("Host telemetry runtime mutex poisoned"))?;
-        if runtime.crash_marker_forwarder.is_some() {
-            return Ok(false);
-        }
-        runtime.crash_marker_forwarder = Some(HostCrashMarkerForwarder::start_with_store(
-            self.logs.clone(),
-            store,
-        ));
-        Ok(true)
-    }
 
-    pub fn stop_host_crash_marker_forwarding(&self) -> io::Result<bool> {
-        let forwarder = {
-            let mut runtime = self
-                .runtime
-                .lock()
-                .map_err(|_| io::Error::other("Host telemetry runtime mutex poisoned"))?;
-            runtime.crash_marker_forwarder.take()
-        };
-        let stopped = forwarder.is_some();
-        drop(forwarder);
-        Ok(stopped)
-    }
 
     pub fn set_host_bundle_identity(&self, identity: HostBundleIdentity) -> io::Result<()> {
         if self.disposed.load(Ordering::Acquire) {
@@ -2409,25 +1976,9 @@ impl HostTelemetryApi {
         self.service.note_sand_model_experiment_active();
     }
 
-    pub fn forward_console(&self, level: &str, message: &str) {
-        let _ = self.service.logs.report_host_log(level, message);
-    }
 
     pub fn monotonic_now_ms(&self) -> f64 {
         self.service.monotonic_now_ms()
     }
 
-    pub fn create_host_lifecycle_progress(
-        &self,
-        started_at: f64,
-        watchdog: WatchdogArm,
-    ) -> HostLifecycleProgress {
-        let service = Arc::clone(&self.service);
-        let now = Arc::new(move || service.monotonic_now_ms());
-        let logs = self.service.logs.clone();
-        let report = Arc::new(move |report| {
-            let _ = logs.report_host_lifecycle(report);
-        });
-        HostLifecycleProgress::new(started_at, now, report, watchdog)
-    }
 }

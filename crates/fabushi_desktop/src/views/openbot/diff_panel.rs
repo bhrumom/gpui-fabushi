@@ -115,27 +115,6 @@ impl DiffFileEntry {
         }
     }
 
-    /// Converts an `OC-M4` shadow snapshot [`FileDiffInfo`] into a [`DiffFileEntry`].
-    pub fn from_snapshot_diff(info: &FileDiffInfo, raw_diff: impl Into<String>) -> Self {
-        let status = match info.status {
-            FileChangeStatus::Added => "A",
-            FileChangeStatus::Modified => "M",
-            FileChangeStatus::Deleted => "D",
-            FileChangeStatus::Renamed => "R",
-        };
-        let raw_diff = raw_diff.into();
-        let is_binary = is_binary_text(&raw_diff);
-        let total_lines = raw_diff.lines().count().max(1);
-        Self {
-            path: info.path.clone(),
-            status: status.to_string(),
-            additions: info.additions,
-            deletions: info.deletions,
-            is_binary,
-            raw_diff,
-            total_lines,
-        }
-    }
 }
 
 /// Bounds-clamped inline line comment anchored to a diff file range.
@@ -389,24 +368,6 @@ impl DiffPanelState {
         std::mem::take(&mut self.pending_actions)
     }
 
-    /// Scrolls the 128-line diff window safely within bounds.
-    pub fn scroll_window(&mut self, delta_lines: isize) {
-        let total = self
-            .selected_entry()
-            .map(|e| e.total_lines)
-            .unwrap_or(0);
-        let max_start = total.saturating_sub(self.visible_window_lines.max(1));
-        if delta_lines >= 0 {
-            self.visible_start_line = self
-                .visible_start_line
-                .saturating_add(delta_lines as usize)
-                .min(max_start);
-        } else {
-            self.visible_start_line = self
-                .visible_start_line
-                .saturating_sub(delta_lines.unsigned_abs());
-        }
-    }
 }
 
 fn palette_color(palette: &OpenBotPalette, token: &str, fallback: u32) -> Rgba {

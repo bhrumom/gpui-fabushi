@@ -25,10 +25,6 @@ use crate::components::bloub_avatar::{
 use crate::theme::openbot_palette::{OpenBotColorScheme, OpenBotPalette, parse_css_color_to_rgba};
 use crate::theme::{IconName, tg_icon_rgba};
 
-/// Maximum overlapping avatars rendered in the channel conversation header row (`3`).
-pub const CHANNEL_HEADER_ROW_LIMIT: usize = CHANNEL_ROW_LIMIT;
-/// Horizontal negative overlap between adjacent header row member avatars (`-16.0px`).
-pub const CHANNEL_HEADER_OVERLAP_PX: f32 = CHANNEL_ROW_OVERLAP_PX;
 /// Horizontal negative overlap between adjacent active/departing worker avatars (`-8.0px`).
 pub const CHANNEL_ACTIVITY_OVERLAP_PX: f32 = BLOUB_ACTIVITY_OVERLAP_PX;
 /// Automatic transfer/reassignment loop threshold (`8`).
@@ -42,19 +38,9 @@ pub const CHANNEL_REPLY_LIMIT: usize = fabushi_ui_specs::contracts::channels::CH
 /// Maximum characters for a single bot-to-bot `channel_reply` message (`2_000`).
 pub const CHANNEL_REPLY_CHARACTERS: usize =
     fabushi_ui_specs::contracts::channels::CHANNEL_REPLY_CHARACTERS;
-/// Minimum conversation viewport width (`424px`).
-pub const CHANNEL_CONVERSATION_MIN_WIDTH_PX: f32 = 424.0;
 /// Fallback display label shown when a channel message author has been deleted or is unavailable (`UI-F11`).
 pub const UNAVAILABLE_CHANNEL_AUTHOR_LABEL: &str = "Unavailable agent";
 
-/// Returns the live context-menu items for a channel based on its archived state (`UI-F11`).
-pub fn channel_context_menu_items(archived: bool) -> Vec<&'static str> {
-    if archived {
-        vec!["Restore"]
-    } else {
-        vec!["Archive", "Settings"]
-    }
-}
 
 /// Resolves a channel author display label, falling back to [`UNAVAILABLE_CHANNEL_AUTHOR_LABEL`]
 /// when the agent is deleted or has an empty/whitespace name (`UI-F11`).
@@ -79,26 +65,6 @@ pub struct MergedRoutingRow {
     pub agent_ids: Vec<String>,
 }
 
-/// Merges adjacent `ChannelRoutingEvent`s that share an identical `action`, deduplicating
-/// repeated `agent_id`s in encounter order while never merging across distinct actions.
-pub fn merge_consecutive_routing_events(events: &[ChannelRoutingEvent]) -> Vec<MergedRoutingRow> {
-    let mut merged: Vec<MergedRoutingRow> = Vec::new();
-    for event in events {
-        if let Some(last) = merged.last_mut() {
-            if last.action == event.action {
-                if !last.agent_ids.iter().any(|id| id == &event.agent_id) {
-                    last.agent_ids.push(event.agent_id.clone());
-                }
-                continue;
-            }
-        }
-        merged.push(MergedRoutingRow {
-            action: event.action.clone(),
-            agent_ids: vec![event.agent_id.clone()],
-        });
-    }
-    merged
-}
 
 /// Formats a slice of display names into a natural English list (`"A"`, `"A and B"`, `"A, B, and C"`).
 pub fn format_human_list(names: &[String]) -> String {
@@ -219,20 +185,6 @@ impl AwaitingRepliesTracker {
         }
     }
 
-    pub fn upsert_entry(&mut self, entry: AwaitingReplyEntry) {
-        if entry.state.is_active() {
-            self.dismissed = false;
-        }
-        if let Some(existing) = self
-            .entries
-            .iter_mut()
-            .find(|item| item.agent_id == entry.agent_id)
-        {
-            *existing = entry;
-        } else {
-            self.entries.push(entry);
-        }
-    }
 
     /// Returns `(done, total)` settled reply counts across all entries.
     pub fn progress(&self) -> (usize, usize) {
@@ -240,12 +192,6 @@ impl AwaitingRepliesTracker {
         (done, self.entries.len())
     }
 
-    pub fn replied_count(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| e.state == AwaitingReplyState::Replied)
-            .count()
-    }
 
     pub fn failed_or_stopped_count(&self) -> usize {
         self.entries.iter().filter(|e| e.state.is_failure()).count()
@@ -260,25 +206,6 @@ impl AwaitingRepliesTracker {
         !archived && !self.dismissed && !self.entries.is_empty()
     }
 
-    pub fn header_status_text(&self) -> String {
-        if let Some(waiting) = self
-            .entries
-            .iter()
-            .find_map(|e| e.waiting_reason.as_deref().filter(|r| !r.trim().is_empty()))
-        {
-            return waiting.to_string();
-        }
-        if self.all_settled() {
-            let failed = self.failed_or_stopped_count();
-            if failed > 0 {
-                format!("{failed} stopped or failed")
-            } else {
-                "All replied".to_string()
-            }
-        } else {
-            "Working".to_string()
-        }
-    }
 
     pub fn toggle_collapsed(&mut self) {
         self.collapsed = !self.collapsed;
@@ -294,56 +221,9 @@ impl AwaitingRepliesTracker {
         }
     }
 
-    pub fn mark_stopped(&mut self, agent_id: &str) -> bool {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.agent_id == agent_id && e.state.is_active())
-        {
-            entry.state = AwaitingReplyState::Stopped;
-            entry.waiting_reason = None;
-            true
-        } else {
-            false
-        }
-    }
 
-    pub fn available_actions_for(&self, agent_id: &str) -> Vec<AwaitingReplyAction> {
-        let mut actions = Vec::new();
-        if let Some(entry) = self.entries.iter().find(|e| e.agent_id == agent_id) {
-            if entry.can_answer() {
-                actions.push(AwaitingReplyAction::Answer {
-                    agent_id: entry.agent_id.clone(),
-                });
-            }
-            if entry.can_steer() {
-                if let Some(delivery_id) = &entry.delivery_id {
-                    actions.push(AwaitingReplyAction::Steer {
-                        agent_id: entry.agent_id.clone(),
-                        delivery_id: delivery_id.clone(),
-                    });
-                }
-            }
-            if entry.can_stop() {
-                actions.push(AwaitingReplyAction::Stop {
-                    agent_id: entry.agent_id.clone(),
-                });
-            }
-        }
-        if self.all_settled() {
-            actions.push(AwaitingReplyAction::Dismiss);
-        }
-        actions
-    }
 }
 
-/// Exact 3 recovery actions rendered on frosted-glass `ChannelStoppedTasks` cards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum StoppedTaskRecoveryAction {
-    Continue,
-    Reassign,
-    Cancel,
-}
 
 /// Canonical UI button labels for stopped channel task recovery.
 pub const STOPPED_TASK_RECOVERY_ACTION_LABELS: [&str; 3] = ["Continue", "Reassign", "Cancel"];
@@ -371,12 +251,6 @@ impl StoppedChannelTaskBannerItem {
         }
     }
 
-    /// `Continue` is hidden if `owner_agent_id` is absent or has been removed from channel `members`.
-    pub fn can_continue(&self, members: &[String]) -> bool {
-        self.owner_agent_id
-            .as_deref()
-            .is_some_and(|owner| members.iter().any(|m| m == owner))
-    }
 
     /// Returns eligible reassign targets from `members`, strictly excluding `owner_agent_id`.
     pub fn reassign_candidates(&self, members: &[String]) -> Vec<String> {
@@ -384,43 +258,6 @@ impl StoppedChannelTaskBannerItem {
         ChannelStoppedTasksState::reassign_candidates(members, excluded)
     }
 
-    /// Formats the stop/loop reason; on `CHANNEL_ASSIGNMENT_LIMIT` loops, explicitly names all `run_agent_ids`.
-    pub fn formatted_reason(&self, agent_names: &BTreeMap<String, String>) -> String {
-        if self.is_assignment_loop {
-            let mut seen = HashSet::new();
-            let mut names = Vec::new();
-            for id in &self.run_agent_ids {
-                if seen.insert(id.as_str()) {
-                    let display = agent_names.get(id).cloned().unwrap_or_else(|| id.clone());
-                    names.push(display);
-                }
-            }
-            if names.is_empty() {
-                if let Some(owner) = &self.owner_agent_id {
-                    names.push(
-                        agent_names
-                            .get(owner)
-                            .cloned()
-                            .unwrap_or_else(|| owner.clone()),
-                    );
-                }
-            }
-            let participants = if names.is_empty() {
-                "channel members".to_string()
-            } else {
-                format_human_list(&names)
-            };
-            format!(
-                "Automatic assignment limit ({CHANNEL_ASSIGNMENT_LIMIT}) reached across {participants}. Continue or reassign this task."
-            )
-        } else {
-            self.error
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("This channel task stopped and needs attention.")
-                .to_string()
-        }
-    }
 }
 
 /// Controller for frosted-glass `ChannelStoppedTasks` loop recovery cards above the composer.
@@ -481,33 +318,6 @@ impl ChannelStoppedTasksState {
         self.resuming_ids.contains(task_id)
     }
 
-    /// Hydrates stopped/failed root task banners from contract [`ChannelTask`] rows.
-    pub fn from_channel_tasks(tasks: &[ChannelTask]) -> Self {
-        let mut by_root: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for task in tasks {
-            if let Some(owner) = &task.owner_agent_id {
-                let entry = by_root.entry(task.root_task_id.as_str()).or_default();
-                if !entry.iter().any(|id| id == owner) {
-                    entry.push(owner.clone());
-                }
-            }
-        }
-        let items = tasks
-            .iter()
-            .filter(|t| {
-                t.parent_task_id.is_none()
-                    && matches!(t.state, ChannelTaskState::Paused | ChannelTaskState::Failed)
-            })
-            .map(|t| {
-                let run_agents = by_root
-                    .get(t.root_task_id.as_str())
-                    .cloned()
-                    .unwrap_or_default();
-                StoppedChannelTaskBannerItem::from_channel_task(t, run_agents)
-            })
-            .collect();
-        Self::new(items)
-    }
 
     pub fn is_visible(&self, archived: bool) -> bool {
         !archived && !self.items.is_empty()
@@ -529,17 +339,7 @@ impl ChannelStoppedTasksState {
         STOPPED_TASK_RECOVERY_ACTION_LABELS
     }
 
-    pub fn toggle_reassign_dropdown(&mut self, task_id: &str) {
-        if self.open_reassign_dropdown_task_id.as_deref() == Some(task_id) {
-            self.open_reassign_dropdown_task_id = None;
-        } else {
-            self.open_reassign_dropdown_task_id = Some(task_id.to_string());
-        }
-    }
 
-    pub fn close_reassign_dropdown(&mut self) {
-        self.open_reassign_dropdown_task_id = None;
-    }
 
     pub fn remove_task(&mut self, task_id: &str) {
         self.items.retain(|item| item.task_id != task_id);
@@ -549,28 +349,6 @@ impl ChannelStoppedTasksState {
         }
     }
 
-    /// Validates a `Reassign` action against channel membership and owner exclusion.
-    pub fn validate_reassign(
-        &self,
-        task_id: &str,
-        members: &[String],
-        target_agent_id: &str,
-    ) -> Result<(), String> {
-        let Some(item) = self.items.iter().find(|i| i.task_id == task_id) else {
-            return Err(format!("Stopped task '{task_id}' not found."));
-        };
-        if !members.iter().any(|m| m == target_agent_id) {
-            return Err(format!(
-                "Agent '{target_agent_id}' is not a member of this channel."
-            ));
-        }
-        if item.owner_agent_id.as_deref() == Some(target_agent_id) {
-            return Err(format!(
-                "Agent '{target_agent_id}' already owns task '{task_id}'."
-            ));
-        }
-        Ok(())
-    }
 }
 
 /// Queue / parallel-limit wait notices rendered above the channel composer (`ChannelTaskWait`).

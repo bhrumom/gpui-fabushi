@@ -72,18 +72,6 @@ impl ThumbnailGenerator {
         shrink_to_keep_aspect(width, height, to_width, to_height)
     }
 
-    /// Computes target dimensions within a bounding box, preserving aspect ratio.
-    pub fn compute_target_dimensions(
-        orig_w: u32,
-        orig_h: u32,
-        max_w: u32,
-        max_h: u32,
-    ) -> (u32, u32) {
-        if orig_w == 0 || orig_h == 0 {
-            return (max_w.max(1), max_h.max(1));
-        }
-        shrink_to_keep_aspect(orig_w, orig_h, max_w, max_h)
-    }
 
     /// Fits original dimensions into a standard Fabushi preset without exceeding bounding box.
     pub fn fit_preset(orig_w: u32, orig_h: u32, preset: ThumbnailPreset) -> (u32, u32) {
@@ -91,15 +79,6 @@ impl ThumbnailGenerator {
         shrink_to_keep_aspect(orig_w, orig_h, max_w, max_h)
     }
 
-    /// Fits original dimensions into a standard Fabushi preset, downscaling only if necessary.
-    pub fn fit_preset_downscale_only(
-        orig_w: u32,
-        orig_h: u32,
-        preset: ThumbnailPreset,
-    ) -> (u32, u32) {
-        let (max_w, max_h) = preset.max_dimensions();
-        fit_dimensions_downscale_only(orig_w, orig_h, max_w, max_h)
-    }
 
     /// Resizes an input image (JPEG, PNG, WebP) to the target preset dimensions using Lanczos3 filter.
     pub fn generate_thumbnail(image_bytes: &[u8], preset: ThumbnailPreset) -> Result<Vec<u8>> {
@@ -156,20 +135,6 @@ impl ThumbnailGenerator {
         })
     }
 
-    /// Resizes an input image (PNG, JPEG, WebP) and encodes the thumbnail as PNG (preserving alpha).
-    pub fn generate_thumbnail_png(image_bytes: &[u8], preset: ThumbnailPreset) -> Result<Vec<u8>> {
-        let img = image::load_from_memory(image_bytes)
-            .map_err(|e| TelegramError::Validation(format!("Failed to decode image: {e}")))?;
-        let (max_w, max_h) = preset.max_dimensions();
-        let (target_w, target_h) = shrink_to_keep_aspect(img.width(), img.height(), max_w, max_h);
-        let resized = img.resize_exact(target_w, target_h, image::imageops::FilterType::Lanczos3);
-        let mut output = Vec::new();
-        let mut cursor = Cursor::new(&mut output);
-        resized
-            .write_to(&mut cursor, image::ImageFormat::Png)
-            .map_err(|e| TelegramError::Internal(format!("Failed to encode PNG thumbnail: {e}")))?;
-        Ok(output)
-    }
 
     /// Encodes a Fabushi stripped inline preview (`0x01`, width, height, JPEG scan bytes).
     pub fn generate_stripped_preview(image_bytes: &[u8]) -> Result<Vec<u8>> {

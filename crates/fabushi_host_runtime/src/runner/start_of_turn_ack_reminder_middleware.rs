@@ -108,14 +108,3 @@ impl<E: PromptExecutor> PromptExecutor for StartOfTurnAckReminderMiddleware<E> {
     }
 }
 
-pub fn create_start_of_turn_ack_reminder_middleware<E: PromptExecutor>(
-    executor: E,
-    threshold: Option<usize>,
-    message: Option<&str>,
-) -> StartOfTurnAckReminderMiddleware<E> {
-    StartOfTurnAckReminderMiddleware {
-        inner_executor: executor,
-        threshold: threshold.unwrap_or(DEFAULT_START_OF_TURN_ACK_THRESHOLD),
-        message: build_reminder_message(message.unwrap_or(START_OF_TURN_ACK_REMINDER_MESSAGE)),
-    }
-}

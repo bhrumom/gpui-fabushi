@@ -21,7 +21,7 @@ fabushi_core = { workspace = true }
 fabushi_proto = { workspace = true }
 fabushi_client = { workspace = true }
 fabushi_harness = { workspace = true }
-fabushi_miniapp = { workspace = true }
+fabushi_miniapp = { workspace = true, features = ["server"] }
 fabushi_remote_engine = { workspace = true }
 fabushi_ui_specs = { workspace = true }
 tokio = { workspace = true }
@@ -38,7 +38,6 @@ tracing-subscriber = { workspace = true }
 fabushi_server = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
-tower = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"

@@ -815,6 +815,9 @@ impl AppShell {
             guest_pool.shutdown_all();
         }
         self.bot_browser.fingerprint_profile_manager = None;
+        self.bot_browser.fingerprint_open_inflight = false;
+        self.bot_browser.fingerprint_open_generation =
+            self.bot_browser.fingerprint_open_generation.wrapping_add(1);
         self.bot_browser.proxy_bridge_manager.stop_all();
         self.community_workspace = None;
         self.community_pending_share = None;

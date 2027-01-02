@@ -7,15 +7,9 @@ use crate::extensions::memory::memory_service::{
     normalize_memory_content,
 };
 
-pub const MEMORY_RECENT_PROMPT_LIMIT: usize = 30;
 pub const MEMORY_RECENT_PROMPT_CHAR_BUDGET: usize = 4_000;
-pub const MEMORY_USER_PROFILE_PROMPT_LIMIT: usize = 50;
-pub const MEMORY_USER_RECENT_PROMPT_LIMIT: usize = 15;
 pub const MEMORY_USER_PROFILE_CHAR_BUDGET: usize = 4_000;
 pub const MEMORY_USER_RECENT_CHAR_BUDGET: usize = 2_000;
-pub const MEMORY_PROJECT_PROFILE_PROMPT_LIMIT: usize = 25;
-pub const MEMORY_PROJECT_RECENT_PROMPT_LIMIT: usize = 10;
-pub const MEMORY_PROJECT_INJECTED_CAP: usize = 3;
 pub const MEMORY_PROJECT_PROFILE_CHAR_BUDGET: usize = 2_500;
 pub const MEMORY_PROJECT_RECENT_CHAR_BUDGET: usize = 1_500;
 pub const MEMORY_MAX_CONTENT_LENGTH: usize = 500;
@@ -28,7 +22,6 @@ pub const MEMORY_EPISODE_PROMPT_MARKER: &str = "<<SAND_MEMORY_EPISODE>>";
 pub const MEMORY_EPISODE_PREFIX: &str = "[episode] ";
 pub const MEMORY_NOTE_PREFIX: &str = "[note] ";
 pub const MEMORY_EXTRACTION_NONE_SENTINEL: &str = "NONE";
-pub const MEMORY_EXTRACTION_ARCHIVE_SCAN_LIMIT: usize = 500;
 pub const DEFAULT_EPISODE_INTERVAL: usize = 6;
 pub const MEMORY_DECAY_HALF_LIFE_DAYS: f64 = 30.0;
 pub const DAY_MS: f64 = 86_400_000.0;
@@ -72,9 +65,6 @@ pub struct EpisodeTurn {
     pub agent: String,
 }
 
-pub fn is_memory_freeze_enabled(disable_memory_freeze: Option<&str>) -> bool {
-    disable_memory_freeze != Some("1")
-}
 
 pub fn resolve_frozen_memory_prompt(
     snapshot: Option<&FrozenMemorySnapshot>,
@@ -97,34 +87,7 @@ pub fn resolve_frozen_memory_prompt(
     }
 }
 
-pub fn episode_interval(raw: Option<&str>) -> usize {
-    raw.and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(DEFAULT_EPISODE_INTERVAL)
-}
 
-pub fn is_memorable_exchange(user_message: &str) -> bool {
-    let user = user_message.trim();
-    if user.is_empty() {
-        return false;
-    }
-    if user.chars().count() > 40 || user.contains('?') {
-        return true;
-    }
-    let normalized = user
-        .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '!' | '.' | '…' | ',' | '~' | ')' | ']'))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    !matches!(
-        normalized.as_str(),
-        "hi" | "hey" | "hello" | "yo" | "sup" | "thanks" | "thank you" | "ty" | "thx"
-            | "ok" | "okay" | "k" | "kk" | "cool" | "nice" | "great" | "awesome"
-            | "perfect" | "yes" | "yep" | "yeah" | "no" | "nope" | "sure" | "got it"
-            | "gotcha" | "lol" | "haha" | "np" | "done" | "good" | "bye"
-    )
-}
 
 pub fn memory_importance(content: &str) -> f64 {
     if content.starts_with(MEMORY_EPISODE_PREFIX) {
@@ -136,10 +99,6 @@ pub fn memory_importance(content: &str) -> f64 {
     }
 }
 
-pub fn memory_recall_rank(memory: &MemoryRecord) -> f64 {
-    memory_importance(&memory.content).log2()
-        + memory.created_at as f64 / (MEMORY_DECAY_HALF_LIFE_DAYS * DAY_MS)
-}
 
 pub fn fact_line(memory: &MemoryRecord) -> String {
     format!(
@@ -338,89 +297,8 @@ pub fn render_project_memory_system_prompt(
     lines.join("\n")
 }
 
-pub fn build_extraction_system_prompt() -> String {
-    [
-        MEMORY_EXTRACTION_PROMPT_MARKER,
-        "You maintain the long-term memory of a personal assistant. Read the latest exchange and decide what — if anything — is worth remembering for future, unrelated conversations.",
-        "",
-        "Tag each fact you keep with a category:",
-        "- \"profile\": enduring facts about who the user is and how to work with them — their name and how to address them, role, location, languages, lasting preferences and constraints, and important people or relationships. These are remembered indefinitely.",
-        "- \"log\": substantive history worth keeping — ongoing projects and tasks, decisions, commitments, and time-bound details.",
-        "- \"note\": minor, low-stakes details that might help someday but are not worth keeping in mind every turn (small one-off preferences, incidental context). Notes fade from the always-visible list fastest but stay on disk.",
-        "",
-        "Do NOT record one-off request mechanics, what the assistant did this turn, general knowledge, or anything already present in the existing memory list.",
-        "",
-        "If the new exchange updates or contradicts a fact in the existing memory list (e.g. the user moved, changed jobs, or renamed something), drop anything clearly superseded: output a line \"remove: <the exact existing fact text>\" and then add the corrected fact. Only remove facts that appear verbatim in the existing list — never invent removals.",
-        "",
-        "Write each fact as a self-contained statement, one per line: \"profile: <fact>\", \"log: <fact>\", or \"note: <fact>\" to add, or \"remove: <existing fact>\" to drop a superseded one.",
-        "Output exactly NONE (and nothing else) when there is nothing to add or remove.",
-    ]
-    .join("\n")
-}
 
-pub fn build_extraction_user_prompt(
-    user_message: &str,
-    agent_message: &str,
-    existing_memories: &[String],
-) -> String {
-    let existing = if existing_memories.is_empty() {
-        "(empty)".to_string()
-    } else {
-        existing_memories
-            .iter()
-            .map(|memory| format!("- {memory}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    format!(
-        "Existing memory:\n{existing}\n\nLatest exchange:\nUser: {}\nAssistant: {}",
-        non_empty_or(user_message.trim(), "(no message)"),
-        non_empty_or(agent_message.trim(), "(no message)")
-    )
-}
 
-pub fn parse_extracted_memories(raw: &str, existing_memories: &[String]) -> MemoryExtraction {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(MEMORY_EXTRACTION_NONE_SENTINEL) {
-        return MemoryExtraction::default();
-    }
-    let mut seen = existing_memories
-        .iter()
-        .map(|memory| memory_dedupe_key(memory))
-        .collect::<HashSet<_>>();
-    let mut extraction = MemoryExtraction::default();
-
-    for raw_line in trimmed.lines() {
-        let stripped = strip_list_prefix(raw_line.trim());
-        let (tag, value) = split_category(stripped);
-        let bare = normalize_memory_content(value);
-        if bare.is_empty() || bare.eq_ignore_ascii_case(MEMORY_EXTRACTION_NONE_SENTINEL) {
-            continue;
-        }
-        if tag == Some("remove") {
-            extraction.removals.push(bare);
-            continue;
-        }
-        let content = if tag == Some("note") {
-            normalize_memory_content(&format!("{MEMORY_NOTE_PREFIX}{bare}"))
-        } else {
-            bare
-        };
-        let key = memory_dedupe_key(&content);
-        if !seen.insert(key) {
-            continue;
-        }
-        extraction.additions.push(MemoryAddition {
-            content,
-            kind: if tag == Some("profile") {
-                MemoryKind::Profile
-            } else {
-                MemoryKind::Log
-            },
-        });
-    }
-    extraction
-}
 
 pub fn select_relevant_memories(
     query: &str,
@@ -456,84 +334,9 @@ pub fn select_relevant_memories(
         .collect()
 }
 
-pub fn gather_extraction_memories(
-    recall: &MemoryRecall,
-    archive: &[MemoryRecord],
-    exchange_text: &str,
-) -> Vec<String> {
-    let mut in_prompt = recall.profile.clone();
-    in_prompt.extend(recall.recent.clone());
-    let seen = in_prompt
-        .iter()
-        .map(|memory| memory_dedupe_key(&memory.content))
-        .collect::<HashSet<_>>();
-    let candidates = archive
-        .iter()
-        .filter(|memory| !seen.contains(&memory_dedupe_key(&memory.content)))
-        .cloned()
-        .collect::<Vec<_>>();
-    in_prompt
-        .into_iter()
-        .chain(select_relevant_memories(exchange_text, &candidates, 10))
-        .map(|memory| memory.content)
-        .collect()
-}
 
-pub fn apply_extracted_memories(
-    store: &FileMemoryStore,
-    extraction: &MemoryExtraction,
-    now_ms: i64,
-    known_memories: &[String],
-) -> io::Result<AppliedMemoryExtraction> {
-    let known = known_memories
-        .iter()
-        .map(|memory| memory_dedupe_key(memory))
-        .collect::<HashSet<_>>();
-    let mut result = AppliedMemoryExtraction::default();
-    for removal in &extraction.removals {
-        if known.contains(&memory_dedupe_key(removal))
-            && store.remove_memory_by_content(removal)?
-        {
-            result.removed.push(removal.clone());
-        }
-    }
-    for addition in &extraction.additions {
-        if let Some(record) = store.add_memory(&addition.content, now_ms, addition.kind)? {
-            result.added.push(record);
-        }
-    }
-    Ok(result)
-}
 
-pub fn build_episode_system_prompt() -> String {
-    [
-        MEMORY_EPISODE_PROMPT_MARKER,
-        "You maintain the long-term memory of a personal desktop assistant named Fabushi.",
-        "You are given the most recent turns of a conversation between the user and Fabushi, in order, each tagged with its date.",
-        "Write ONE short journal-style sentence (two at most) capturing what the user and Fabushi were actually working on across these turns — the throughline, key decisions, and outcomes — so it stays useful months from now.",
-        "Anchor any time references with the absolute dates shown, never relative words like \"yesterday\". Drop greetings, acknowledgements, and anything ephemeral. Never invent details.",
-        "Output just the sentence(s), no preamble or bullets. Output exactly NONE if nothing in this stretch is worth remembering.",
-    ]
-    .join("\n")
-}
 
-pub fn build_episode_user_prompt(turns: &[EpisodeTurn]) -> String {
-    let rendered = turns
-        .iter()
-        .map(|turn| {
-            let mut lines = vec![format!("({})", format_memory_date(turn.ts))];
-            if !turn.user.trim().is_empty() {
-                lines.push(format!("User: {}", turn.user.trim()));
-            }
-            if !turn.agent.trim().is_empty() {
-                lines.push(format!("Fabushi: {}", turn.agent.trim()));
-            }
-            lines.join("\n")
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    format!("Recent turns, oldest first:\n\n{rendered}")
-}
 
 fn non_empty_or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     if value.is_empty() { fallback } else { value }

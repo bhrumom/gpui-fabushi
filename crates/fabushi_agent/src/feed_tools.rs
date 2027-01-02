@@ -887,13 +887,6 @@ impl FabushiFeedDriverImpl {
         self
     }
 
-    pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        let trimmed = model.into().trim().to_string();
-        if !trimmed.is_empty() {
-            self.model_override = Some(trimmed);
-        }
-        self
-    }
 
     pub fn with_preferred_language(mut self, language: impl Into<String>) -> Self {
         let trimmed = language.into().trim().to_string();

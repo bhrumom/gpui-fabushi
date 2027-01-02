@@ -102,20 +102,7 @@ impl GroupMemberPreview {
     }
 }
 
-pub fn group_member_reaction_target(group_room_id: Option<&str>, member_agent_id: &str) -> String {
-    group_room_id
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(member_agent_id)
-        .to_string()
-}
 
-pub fn should_redrive_group_member_after_preemption(
-    sent_message_count: u64,
-    reacted: bool,
-) -> bool {
-    sent_message_count == 0 && !reacted
-}
 
 impl GroupChatGlue {
     pub fn new(session: Arc<ProductionSessionWorkers>) -> Self {
@@ -268,30 +255,7 @@ impl GroupChatGlue {
             .map_err(GroupChatGlueError::Internal)
     }
 
-    pub fn run_group_turn(
-        &self,
-        runtime: Arc<ProductionTranscriptRuntime>,
-        room_id: &str,
-        expected_epoch: u64,
-        executor: GroupMemberTurnExecutor,
-        remote_executor: Option<GroupMemberTurnExecutor>,
-        entry_observer: Option<GroupRoomEntryObserver>,
-    ) -> Result<LocalGroupFanoutDisposition, String> {
-        dispatch_local_group_send_with_observer(
-            Arc::clone(&self.session),
-            runtime,
-            room_id,
-            expected_epoch,
-            executor,
-            remote_executor,
-            entry_observer,
-        )
-    }
 
-    pub fn is_group_agent_id(&self, agent_id: &str) -> bool {
-        let store = SandAgentSessionStore::new(Arc::clone(&self.session));
-        read_sand_group_config(store.get_agent_dir(agent_id)).is_some()
-    }
 }
 
 fn stable_unique(values: &[String]) -> Vec<String> {

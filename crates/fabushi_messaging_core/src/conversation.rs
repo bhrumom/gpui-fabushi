@@ -710,9 +710,6 @@ impl ConversationDestinationSelection {
         true
     }
 
-    pub fn deselect(&mut self) {
-        self.selected = None;
-    }
 
     pub fn clear_destroyed_child(
         &mut self,

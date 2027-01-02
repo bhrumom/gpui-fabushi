@@ -13,8 +13,6 @@ path = "src/lib.rs"
 fabushi_core = { workspace = true }
 fabushi_proto = { workspace = true }
 fabushi_community = { workspace = true, features = ["storage"] }
-fabushi_media = { workspace = true }
-fabushi_webrtc = { workspace = true }
 fabushi_agent = { workspace = true }
 fabushi_server = { workspace = true }
 fabushi_client = { workspace = true }
@@ -26,12 +24,9 @@ gpui = { workspace = true }
 
 tokio = { workspace = true }
 axum = { workspace = true }
-tower = { workspace = true }
-tower-http = { workspace = true }
 reqwest = { workspace = true }
 tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
-async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
@@ -40,9 +35,7 @@ sha2 = { workspace = true }
 rusqlite = { workspace = true }
 parking_lot = { workspace = true }
 anyhow = { workspace = true }
-thiserror = { workspace = true }
 image = { workspace = true }
-ed25519-dalek = { workspace = true }
 x25519-dalek = { workspace = true }
 chacha20poly1305 = { workspace = true }
 hkdf = { workspace = true }

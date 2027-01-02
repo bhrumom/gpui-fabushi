@@ -89,20 +89,8 @@ impl<T> PriorityWriteRouter<T> {
             .or_else(|| self.session.pop_front())
     }
 
-    /// Dequeues the next [`WriteLane::Control`] item without touching session writes.
-    pub fn pop_control(&mut self) -> Option<RoutedWrite<T>> {
-        self.control.pop_front()
-    }
 
-    /// Dequeues the next [`WriteLane::Session`] item without touching control writes.
-    pub fn pop_session(&mut self) -> Option<RoutedWrite<T>> {
-        self.session.pop_front()
-    }
 
-    /// Peeks at the next item that [`Self::pop_next`] would return.
-    pub fn peek_next(&self) -> Option<&RoutedWrite<T>> {
-        self.control.front().or_else(|| self.session.front())
-    }
 
     /// Drops queued [`WriteLane::Session`] writes for `session_id`, leaving
     /// control writes and other sessions intact. Returns the number removed.

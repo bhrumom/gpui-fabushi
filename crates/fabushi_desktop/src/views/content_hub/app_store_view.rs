@@ -2220,13 +2220,6 @@ fn render_installed_hosted_app_row(
         )
 }
 
-/// Renders the Apple App Store unified storefront (`AppStoreHubView`).
-pub fn render_app_store_hub_view(
-    ws: &mut ContentHubWorkspace,
-    cx: &mut Context<ContentHubWorkspace>,
-) -> AnyElement {
-    render_app_store_inner(ws, false, cx)
-}
 
 /// Renders the dedicated「插件 (Plugins)」body embedded inside the unified OpenBot Marketplace
 /// for offline `.fapp` plugin packages (running locally and side-by-side with online Mini Apps
@@ -3046,14 +3039,6 @@ fn render_plugin_archive_import_preview_card(
         )
 }
 
-/// Renders the Mini-Apps & Storefront body embedded inside the unified OpenBot Marketplace
-/// (strictly online Web App Mini Apps; offline `.fapp` packages live under `插件 (Plugins)`).
-pub fn render_app_store_embedded_body(
-    ws: &mut ContentHubWorkspace,
-    cx: &mut Context<ContentHubWorkspace>,
-) -> AnyElement {
-    render_app_store_inner(ws, true, cx)
-}
 
 fn render_app_store_inner(
     ws: &mut ContentHubWorkspace,

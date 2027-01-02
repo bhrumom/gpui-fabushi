@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # scripts/dev_fast.sh — Local Turbo Development Runner for Fabushi
 # Usage:
-#   ./scripts/dev_fast.sh ui          # Fast incremental check of desktop UI (~2-4s after warm build)
-#   ./scripts/dev_fast.sh check       # Fast incremental check of desktop + server + client binaries
+#   ./scripts/dev_fast.sh ui          # Incremental check of desktop UI (dev profile)
+#   ./scripts/dev_fast.sh check       # Incremental check of desktop + server + client binaries
 #   ./scripts/dev_fast.sh test        # Parallel cargo-nextest execution of core & desktop parity suites
-#   ./scripts/dev_fast.sh run         # Launch GPUI desktop app with release-fast (120fps preview, no LTO wait)
+#   ./scripts/dev_fast.sh run         # Build desktop+server together, then launch release-fast desktop
 #   ./scripts/dev_fast.sh cache-build # Build using local sccache object cache (ideal across git worktrees/branches)
 #   ./scripts/dev_fast.sh stats       # Show local sccache hit statistics
 
@@ -29,6 +29,8 @@ case "$MODE" in
     AI_GATEWAY_URL="http://127.0.0.1:9/api/ai/chat/stream" cargo nextest run       -p fabushi_proto --test proto_tests --test api_rpc_endpoints_tests       -p fabushi_server --test db_pts_messaging_tests --test server_routes_auth_tests       -p fabushi_client --test auth_client_tests       -p fabushi_desktop         --test tdesktop_full_parity_integration_tests         --test desktop_views_tests         --test auth_wizard_tabs_tests         --test milestone_1_nav_calls_regression_tests         --test milestone_3_settings_regression_tests
     ;;
   run)
+    echo "[dev_fast] Building desktop + server together (profile: release-fast)..."
+    cargo fbuild
     echo "[dev_fast] Launching Fabushi Desktop (profile: release-fast)..."
     cargo frun
     ;;

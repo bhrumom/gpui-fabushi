@@ -12,14 +12,11 @@ pub const K_COLLAPSE_DURATION_MS: u64 = 250;
 pub const K_BUTTON_SHOW_DELAY_MS: u64 = 300;
 pub const K_BUTTON_EXPAND_DELAY_MS: u64 = 25;
 pub const K_BUTTON_HIDE_DELAY_MS: u64 = 300;
-pub const K_BUTTON_EXPANDED_HIDE_DELAY_MS: u64 = 0;
 pub const K_MAX_REACTIONS_SCROLL_AT_ONCE: i32 = 2;
-pub const K_REFRESH_LIST_DELAY_MS: u64 = 100;
 
 pub const K_IN_NON_CHOSEN_OPACITY: f32 = 0.12;
 pub const K_OUT_NON_CHOSEN_OPACITY: f32 = 0.18;
 pub const K_MAX_RECENT_USERPICS: usize = 3;
-pub const K_MAX_NICE_PER_ROW: usize = 5;
 
 pub const REACTION_CORNER_SIZE: f32 = 32.0;
 pub const REACTION_CORNER_SKIP: f32 = 4.0;

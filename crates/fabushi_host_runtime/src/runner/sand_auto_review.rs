@@ -363,15 +363,6 @@ impl SandAutoReviewController {
         }
     }
 
-    pub fn set_cancellation_probe(
-        &self,
-        probe: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) {
-        *self
-            .cancellation_probe
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(probe);
-    }
 
     fn has_cancellation_probe(&self) -> bool {
         self.cancellation_probe
@@ -566,18 +557,6 @@ impl SandAutoReviewController {
             .collect()
     }
 
-    pub fn get_pending_approval_for_agent(
-        &self,
-        agent_id: &str,
-    ) -> Option<SandAutoReviewApproval> {
-        self.state
-            .lock()
-            .expect("auto-review state")
-            .pending
-            .values()
-            .find(|record| record.approval.agent_id == agent_id)
-            .map(|record| record.approval.clone())
-    }
 
     pub fn subscribe(&self, listener: Listener) -> u64 {
         let mut state = self.state.lock().expect("auto-review state");
@@ -595,13 +574,6 @@ impl SandAutoReviewController {
             .remove(&subscription_id);
     }
 
-    pub fn begin_user_message_epoch(&self) {
-        {
-            let mut state = self.state.lock().expect("auto-review state");
-            state.user_message_epoch = state.user_message_epoch.saturating_add(1);
-        }
-        self.expire(SandAutoReviewExpiryCause::UserRedirect);
-    }
 
     pub fn expire_surfaces(&self, surfaces: &HashSet<SandAutoReviewSurface>) {
         let ids = self
@@ -647,39 +619,7 @@ impl SandAutoReviewController {
         }
     }
 
-    pub fn expire_for_quiesce(&self) {
-        {
-            let mut state = self.state.lock().expect("auto-review state");
-            state.quiescing_for_host_wind_down = true;
-        }
-        let ids = self
-            .state
-            .lock()
-            .expect("auto-review state")
-            .pending
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        for id in ids {
-            let reason = self
-                .pending_reason(&id)
-                .unwrap_or_else(|| "This action requires your approval.".into());
-            self.retire(
-                &id,
-                SandAutoReviewExpiryCause::Quiesce,
-                SandAutoReviewDecision::Denied {
-                    reason: format_sand_auto_review_interrupted_for_update_reason(&reason),
-                },
-            );
-        }
-    }
 
-    pub fn cancel_quiesce(&self) {
-        self.state
-            .lock()
-            .expect("auto-review state")
-            .quiescing_for_host_wind_down = false;
-    }
 
     fn pending_reason(&self, id: &str) -> Option<String> {
         self.state

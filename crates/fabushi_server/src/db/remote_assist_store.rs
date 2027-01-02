@@ -1061,13 +1061,6 @@ impl ServerDatabase {
         })
     }
 
-    pub fn verify_assist_relay_token(
-        &self,
-        raw_token: &str,
-        session_id: &str,
-    ) -> Result<Option<RemoteSessionRecord>> {
-        self.verify_assist_relay_token_at(raw_token, session_id, chrono::Utc::now().timestamp_millis())
-    }
 
     pub fn verify_assist_relay_token_at(
         &self,

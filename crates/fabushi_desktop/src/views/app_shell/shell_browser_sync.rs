@@ -976,7 +976,7 @@ impl AppShell {
             }
         }
 
-        if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+        if let Some(mgr) = self.ensure_fingerprint_profile_manager(cx) {
             if let Ok(list) = mgr.list_profiles() {
                 self.bot_browser.browser_synced_fingerprint_profiles_count = list.len();
             }

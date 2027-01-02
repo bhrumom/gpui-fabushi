@@ -84,24 +84,7 @@ impl ForeverBoxRunnerResourcePort {
         }
     }
 
-    pub fn with_background_shell_watches(
-        mut self,
-        watches: Arc<RunnerBackgroundShellWatches>,
-    ) -> Self {
-        self.background_shell_watches = Some(watches);
-        self
-    }
 
-    /// Bind the canonical Host local-tool permission owner used by frozen
-    /// shell-terminal polling. The read is authorized with an agent-scoped
-    /// scope and no tool-call identity, matching sandLocalToolScopeKey.
-    pub fn with_background_read_permission(
-        mut self,
-        controller: Arc<SandLocalToolPermissionController>,
-    ) -> Self {
-        self.background_read_permission = Some(controller);
-        self
-    }
 
     fn connection(
         &self,
@@ -243,15 +226,6 @@ impl ForeverBoxRunnerResourcePort {
         }
     }
 
-    pub fn bind_remote_resource_lifecycle(
-        &self,
-        lifecycle: ForeverBoxRemoteResourceLifecycle,
-    ) {
-        *self
-            .remote_lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(lifecycle);
-    }
 
     fn remote_lifecycle(&self) -> Option<ForeverBoxRemoteResourceLifecycle> {
         self.remote_lifecycle

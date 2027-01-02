@@ -943,6 +943,8 @@ pub struct ShellBotBrowserState {
     pub browser_settings_busy: Option<String>,
     pub browser_poll_generation: u64,
     pub fingerprint_profile_manager: Option<Arc<bot_browser::FingerprintProfileManager>>,
+    pub fingerprint_open_inflight: bool,
+    pub fingerprint_open_generation: u64,
     pub proxy_bridge_manager: Arc<bot_browser::ProxyBridgeManager>,
     pub cef_host_pool: Option<Arc<bot_browser::CefEngineHostPool>>,
     pub default_fingerprint_profile_id: Option<String>,
@@ -1142,6 +1144,8 @@ impl ShellBotBrowserState {
             browser_settings_busy: None,
             browser_poll_generation: 0,
             fingerprint_profile_manager: None,
+            fingerprint_open_inflight: false,
+            fingerprint_open_generation: 0,
             proxy_bridge_manager: Arc::new(bot_browser::ProxyBridgeManager::new()),
             cef_host_pool: None,
             default_fingerprint_profile_id: None,
@@ -1237,6 +1241,8 @@ impl ShellBotBrowserState {
             pool.shutdown_all();
         }
         self.fingerprint_profile_manager = None;
+        self.fingerprint_open_inflight = false;
+        self.fingerprint_open_generation = self.fingerprint_open_generation.wrapping_add(1);
         self.default_fingerprint_profile_id = None;
         self.proxy_bridge_manager.stop_all();
         self.browser_registry = Arc::new(BrowserSessionRegistry::new());
@@ -2121,29 +2127,6 @@ pub fn collect_nonempty_profile_dirs(
     out
 }
 
-/// Seals `plaintext` using `key` and uploads it to `/api/v1/user-vault/items/{category}/{item_key}`.
-/// Keeps the AEAD AAD `revision` strictly aligned with the server-assigned `revision`.
-pub async fn seal_and_put_vault_item(
-    client: &fabushi_client::TelegramClient,
-    key: &UnlockedUserVaultKey,
-    user_id: u64,
-    category: UserVaultCategory,
-    item_key: &str,
-    plaintext: &[u8],
-    known_latest_rev: &mut i64,
-) -> Result<i64, String> {
-    seal_and_put_vault_item_with_session(
-        client,
-        None,
-        key,
-        user_id,
-        category,
-        item_key,
-        plaintext,
-        known_latest_rev,
-    )
-    .await
-}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn seal_and_put_vault_item_pinned(
@@ -2224,52 +2207,7 @@ pub(crate) async fn seal_and_put_vault_item_with_session(
     ))
 }
 
-/// Pulls encrypted items since `since_revision`, decrypts locally, and applies passwords,
-/// browser cookie storage directories, and AI OAuth bundles without server-side secrets.
-pub async fn pull_and_apply_user_vault_items(
-    client: &fabushi_client::TelegramClient,
-    key: &UnlockedUserVaultKey,
-    user_id: u64,
-    vault: &CredentialVault,
-    profiles_root: &Path,
-    since_revision: i64,
-) -> Result<VaultPullReport, String> {
-    pull_and_apply_user_vault_items_with_context(
-        client,
-        None,
-        key,
-        user_id,
-        vault,
-        profiles_root,
-        since_revision,
-        None,
-    )
-    .await
-}
 
-#[allow(clippy::too_many_arguments)]
-pub async fn pull_and_apply_user_vault_items_pinned(
-    client: &fabushi_client::TelegramClient,
-    token: &str,
-    expected_epoch: u64,
-    key: &UnlockedUserVaultKey,
-    user_id: u64,
-    vault: &CredentialVault,
-    profiles_root: &Path,
-    since_revision: i64,
-) -> Result<VaultPullReport, String> {
-    pull_and_apply_user_vault_items_with_context(
-        client,
-        Some((token, expected_epoch)),
-        key,
-        user_id,
-        vault,
-        profiles_root,
-        since_revision,
-        None,
-    )
-    .await
-}
 
 /// Pulls encrypted vault items and applies both legacy vault records and full Chrome-style
 /// browser sync domains when `browser_ctx` is provided.
@@ -2473,31 +2411,6 @@ pub async fn pull_and_apply_user_vault_items_with_context(
     Ok(report)
 }
 
-/// Exports all local passwords, built-in browser profile dirs, and optional AI OAuth bundle,
-/// sealing and pushing each item client-side to the encrypted user vault API.
-pub async fn push_all_local_vault_items(
-    client: &fabushi_client::TelegramClient,
-    key: &UnlockedUserVaultKey,
-    user_id: u64,
-    vault: &CredentialVault,
-    profiles_root: &Path,
-    ai_bundle: Option<&AiOauthVaultBundle>,
-    known_latest_rev: &mut i64,
-) -> Result<VaultPushReport, String> {
-    push_all_local_vault_items_with_context(
-        client,
-        None,
-        key,
-        user_id,
-        vault,
-        profiles_root,
-        ai_bundle,
-        known_latest_rev,
-        None,
-        None,
-    )
-    .await
-}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn push_all_local_vault_items_pinned(
@@ -3085,7 +2998,11 @@ impl AppShell {
         self.bot_browser
             .browser_registry
             .set_orchestrator(Arc::clone(&orchestrator));
-        let fp_runtime = self.ensure_fingerprint_runtime();
+        let fp_runtime = if self.browser_workspace.is_some() {
+            self.ensure_fingerprint_runtime(cx)
+        } else {
+            None
+        };
         if let Some(ref host) = self.bot_browser.local_fabushi {
             host.set_bot_browser(Arc::clone(&orchestrator));
             host.attach_browser_orchestrator_to_workflows(Arc::clone(&orchestrator));
@@ -5468,12 +5385,6 @@ impl AppShell {
         ))
     }
 
-    /// Returns the currently attached [`super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioBridge`], if any.
-    pub fn active_miniapp_studio_bridge(
-        &self,
-    ) -> Option<Arc<super::desktop_miniapp_studio_bridge::DesktopMiniAppStudioBridge>> {
-        self.bot_browser.miniapp_studio_bridge.clone()
-    }
 
     /// Resolves the active pending human AI-review quota confirmation prompt (if any), recording
     /// value-bound `ApproveOnce` in `ApprovalLedger` when `approved == true`.
@@ -6774,7 +6685,7 @@ impl AppShell {
             Arc::new(vault),
             shared_cef_host,
         ));
-        if let Some((mgr, bridges, pool)) = self.ensure_fingerprint_runtime() {
+        if let Some((mgr, bridges, pool)) = self.ensure_fingerprint_runtime(cx) {
             orch.attach_fingerprint_runtime(mgr, bridges, pool);
         }
         self.attach_bot_browser_orchestrator(Arc::clone(&orch), cx);
@@ -7742,11 +7653,6 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Bootstraps per-user `CredentialVault`, `BotBrowserOrchestrator`, local `FabushiBotHost`,
-    /// local AI OAuth hydration, and Keychain-backed E2EE cloud sync on session hydration.
-    pub fn bootstrap_local_bot_browser_and_vault(&mut self, cx: &mut Context<Self>) {
-        self.bootstrap_local_bot_browser_and_vault_with_auth(None, cx);
-    }
 
     /// Zero-friction vault & custody bootstrap wired with optional in-memory `PendingAuthVaultBootstrap`.
     /// Silently initializes/unlocks Split-Key V2 or Keychain-Only vaults, upgrades legacy V1 auth,
@@ -18742,26 +18648,6 @@ impl AppShell {
         }
     }
 
-    /// Handles a structured `HermesEvent::BrowserTakeoverRequired` (or converged legacy card):
-    /// updates timeline takeover card with structured `TakeoverReason`, highlights top bar in
-    /// `BrowserWorkspace` / `SideBrowserPaneState`, and auto-slides right-side browser panel.
-    pub fn handle_browser_structured_takeover_requested(
-        &mut self,
-        chat_id_opt: Option<u64>,
-        subagent_session_id: Option<String>,
-        browser_session_id: String,
-        reason: bot_browser::TakeoverReason,
-        cx: &mut Context<Self>,
-    ) {
-        self.handle_browser_structured_takeover_requested_in_thread(
-            chat_id_opt,
-            None,
-            subagent_session_id,
-            browser_session_id,
-            reason,
-            cx,
-        );
-    }
 
     /// Thread-aware handler for `HermesEvent::BrowserTakeoverRequired` (or converged legacy card).
     pub fn handle_browser_structured_takeover_requested_in_thread(
@@ -19872,7 +19758,7 @@ impl AppShell {
         let lang = self.active_lang_id().to_string();
         let shared_fabushi = Arc::clone(&self.bot_browser.shared_local_fabushi);
         let cef_host = self.ensure_cef_host();
-        let fp_runtime = self.ensure_fingerprint_runtime();
+        let fp_runtime = self.ensure_fingerprint_runtime(cx);
         let cached_ns_view = self.bot_browser.macos_host_ns_view;
         let cfg = BrowserWorkspaceConfig {
             data_dir,
@@ -20157,24 +20043,7 @@ impl AppShell {
         cx.notify();
     }
 
-    pub fn set_browser_backend_for_test(
-        &mut self,
-        backend: Arc<dyn BrowserSessionBackend>,
-        cx: &mut Context<Self>,
-    ) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.set_cdp_backend(backend, wcx);
-        });
-        cx.notify();
-    }
 
-    pub fn browser_control_mode(&self, cx: &App) -> BrowserControlMode {
-        self.browser_workspace
-            .as_ref()
-            .map(|bw| bw.read(cx).control_mode())
-            .unwrap_or(BrowserControlMode::Idle)
-    }
 
     pub fn browser_navigate(&mut self, url: &str, cx: &mut Context<Self>) {
         let bw = self.open_browser_workspace(cx);
@@ -20183,77 +20052,13 @@ impl AppShell {
         });
     }
 
-    pub fn browser_user_takeover(&mut self, cx: &mut Context<Self>) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.user_take_over(wcx);
-        });
-    }
 
-    pub fn browser_resume_ai(&mut self, cx: &mut Context<Self>) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.user_resume_ai(wcx);
-        });
-    }
 
-    pub fn browser_cancel_ai(&mut self, cx: &mut Context<Self>) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.user_cancel_ai(wcx);
-        });
-    }
 
-    pub fn browser_distill_last_trace(
-        &mut self,
-        name: &str,
-        description: &str,
-        category: &str,
-        cx: &mut Context<Self>,
-    ) -> Result<AutomationScriptApp, String> {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.distill_last_trace(name, description, category, wcx)
-        })
-    }
 
-    pub fn browser_run_script_app(
-        &mut self,
-        app: AutomationScriptApp,
-        params: BTreeMap<String, String>,
-        cx: &mut Context<Self>,
-    ) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.replay_script_app(app, params, wcx);
-        });
-    }
 
-    pub fn browser_publish_script_app(&mut self, app: AutomationScriptApp, cx: &mut Context<Self>) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.publish_script_app(app, wcx);
-        });
-    }
 
-    pub fn browser_publish_script_app_with_changelog(
-        &mut self,
-        app: AutomationScriptApp,
-        changelog: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.publish_script_app_with_changelog(app, changelog, wcx);
-        });
-    }
 
-    pub fn browser_install_store_app(&mut self, app_id: &str, cx: &mut Context<Self>) {
-        let bw = self.open_browser_workspace(cx);
-        bw.update(cx, |w, wcx| {
-            w.install_store_app(app_id, wcx);
-        });
-    }
 
     /// Returns (or initializes) the shared-binary, per-account-profile `CefEngineHost`.
     /// The ~150-300 MB CEF 156 engine binary lives once under `<app_root_dir>/global/browser-engine`
@@ -20491,6 +20296,7 @@ impl AppShell {
     /// desktop UI, Settings, and AI bot tools always share the exact same profile DB and CEF host pool.
     pub fn ensure_fingerprint_runtime(
         &mut self,
+        cx: &mut Context<Self>,
     ) -> Option<(
         Arc<bot_browser::FingerprintProfileManager>,
         Arc<bot_browser::ProxyBridgeManager>,
@@ -20509,17 +20315,11 @@ impl AppShell {
             }
             self.bot_browser.proxy_bridge_manager.stop_all();
             self.bot_browser.fingerprint_profile_manager = None;
+            self.bot_browser.fingerprint_open_inflight = false;
+            self.bot_browser.fingerprint_open_generation =
+                self.bot_browser.fingerprint_open_generation.wrapping_add(1);
         }
 
-        let mgr = if let Some(ref existing) = self.bot_browser.fingerprint_profile_manager {
-            Arc::clone(existing)
-        } else {
-            let opened = bot_browser::FingerprintProfileManager::open_default(&data_dir)
-                .ok()
-                .map(Arc::new)?;
-            self.bot_browser.fingerprint_profile_manager = Some(Arc::clone(&opened));
-            opened
-        };
         let pool = if let Some(ref existing) = self.bot_browser.cef_host_pool {
             Arc::clone(existing)
         } else {
@@ -20538,6 +20338,13 @@ impl AppShell {
             created
         };
         let bridges = Arc::clone(&self.bot_browser.proxy_bridge_manager);
+
+        let mgr = if let Some(ref existing) = self.bot_browser.fingerprint_profile_manager {
+            Arc::clone(existing)
+        } else {
+            self.start_fingerprint_runtime_open(data_dir, cx);
+            return None;
+        };
         self.bot_browser
             .browser_registry
             .set_fingerprint_profile_manager(Arc::clone(&mgr));
@@ -20551,11 +20358,63 @@ impl AppShell {
         Some((mgr, bridges, pool))
     }
 
+    /// Opens the fingerprint vault on a background thread. The UI thread never waits on
+    /// keychain, disk, or SQLite for this runtime. Failure stays closed: the manager is
+    /// left unset and callers keep returning `None`.
+    fn start_fingerprint_runtime_open(&mut self, data_dir: std::path::PathBuf, cx: &mut Context<Self>) {
+        if self.bot_browser.fingerprint_open_inflight {
+            return;
+        }
+        self.bot_browser.fingerprint_open_inflight = true;
+        self.bot_browser.fingerprint_open_generation =
+            self.bot_browser.fingerprint_open_generation.wrapping_add(1);
+        let open_gen = self.bot_browser.fingerprint_open_generation;
+        let expected_dir = data_dir.clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            let opened = app
+                .background_executor()
+                .spawn(async move {
+                    bot_browser::FingerprintProfileManager::open_default(&data_dir)
+                        .ok()
+                        .map(Arc::new)
+                })
+                .await;
+            let _ = weak.update(app, |shell, cx| {
+                if shell.bot_browser.fingerprint_open_generation != open_gen {
+                    return;
+                }
+                shell.bot_browser.fingerprint_open_inflight = false;
+                let current_dir = shell
+                    .ensure_fabushi_harness()
+                    .bot_browser_dir(shell.session_sync.user_id);
+                if current_dir != expected_dir {
+                    return;
+                }
+                let Some(mgr) = opened else {
+                    return;
+                };
+                shell.bot_browser.fingerprint_profile_manager = Some(Arc::clone(&mgr));
+                let _ = shell.ensure_fingerprint_runtime(cx);
+                let browser_workspace = shell.browser_workspace.clone();
+                if let Some(bw) = browser_workspace {
+                    if let Some((mgr, bridges, pool)) = shell.ensure_fingerprint_runtime(cx) {
+                        bw.update(cx, |w, _| {
+                            w.set_fingerprint_runtime(mgr, bridges, pool);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Returns (or lazily opens) the persistent per-account `FingerprintProfileManager`.
     pub fn ensure_fingerprint_profile_manager(
         &mut self,
+        cx: &mut Context<Self>,
     ) -> Option<Arc<bot_browser::FingerprintProfileManager>> {
-        self.ensure_fingerprint_runtime().map(|(mgr, _, _)| mgr)
+        self.ensure_fingerprint_runtime(cx).map(|(mgr, _, _)| mgr)
     }
 
     /// Projects current CEF diagnostics, detected browsers, site permissions, and notices into `SettingsRouter`.
@@ -20567,7 +20426,7 @@ impl AppShell {
             self.bot_browser.browser_cookie_count = None;
         }
         let fingerprint_profiles: Vec<crate::views::browser::FingerprintProfileUiItem> = self
-            .ensure_fingerprint_profile_manager()
+            .ensure_fingerprint_profile_manager(cx)
             .and_then(|mgr| {
                 if (90..=300).contains(&diagnostics.chromium_major) {
                     mgr.set_runtime_chromium_major(diagnostics.chromium_major);
@@ -21352,7 +21211,7 @@ impl AppShell {
                 let _ = self.handle_extension_settings_event(ev, cx);
             }
             SettingsBrowserEvent::CreateFingerprintProfile { template_id, name } => {
-                if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+                if let Some(mgr) = self.ensure_fingerprint_profile_manager(cx) {
                     let existing_len = mgr.list_profiles().map(|v| v.len()).unwrap_or(0);
                     let hue = crate::views::browser::fingerprint_state::FINGERPRINT_HUE_SWATCHES
                         [existing_len
@@ -21431,7 +21290,7 @@ impl AppShell {
                 self.sync_browser_settings_view(cx);
             }
             SettingsBrowserEvent::AuditFingerprintProfile(pid) => {
-                if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+                if let Some(mgr) = self.ensure_fingerprint_profile_manager(cx) {
                     match mgr.audit_profile(pid, None, None) {
                         Ok(report) => {
                             if let Some(ref bw) = self.browser_workspace {
@@ -21471,7 +21330,7 @@ impl AppShell {
                     let pid_cl = pid.clone();
                     bw.update(cx, |w, wcx| w.delete_fingerprint_profile(&pid_cl, wcx));
                 } else {
-                    if let Some(mgr) = self.ensure_fingerprint_profile_manager() {
+                    if let Some(mgr) = self.ensure_fingerprint_profile_manager(cx) {
                         let _ = mgr.delete_profile(pid, true);
                     }
                     self.push_deleted_fingerprint_profile_tombstones(pid.clone(), cx);

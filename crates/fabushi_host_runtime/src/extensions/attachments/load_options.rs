@@ -21,12 +21,6 @@ impl OutboundMediaLocalRoots {
         }
     }
 
-    pub fn as_explicit_slice(&self) -> Option<&[PathBuf]> {
-        match self {
-            Self::Explicit(v) => Some(v.as_slice()),
-            Self::Any(_) => None,
-        }
-    }
 }
 
 /// Host-provided file access used when a runtime can read outbound media from local disk.

@@ -39,9 +39,6 @@ impl StreamConnectionState {
         matches!(self, Self::Connected)
     }
 
-    pub fn is_reconnecting(&self) -> bool {
-        matches!(self, Self::Reconnecting { .. })
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -13,24 +13,6 @@ pub fn resolve_inference_route(provider: RoutedProvider) -> InferenceRoute {
     }
 }
 
-pub fn authorize_routed_provider_request(
-    route: InferenceRoute,
-    requested: RoutedProvider,
-) -> Result<RoutedProvider, String> {
-    match route {
-        InferenceRoute::Cursor if requested == RoutedProvider::Cursor => Ok(RoutedProvider::Cursor),
-        InferenceRoute::Cursor => Err(format!(
-            "routed provider request does not match Host inference settings: requested={} configured=cursor",
-            requested.as_str(),
-        )),
-        InferenceRoute::Routed(configured) if configured == requested => Ok(configured),
-        InferenceRoute::Routed(configured) => Err(format!(
-            "routed provider request does not match Host inference settings: requested={} configured={}",
-            requested.as_str(),
-            configured.as_str(),
-        )),
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InferenceUsage {
@@ -66,20 +48,3 @@ where
     }
 }
 
-pub fn usage_from_extended_fields(
-    input_tokens: Option<i64>,
-    output_tokens: Option<i64>,
-    cache_read_tokens: Option<i64>,
-    cache_write_tokens: Option<i64>,
-) -> InferenceUsage {
-    fn valid(value: Option<i64>) -> Option<u64> {
-        value.and_then(|value| u64::try_from(value).ok())
-    }
-
-    InferenceUsage {
-        input_tokens: valid(input_tokens),
-        output_tokens: valid(output_tokens),
-        cache_read_tokens: valid(cache_read_tokens),
-        cache_write_tokens: valid(cache_write_tokens),
-    }
-}

@@ -108,11 +108,6 @@ impl InputField {
         }
     }
 
-    pub fn clear_formatting_in_range(&mut self, range: &Range<usize>) {
-        self.formatting.retain(|span| {
-            !(span.range.start >= range.start && span.range.end <= range.end)
-        });
-    }
 
     pub fn undo(&mut self) -> bool {
         if let Some((prev_text, prev_cursor)) = self.undo_stack.pop() {

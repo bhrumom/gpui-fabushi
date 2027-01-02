@@ -271,15 +271,6 @@ impl CodingAgentBroker {
         self.turn_meta.read().get(turn_id).cloned()
     }
 
-    /// Verifies whether `caller_user_id` is authorized to control/approve `turn_id`.
-    /// Enforces Owner-Only unless live bot config enables `allow_group_members` and caller
-    /// is an active member of the turn's chat.
-    pub fn is_turn_caller_authorized(&self, turn_id: &str, caller_user_id: UserId) -> bool {
-        let Some(meta) = self.get_turn_meta(turn_id) else {
-            return false;
-        };
-        self.is_meta_caller_authorized(&meta, caller_user_id)
-    }
 
     fn is_meta_caller_authorized(&self, meta: &TurnLookupMeta, caller_user_id: UserId) -> bool {
         if caller_user_id.0 == meta.owner_user_id {

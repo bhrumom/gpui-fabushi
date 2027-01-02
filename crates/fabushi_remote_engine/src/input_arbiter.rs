@@ -121,10 +121,6 @@ impl KillSwitch {
         KillSwitchOutcome::ClearOverlayAndSpeech
     }
 
-    /// Processes an Escape press using current wall-clock milliseconds.
-    pub fn on_escape(&mut self) -> KillSwitchOutcome {
-        self.on_escape_at(now_epoch_ms())
-    }
 
     pub fn reset(&mut self) {
         self.last_escape_ms = None;
@@ -337,15 +333,7 @@ impl HumanInputArbiter {
         }
     }
 
-    pub fn is_user_idle(&self) -> bool {
-        self.is_user_idle_at(now_epoch_ms())
-    }
 
-    pub fn clear_human_cooldown(&self) {
-        let mut g = self.inner.lock();
-        g.last_human_input_ms = None;
-        g.pointer_samples.clear();
-    }
 
     /// Evaluates a passive OS input event at `now_ms`.
     ///
@@ -508,12 +496,6 @@ impl HeldInputTracker {
         }
     }
 
-    pub fn set_drop_release<F>(&self, release_fn: F)
-    where
-        F: Fn(Vec<HeldInputItem>) + Send + Sync + 'static,
-    {
-        *self.on_drop_release.lock() = Some(Arc::new(release_fn));
-    }
 
     /// Records a key-down or mouse-button-down (deduplicated so duplicate downs move to top of LIFO).
     pub fn push_down(&self, item: HeldInputItem) {
@@ -524,16 +506,6 @@ impl HeldInputTracker {
         stack.push(item);
     }
 
-    /// Marks a previously held key or button as released.
-    pub fn mark_up(&self, item: &HeldInputItem) -> bool {
-        let mut stack = self.stack.lock();
-        if let Some(pos) = stack.iter().rposition(|existing| existing == item) {
-            stack.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
 
     /// Drains all held items in strict **LIFO** release order (last pressed -> first released).
     pub fn drain_release_lifo(&self) -> Vec<HeldInputItem> {

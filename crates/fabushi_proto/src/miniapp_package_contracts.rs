@@ -1272,29 +1272,6 @@ impl FabushiAppManifestV1 {
         }
     }
 
-    /// Merges actions from an [`AgentManifest`] into `contributions.ai_tools` without duplicates.
-    pub fn merge_agent_manifest(&mut self, agent: &AgentManifest) {
-        let mut seen: BTreeSet<String> = self
-            .contributions
-            .ai_tools
-            .iter()
-            .map(|t| t.name.clone())
-            .collect();
-        for action in &agent.actions {
-            if seen.insert(action.name.clone()) {
-                self.contributions.ai_tools.push(AiToolContribution {
-                    name: action.name.clone(),
-                    description: action.description.clone(),
-                    input_schema: action.input_schema.clone(),
-                    output_schema: action.output_schema.clone(),
-                    risk_level: action.risk_level.clone(),
-                    requires_approval: action.requires_approval,
-                    requires_ui: None,
-                    execution_mode: None,
-                });
-            }
-        }
-    }
 }
 
 fn sanitize_slug(raw: &str) -> String {

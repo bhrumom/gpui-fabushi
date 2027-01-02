@@ -139,15 +139,6 @@ impl VideoViewport {
         }
     }
 
-    /// Ingests raw RGBA8 local camera preview bytes
-    pub fn ingest_raw_local_rgba(&mut self, width: u32, height: u32, rgba_bytes: &[u8]) -> bool {
-        if let Some(img) = encode_rgba_to_gpui_image(width, height, rgba_bytes) {
-            self.set_local_frame(Some(img), width, height);
-            true
-        } else {
-            false
-        }
-    }
 
     /// Toggles local camera preview
     pub fn set_local_camera_active(&mut self, active: bool) {
@@ -160,16 +151,6 @@ impl VideoViewport {
         self.is_screen_sharing = active;
     }
 
-    /// Cycles the local camera bubble to the next corner
-    pub fn cycle_bubble_corner(&mut self, parent_w: f32, parent_h: f32) {
-        let next = match self.bubble.active_corner {
-            BubbleCorner::TopLeft => BubbleCorner::TopRight,
-            BubbleCorner::TopRight => BubbleCorner::BottomRight,
-            BubbleCorner::BottomRight => BubbleCorner::BottomLeft,
-            BubbleCorner::BottomLeft => BubbleCorner::TopLeft,
-        };
-        self.bubble.snap_to_corner(parent_w, parent_h, next);
-    }
 
     /// Returns true if actively rendering video (either remote or local or screen share)
     pub fn has_active_video(&self) -> bool {

@@ -794,28 +794,6 @@ impl AppShell {
         }
     }
 
-    /// Records the highest WebSocket PTS seen for a message's reaction updates.
-    pub fn record_ws_reaction_pts(&mut self, fallback_chat_id: u64, pts: u64, event: &UpdateEvent) {
-        if pts == 0 {
-            return;
-        }
-        if let UpdateEvent::MessageReactions(ev) | UpdateEvent::ReactionUpdated(ev) = event {
-            let cid = if ev.chat_id.0 > 0 {
-                ev.chat_id.0 as u64
-            } else {
-                fallback_chat_id
-            };
-            let mid = ev.message_id.0 as u64;
-            let entry = self
-                .session_sync
-                .reaction_pts_by_msg
-                .entry((cid, mid))
-                .or_insert(0);
-            if pts > *entry {
-                *entry = pts;
-            }
-        }
-    }
 
     /// Resolves `(display_name, initials, avatar_color)` for an incoming message sender from
     /// bots, group roster, contacts, rich chats, sidebar, or stage.

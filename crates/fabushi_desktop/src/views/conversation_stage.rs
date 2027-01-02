@@ -577,20 +577,6 @@ impl RowHeightCache {
         self.total_height = self.prefix_sum_f64(idx).max(0.0) as f32;
     }
 
-    /// O(log M) Fenwick update when only the tail message changed (e.g., live bot streaming).
-    /// Falls back to a full rebuild if the cache is dirty or its length no longer matches.
-    pub fn update_last_row_height(&mut self, messages: &[MessageItemModel]) {
-        if messages.is_empty() {
-            self.row_heights.clear();
-            self.fenwick_tree.clear();
-            self.id_to_index.clear();
-            self.total_height = 0.0;
-            self.dirty = false;
-            return;
-        }
-        let last_idx = messages.len() - 1;
-        self.update_row_height_for_index(messages, last_idx);
-    }
 
     /// O(log M) binary-lifted lower-bound lookup returning the smallest 0-based row index `i`
     /// such that `prefix_sum(i) >= target_y`, clamped to `total_items - 1`.
@@ -1623,20 +1609,6 @@ impl ConversationStage {
         }
     }
 
-    /// Feeds an incremental streaming delta through [`LineReveal`] and returns the
-    /// Markdown/UTF-8 snapped visible text slice.
-    pub fn push_streaming_delta(
-        &mut self,
-        message_id: &str,
-        delta: &str,
-        observed_dt_ms: Option<f32>,
-    ) -> &str {
-        if self.line_reveal.full_text().is_empty() && !self.line_reveal.has_seen(message_id) {
-            self.line_reveal.start_message(message_id, "", false);
-        }
-        self.line_reveal.push_delta(delta, observed_dt_ms);
-        self.line_reveal.visible_text()
-    }
 
     /// Advances the causal adaptive drip cursor by `dt_ms` milliseconds.
     pub fn advance_line_reveal(&mut self, dt_ms: f32) -> &str {
@@ -1668,10 +1640,6 @@ impl ConversationStage {
         self.streaming_reveal_ticker_active = false;
     }
 
-    /// Returns `true` when [`LineReveal`] has fully drained all buffered streaming bytes.
-    pub fn is_streaming_reveal_complete(&self) -> bool {
-        !self.line_reveal.needs_animation_frame()
-    }
 
     /// Returns the transient drip-revealed slice for `msg_id` while that message is actively
     /// streaming. Returns `None` once finalized, drained, switched away, or mismatched so
@@ -1738,10 +1706,6 @@ impl ConversationStage {
         }
     }
 
-    /// Returns `true` if `msg_id` currently exists in `chat_id`'s Main Chat transcript or cached history.
-    pub fn has_message_in_chat(&self, chat_id: u64, msg_id: u64) -> bool {
-        self.has_message_in_thread(chat_id, None, msg_id)
-    }
 
     /// Returns `true` if `msg_id` is currently the last non-local message in `(chat_id, thread_id)`
     /// (ensuring finalized bot answers never overwrite an earlier slot above newer bubbles).
@@ -1848,11 +1812,6 @@ impl ConversationStage {
         .detach();
     }
 
-    /// Returns a UTF-8 and Markdown-safe preview slice using [`snap_stream_slice`].
-    pub fn snap_markdown_preview(text: &str, target_bytes: usize) -> &str {
-        let end = snap_stream_slice(text, target_bytes);
-        &text[..end]
-    }
 
     /// Current scroll distance from the live transcript bottom measured in viewport heights.
     pub fn current_screens_from_bottom(&self) -> f32 {
@@ -1907,30 +1866,6 @@ impl ConversationStage {
         effect
     }
 
-    /// Handles a collapsible reasoning/tool/code disclosure toggle without scroll jumping,
-    /// anchoring the toggled card via [`FollowState::Anchored`] / [`FollowEffect::KeepAnchorOnScreen`].
-    pub fn notify_disclosure_toggled(&mut self, key: impl Into<String>) -> FollowEffect {
-        let key_str = key.into();
-        let at_bottom = self.is_at_bottom();
-        let screens_from_bottom = self.current_screens_from_bottom();
-        let effect = self.follow_machine.step(FollowEvent::DisclosureToggled {
-            key: key_str.clone(),
-            at_bottom,
-            screens_from_bottom,
-        });
-        self.is_anchored_to_bottom = self.follow_machine.is_following();
-        match &effect {
-            FollowEffect::ScrollToBottom => {
-                self.reading_anchor = None;
-                self.scroll_to_bottom();
-            }
-            FollowEffect::KeepAnchorOnScreen(anchor_key) => {
-                self.reading_anchor = Some(self.capture_reading_anchor(Some(anchor_key.clone())));
-            }
-            FollowEffect::None => {}
-        }
-        effect
-    }
 
     /// Preserves the exact `(session_id, anchor_key, scroll_y)` reading anchor across viewport
     /// resizes (including crossing the narrow `<768px` breakpoint).
@@ -1998,10 +1933,6 @@ impl ConversationStage {
         changed
     }
 
-    /// Requests stop on the active turn, freezing [`SessionRunState::Stopping`].
-    pub fn request_stop_active_turn(&mut self, now_ms: u64) -> bool {
-        self.apply_session_run_event(RunEvent::StopRequested { now_ms }, now_ms)
-    }
 
     /// Safe `Ctrl+B` background detach handler: strict no-op unless `can_background()` is `true`.
     pub fn try_background_detach(&mut self) -> bool {
@@ -2027,9 +1958,6 @@ impl ConversationStage {
         self.pending_hud_action.take()
     }
 
-    pub fn take_pending_capsule_action(&mut self) -> Option<ActivityCapsuleAction> {
-        self.pending_capsule_action.take()
-    }
 
     pub fn active_saved_tag_message_ids(&self) -> Option<HashSet<u64>> {
         if !self.is_saved_messages {
@@ -2640,11 +2568,6 @@ impl ConversationStage {
         self.permission_dock.sync_requests(requests);
     }
 
-    pub fn push_pending_tool_approval(&mut self, req: PendingToolApproval) {
-        self.permission_dock.palette = self.palette;
-        self.permission_dock.language_id = self.lang_id.clone();
-        self.permission_dock.push_request(req);
-    }
 
     pub fn set_group_member_tiles(&mut self, tiles: Vec<(String, u32)>) {
         self.group_member_tiles = tiles;
@@ -2673,21 +2596,6 @@ impl ConversationStage {
         self.bot_avatar_specs_by_user_id = map;
     }
 
-    pub fn set_model_picker_state(
-        &mut self,
-        active_model: String,
-        effort: String,
-        models: Vec<String>,
-    ) {
-        self.active_model_label = active_model;
-        self.active_thinking_effort = effort;
-        self.available_models = models;
-        if !self.available_models.is_empty() || !self.active_model_label.trim().is_empty() {
-            self.model_catalog_synced = true;
-            self.model_needs_provider_selection = false;
-            self.provider_connected = true;
-        }
-    }
 
     /// Synchronizes the header model picker with live Settings AI provider catalog and active bot settings.
     pub fn sync_model_picker_context(
@@ -2999,13 +2907,6 @@ impl ConversationStage {
         self.collapse_agent_plan_cards_in_thread_returning_ids(chat_id, None, except_msg_id)
     }
 
-    /// Collapses all `AgentPlanCard` entries in `chat_id`'s Main Chat (optionally excluding `except_msg_id`),
-    /// returning `true` if any card's collapsed state changed.
-    pub fn collapse_agent_plan_cards(&mut self, chat_id: u64, except_msg_id: Option<u64>) -> bool {
-        !self
-            .collapse_agent_plan_cards_returning_ids(chat_id, except_msg_id)
-            .is_empty()
-    }
 
     /// Finds the most recent still-active (containing at least one non-`Completed` step)
     /// `AgentPlanCard` from `sender_id` near the tail of `(chat_id, thread_id)`.
@@ -3041,10 +2942,6 @@ impl ConversationStage {
         })
     }
 
-    /// Finds the most recent still-active `AgentPlanCard` from `sender_id` in Main Chat.
-    pub fn find_recent_active_plan_card(&self, chat_id: u64, sender_id: u64) -> Option<u64> {
-        self.find_recent_active_plan_card_in_thread(chat_id, None, sender_id)
-    }
 
     /// Inserts or updates a live collapsible OpenBot `任务 done/total` card in-place for a turn
     /// scoped strictly to `(chat_id, thread_id)`.
@@ -3730,16 +3627,6 @@ impl ConversationStage {
         }
     }
 
-    /// Finds the `card_id` of an active (non-terminal: `AwaitingUser` or `TimedOutResumable`)
-    /// `BrowserLivePreview` card in `chat_id`'s main timeline for `session_id` created in the
-    /// current process, if any.
-    pub fn find_active_browser_live_card_id(
-        &self,
-        chat_id: u64,
-        session_id: &str,
-    ) -> Option<String> {
-        self.find_active_browser_live_card_id_in_thread(chat_id, None, session_id)
-    }
 
     /// Finds the `card_id` of an active (non-terminal: `AwaitingUser` or `TimedOutResumable`)
     /// `BrowserLivePreview` card in `(chat_id, thread_id)` for `session_id` created in the
@@ -3753,16 +3640,6 @@ impl ConversationStage {
         self.find_pending_browser_live_card_id_inner(chat_id, thread_id, session_id, false, false)
     }
 
-    /// Finds the latest pending (`AwaitingUser` or `TimedOutResumable`) `BrowserLivePreview`
-    /// card in `chat_id` (across main chat and side threads) for `session_id`, including cards
-    /// hydrated from prior app sessions.
-    pub fn find_pending_browser_live_card_id_any(
-        &self,
-        chat_id: u64,
-        session_id: &str,
-    ) -> Option<String> {
-        self.find_pending_browser_live_card_id_any_in_thread(chat_id, None, session_id)
-    }
 
     /// Finds the latest pending (`AwaitingUser` or `TimedOutResumable`) `BrowserLivePreview`
     /// card in `(chat_id, thread_id)` (falling back to other threads of `chat_id` when none is
@@ -4490,22 +4367,6 @@ impl ConversationStage {
             crate::components::bloub_avatar::ChannelActivityIndicatorState::default();
     }
 
-    /// Applies (or resets) the active chat's custom color across both the OKLab backdrop tint
-    /// and WCAG-safe outgoing bubble palette, persisting per-chat across `set_chat` (`PAIR-02`).
-    pub fn apply_chat_color(&mut self, color_hex: Option<String>) {
-        let normalized = color_hex
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        self.chat_bg_tint_hex = normalized.clone();
-        self.explicit_bubble_accent_hex = normalized.clone();
-        if let Some(cid) = self.active_chat_id {
-            if let Some(hex) = normalized {
-                self.chat_custom_colors.insert(cid, hex);
-            } else {
-                self.chat_custom_colors.remove(&cid);
-            }
-        }
-    }
 
     /// Returns the live OKLab-clamped OpenBot stage backdrop hex for the active chat (`PAIR-02`).
     pub fn resolved_backdrop_hex(&self) -> String {
@@ -4952,10 +4813,6 @@ impl ConversationStage {
             || self.hover_grace.is_some_and(|(gid, _)| gid == msg_id)
     }
 
-    /// Returns `true` if there is a non-empty partial text selection active in any message.
-    pub fn has_text_selection(&self) -> bool {
-        self.text_selection.as_ref().is_some_and(|s| !s.is_empty())
-    }
 
     /// Returns the currently selected partial text across any message, if non-empty.
     pub fn selected_text_for_copy(&self) -> Option<String> {
@@ -5703,6 +5560,7 @@ impl Default for ConversationStage {
 
 impl Render for ConversationStage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _frame_probe = super::FrameProbe::start("conversation_stage");
         let evicted_assist_images =
             super::stage::cards::bot_assist_card::drain_evicted_assist_card_images();
         if !evicted_assist_images.is_empty() {

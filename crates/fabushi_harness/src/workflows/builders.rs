@@ -379,16 +379,4 @@ where
 }
 
 impl WorkflowRunOptions {
-    /// Attaches owning bot/user and target chat metadata to this run options payload.
-    pub fn with_owner(
-        mut self,
-        owner_bot_id: Option<String>,
-        owner_user_id: Option<String>,
-        target_chat_id: Option<i64>,
-    ) -> Self {
-        self.owner_bot_id = owner_bot_id;
-        self.owner_user_id = owner_user_id;
-        self.target_chat_id = target_chat_id;
-        self
-    }
 }

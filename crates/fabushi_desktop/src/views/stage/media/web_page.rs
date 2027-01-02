@@ -7,12 +7,6 @@
 use gpui::*;
 use gpui::prelude::FluentBuilder;
 
-pub const K_MAX_ORIGINAL_ENTRY_LINES: usize = 8192;
-pub const K_FACTCHECK_COLLAPSED_LINES: usize = 3;
-pub const K_STICKER_SET_LINES: usize = 3;
-pub const K_FACTCHECK_ABOUT_DURATION_MS: u64 = 5_000;
-pub const K_SPONSORED_USERPIC_LINES: usize = 2;
-pub const K_LOG_ENTRY_PREVIEW_LINES: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebPageType {
@@ -30,25 +24,7 @@ pub enum WebPageType {
     Bot,
 }
 
-/// Upstream ArticleThumbWidth from `history_view_web_page.cpp:L56-L61`
-pub fn article_thumb_width(thumb_w: i32, thumb_h: i32, target_height: i32) -> i32 {
-    if thumb_h <= 0 {
-        1
-    } else {
-        let computed = (target_height * thumb_w) / thumb_h;
-        computed.clamp(1, target_height)
-    }
-}
 
-/// Upstream ArticleThumbHeight from `history_view_web_page.cpp:L63-L70`
-pub fn article_thumb_height(thumb_w: i32, thumb_h: i32, target_width: i32) -> i32 {
-    if thumb_w <= 0 {
-        1
-    } else {
-        let computed = (thumb_h * target_width) / thumb_w;
-        computed.max(1)
-    }
-}
 
 /// Upstream PageToPhrase from `history_view_web_page.cpp:L162-L200`
 pub fn page_to_phrase(page_type: WebPageType, has_iv: bool) -> &'static str {

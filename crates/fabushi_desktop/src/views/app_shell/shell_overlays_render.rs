@@ -946,19 +946,6 @@ impl AppShell {
         ctx.has_full_window_modal || ctx.has_any_anchored_popover()
     }
 
-    /// Renders the minimized MiniApp pill, open MiniApp host sheet, confirmation/ToS modals,
-    /// `BotProfileBox`, and NL Bot creator modal (using fallback layout rects).
-    pub fn render_miniapp_overlays(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let occ_with_sheet = self.build_native_occlusion_context(800.0, true, cx);
-        let occ_without_sheet = self.build_native_occlusion_context(800.0, false, cx);
-        self.render_miniapp_overlays_with_layout(
-            &occ_with_sheet,
-            &occ_without_sheet,
-            None,
-            None,
-            cx,
-        )
-    }
 
     /// Renders the minimized MiniApp pill, open MiniApp host sheet, confirmation/ToS modals,
     /// `BotProfileBox`, and NL Bot creator modal while evaluating per-surface spatial occlusion

@@ -4,15 +4,6 @@ use crate::runner::tools::sand_browser_use_subagent::{
 
 pub const EXECUTOR_SUBAGENT_TYPE: &str = "executor";
 
-pub fn resolve_multitask_enabled(
-    env_override: Option<&str>,
-    check_statsig_gate: impl FnOnce() -> bool,
-) -> bool {
-    if let Some(value) = env_override.filter(|value| !value.is_empty()) {
-        return value != "0" && !value.eq_ignore_ascii_case("false");
-    }
-    check_statsig_gate()
-}
 
 pub const EXECUTOR_SUBAGENT_DESCRIPTION: &str = concat!(
     "Your workhorse: a background subagent with your full work toolset (Shell, box tools, web, MCP tools, CloudAgent) that executes one stream of work while you stay available to the user. ",
@@ -30,21 +21,6 @@ pub struct SandExecutorSubagentConfig {
     pub subagent_source: &'static str,
 }
 
-pub fn create_sand_executor_subagent_config() -> SandExecutorSubagentConfig {
-    SandExecutorSubagentConfig {
-        subagent_type: SandSubagentType {
-            r#type: SandCustomSubagentType {
-                case: "custom",
-                value: SandSubagentTypeValue {
-                    name: EXECUTOR_SUBAGENT_TYPE.to_string(),
-                },
-            },
-        },
-        description: EXECUTOR_SUBAGENT_DESCRIPTION,
-        preserve_task_tool: false,
-        subagent_source: "builtin",
-    }
-}
 
 pub const SAND_MULTITASK_TODO_DESCRIPTION: &str = "Your task queue: the durable list of everything the user has asked for, across all your parallel streams of work.\n\nWhen to use:\n- The moment a request arrives, record it as a todo before dispatching or starting it.\n- Update statuses in real time: in_progress when its work starts, completed the moment its result is delivered to the user, cancelled when the user drops it or changes their mind.\n- On every wake (a user message or a finished background task), reconcile the list first: what's running, what landed, what to dispatch next.\n\nStates and parallelism:\n- pending: not yet started. in_progress: actively being worked, by you or a background worker. completed: result delivered to the user. cancelled: no longer needed.\n- SEVERAL todos are normally in_progress at once — one per independent stream running in parallel (each dispatched worker, plus at most one thing you are doing inline). Never serialize independent streams just to keep a single one in_progress.\n- Keep the list current rather than perfect: cancel stale items instead of leaving them pending, and prune long-finished ones when the list gets noisy.\n\nSkip it for purely conversational replies and trivial one-step lookups you answer inline immediately.";
 

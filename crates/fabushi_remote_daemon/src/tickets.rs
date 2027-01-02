@@ -479,12 +479,6 @@ impl MediaTicketManager {
         removed_count
     }
 
-    pub fn active_ticket_count(&self) -> usize {
-        let now_ms = self.now_ms();
-        let mut store = self.store.write();
-        Self::prune_expired_locked(&mut store, now_ms);
-        store.active.len()
-    }
 
     fn prune_expired_locked(store: &mut TicketStore, now_ms: i64) {
         let expired: Vec<([u8; 32], String)> = store

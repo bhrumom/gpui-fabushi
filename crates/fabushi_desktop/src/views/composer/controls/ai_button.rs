@@ -100,9 +100,6 @@ impl ComposeAiButton {
         }
     }
 
-    pub fn set_animation_progress(&mut self, progress: f32) {
-        self.progress = progress.clamp(0.0, 1.0);
-    }
 
     pub fn tick_animation(&mut self, delta_ms: u64) {
         let delta_ratio = delta_ms as f32 / AI_ANIMATION_DURATION_MS as f32;

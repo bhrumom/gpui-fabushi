@@ -21,8 +21,6 @@ use super::tokens::{
     ThemePaletteError,
 };
 
-/// Canonical persisted interface zoom preference file name.
-pub const INTERFACE_SIZE_PREFERENCE_FILE_NAME: &str = "openbot-interface-size-preference-v1.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -226,14 +224,7 @@ impl AppearancePreferenceStore {
         )
     }
 
-    pub fn with_transparent_window_support(mut self, supported: bool) -> Self {
-        self.supports_transparent_window = supported;
-        self
-    }
 
-    pub fn set_system_scheme(&mut self, scheme: OpenBotColorScheme) {
-        self.system_scheme = scheme;
-    }
 
     pub fn preference_path(&self) -> &Path {
         &self.preference_path
@@ -270,11 +261,6 @@ impl AppearancePreferenceStore {
         self.effective_preference()
     }
 
-    /// Rescans `themes_dir`, returning `true` if the discovered palette list changed.
-    pub fn refresh_palettes(&mut self) -> bool {
-        let next = read_theme_palettes_dir(&self.themes_dir);
-        self.refresh_palettes_with(next)
-    }
 
     /// Applies an already-scanned palette list, returning `true` if `self.palettes` changed.
     pub fn refresh_palettes_with(&mut self, next: Vec<AppThemePalette>) -> bool {
@@ -286,10 +272,6 @@ impl AppearancePreferenceStore {
         true
     }
 
-    /// Returns the raw stored preference (keeping `stored.palette` even if its JSON file is refused/missing).
-    pub fn stored_preference(&self) -> &AppearancePreference {
-        &self.stored
-    }
 
     /// Returns the effective UI preference where `palette` is `None` if missing/invalid (`appearance-service.ts:L97-L110`).
     pub fn effective_preference(&self) -> AppearancePreference {
@@ -563,15 +545,6 @@ impl ThemeDirectoryWatcher {
         self.shared.subscribers.lock().push(Arc::new(listener));
     }
 
-    /// Atomically writes `<id>.json` via a `.tmp` staging file inside `self.dir()`.
-    pub fn write_palette_atomic(&self, id: &str, contents: &[u8]) -> Result<(), ThemePaletteError> {
-        if !is_valid_palette_id(id) {
-            return Err(ThemePaletteError::InvalidPaletteId(id.to_string()));
-        }
-        let target = self.dir().join(format!("{id}.json"));
-        self.watched.write_file_atomic(target, contents)?;
-        Ok(())
-    }
 
     /// Underlying `mahayana_host_runtime::watched_directory::WatchedDirectory`.
     pub fn watched_directory(&self) -> &WatchedDirectory {

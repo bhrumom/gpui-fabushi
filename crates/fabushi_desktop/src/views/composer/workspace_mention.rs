@@ -242,9 +242,6 @@ impl WorkspaceMentionProvider {
             && self.sessions.is_empty()
     }
 
-    pub fn has_workspace_files(&self) -> bool {
-        !self.files_and_dirs.is_empty()
-    }
 
     pub fn set_agents(&mut self, agents: Vec<WorkspaceMention>) {
         self.agents = agents;

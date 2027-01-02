@@ -75,7 +75,4 @@ impl ModelExperimentExposureLatch {
         }
     }
 
-    pub fn is_logged(&self) -> bool {
-        *self.logged.lock().unwrap_or_else(|p| p.into_inner())
-    }
 }

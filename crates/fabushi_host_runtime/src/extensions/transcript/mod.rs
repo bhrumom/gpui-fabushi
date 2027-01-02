@@ -43,14 +43,12 @@ pub mod automation_event_fires;
 pub mod automation_spend_guard_runtime;
 
 pub mod channel_delivery_unregistered_error;
-pub mod send_not_persisted_error;
 pub mod sand_automation_failure;
 pub mod sand_automation_spend_guard;
 
 pub mod inline_image_materialization;
 
 pub mod client_side_tool_v2_producer;
-pub mod client_side_tool_v2_inventory;
 
 pub mod widget_responses;
 pub mod background_wakes;

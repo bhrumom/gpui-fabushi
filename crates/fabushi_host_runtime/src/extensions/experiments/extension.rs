@@ -424,37 +424,7 @@ impl HostExperimentsExtension {
         }
     }
 
-    pub fn pin_gate_on_authenticated_bootstrap(
-        &self,
-        name: impl Into<String>,
-        pin: Arc<dyn Fn(bool) + Send + Sync>,
-    ) {
-        let name = name.into();
-        if self.has_authenticated_statsig_bootstrap() {
-            pin(self.check_feature_gate(&name));
-            return;
-        }
-        {
-            let mut pins = self
-                .state
-                .authenticated_gate_pins
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !self.has_authenticated_statsig_bootstrap() {
-                pins.push((name.clone(), Arc::clone(&pin)));
-                return;
-            }
-        }
-        pin(self.check_feature_gate(&name));
-    }
 
-    pub fn hydrate_statsig_bootstrap(
-        &self,
-        config: &str,
-        authenticated_network: bool,
-    ) -> Result<bool, String> {
-        self.hydrate_statsig_bootstrap_source(config, true, authenticated_network)
-    }
 
     fn hydrate_cached_statsig_bootstrap(&self, config: &str) -> Result<(), String> {
         self.hydrate_statsig_bootstrap_source(config, false, false)
@@ -624,51 +594,14 @@ impl HostExperimentsExtension {
         self.check_feature_gate("sand_agent_network")
     }
 
-    pub fn is_mcp_multi_account_enabled(&self) -> bool {
-        self.check_feature_gate("mcp_multi_account")
-    }
 
-    pub fn is_sparse_plugin_clones_enabled(&self) -> bool {
-        self.check_feature_gate("enable_sparse_plugin_clones")
-    }
 
-    pub fn is_multitask_enabled(&self) -> bool {
-        resolve_boolean_env_override(
-            std::env::var("SAND_MULTITASK").ok().as_deref(),
-            self.check_feature_gate("sand_multitask"),
-        )
-    }
 
-    pub fn is_send_message_delivery_owed_enabled(&self) -> bool {
-        self.check_feature_gate("sand_send_message_delivery_owed")
-    }
 
-    pub fn is_dynamic_tools_enabled(&self) -> bool {
-        self.check_feature_gate("grok_bot_dynamic_tools")
-    }
 
-    pub fn is_shared_room_box_tools_enabled(&self) -> bool {
-        let env_enabled = resolve_boolean_env_override(
-            std::env::var("SAND_SHARED_ROOM_BOX_TOOLS").ok().as_deref(),
-            true,
-        );
-        env_enabled && !self.check_feature_gate("sand_shared_room_box_tools_kill_switch")
-    }
 
-    pub fn is_browser_use_subagent_enabled(&self) -> bool {
-        self.check_feature_gate("sand_browser_use_subagent")
-    }
 
-    pub fn is_spotlight_enabled(&self) -> bool {
-        resolve_boolean_env_override(
-            std::env::var("SAND_SPOTLIGHT").ok().as_deref(),
-            self.check_feature_gate("sand_spotlight"),
-        )
-    }
 
-    pub fn is_unicode_typing_enabled(&self) -> bool {
-        self.check_feature_gate("sand_computer_use_unicode_typing")
-    }
 
     pub fn is_ua_token_kill_switch_enabled(&self) -> bool {
         self.check_feature_gate("sand_browser_ua_token_kill_switch")
@@ -796,26 +729,7 @@ impl HostExperimentsExtension {
             .then(|| self.get_dynamic_config(SAND_BROWSER_USE_CONFIG_NAME))
     }
 
-    pub fn replace_feature_flag_overrides(&self, overrides: BTreeMap<String, bool>) {
-        *self
-            .state
-            .settings_overrides
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = overrides;
-        self.notify_listeners();
-    }
 
-    pub fn replace_dynamic_config_overrides(
-        &self,
-        overrides: BTreeMap<String, BTreeMap<String, Value>>,
-    ) {
-        *self
-            .state
-            .dynamic_config_overrides
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = overrides;
-        self.notify_listeners();
-    }
 
     fn notify_listeners(&self) {
         let properties = self

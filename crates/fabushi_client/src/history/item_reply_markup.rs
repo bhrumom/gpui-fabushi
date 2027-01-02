@@ -19,17 +19,11 @@ pub struct ReplyMarkupFlags(pub u32);
 impl ReplyMarkupFlags {
     pub const NONE: u32 = 1 << 0;
     pub const FORCE_REPLY: u32 = 1 << 1;
-    pub const HAS_SWITCH_INLINE_BUTTON: u32 = 1 << 2;
-    pub const INLINE: u32 = 1 << 3;
     pub const RESIZE: u32 = 1 << 4;
     pub const SINGLE_USE: u32 = 1 << 5;
-    pub const SELECTIVE: u32 = 1 << 6;
     pub const IS_NULL: u32 = 1 << 7;
     pub const ONLY_BUY_BUTTON: u32 = 1 << 8;
     pub const PERSISTENT: u32 = 1 << 9;
-    pub const SUGGESTION_DECLINE: u32 = 1 << 10;
-    pub const SUGGESTION_ACCEPT: u32 = 1 << 11;
-    pub const SUGGESTION_SEPARATOR: u32 = 1 << 12;
 
     pub fn new(bits: u32) -> Self {
         Self(bits)
@@ -154,26 +148,7 @@ impl HistoryMessageMarkupButton {
         }
     }
 
-    /// Upstream `history_item_reply_markup.cpp:L346-L350`: `LoadsOnActivate`
-    pub fn loads_on_activate(&self) -> bool {
-        matches!(
-            self.button_type,
-            HistoryMessageMarkupButtonType::Callback
-                | HistoryMessageMarkupButtonType::CallbackWithPassword
-                | HistoryMessageMarkupButtonType::Game
-        )
-    }
 
-    /// Upstream `history_item_reply_markup.cpp:L359-L368`: `RichPageButtonKey` format `type;buttonId;peerTypes;data`
-    pub fn rich_page_button_key(&self) -> String {
-        format!(
-            "{:?};{};{};{}",
-            self.button_type,
-            self.button_id,
-            self.peer_types,
-            String::from_utf8_lossy(&self.data)
-        )
-    }
 }
 
 /// Upstream `history_item_reply_markup.h:L181-L199`
@@ -208,44 +183,6 @@ impl HistoryMessageMarkupData {
         self.flags.remove(ReplyMarkupFlags::ONLY_BUY_BUTTON);
     }
 
-    /// Upstream `history_item_reply_markup.cpp:L476-L508`: `fillForwardedData`
-    /// Rewrites `SwitchInlineSame` -> `SwitchInline` and uses `forward_text` if non-empty
-    pub fn to_forwarded_data(&self) -> Self {
-        let mut forwarded_rows = Vec::with_capacity(self.rows.len());
-        for row in &self.rows {
-            let mut forwarded_row = Vec::with_capacity(row.len());
-            for button in row {
-                let new_type = if button.button_type == HistoryMessageMarkupButtonType::SwitchInlineSame {
-                    HistoryMessageMarkupButtonType::SwitchInline
-                } else {
-                    button.button_type
-                };
-                let text = button
-                    .forward_text
-                    .as_ref()
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| button.text.clone());
-
-                let mut b = HistoryMessageMarkupButton::new(new_type, text, button.visual);
-                b.data = button.data.clone();
-                b.button_id = button.button_id;
-                b.peer_types = button.peer_types;
-                forwarded_row.push(b);
-            }
-            if !forwarded_row.empty() {
-                forwarded_rows.push(forwarded_row);
-            }
-        }
-
-        let mut data = Self {
-            rows: forwarded_rows,
-            flags: self.flags,
-            placeholder: self.placeholder.clone(),
-        };
-        data.update_layout_flags();
-        data
-    }
 }
 
 /// Helper extension trait for empty check

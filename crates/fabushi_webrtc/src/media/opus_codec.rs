@@ -11,7 +11,6 @@ pub const OPUS_SAMPLES_PER_FRAME_MONO: usize = 960; // 48000 * 0.020
 pub const OPUS_SAMPLES_PER_FRAME_STEREO: usize = 1920; // 960 * 2
 pub const OPUS_PAYLOAD_TYPE: u8 = 111;
 pub const VP8_PAYLOAD_TYPE: u8 = 96;
-pub const VP8_CLOCK_RATE: u32 = 90_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CodecError {

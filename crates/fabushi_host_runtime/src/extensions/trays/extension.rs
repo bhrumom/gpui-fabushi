@@ -6,11 +6,7 @@ use super::trays_service::{
     ErrorTray, PushErrorOptions, TrayEvent, TrayManager, TraySubscription,
 };
 
-pub const TRAYS_DEPENDENCIES: &[HostExtensionId] = &[];
 
-pub fn trays_extension_id() -> HostExtensionId {
-    HostExtensionId::Trays
-}
 
 #[derive(Clone, Default)]
 pub struct HostTraysExtension {
@@ -46,6 +42,3 @@ impl HostTraysExtension {
     }
 }
 
-pub fn start_trays_extension() -> HostTraysExtension {
-    HostTraysExtension::default()
-}

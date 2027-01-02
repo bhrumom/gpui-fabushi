@@ -44,13 +44,6 @@ impl BotAccessLevel {
         }
     }
 
-    pub fn as_server_approval_mode(self) -> &'static str {
-        match self {
-            Self::Workspace => "strict",
-            Self::Ask => "prompt",
-            Self::Full => "autonomous",
-        }
-    }
 
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {

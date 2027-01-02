@@ -200,6 +200,7 @@ fn render_sidebar_dialog_row(
 
 impl Render for ChatSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _frame_probe = crate::views::FrameProbe::start("chat_sidebar");
         let dialogs_scroll_state = window.use_keyed_state(
             "sidebar-dialogs-scroll-handle",
             cx,

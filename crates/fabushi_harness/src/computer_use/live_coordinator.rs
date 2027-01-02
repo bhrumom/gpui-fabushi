@@ -223,10 +223,6 @@ impl LiveComputerUseCoordinator {
         self.host_caps.read().sidecar_availability.is_available()
     }
 
-    /// Returns the number of tools currently indexed in the lazy sidecar deferred catalog.
-    pub fn sidecar_catalog_len(&self) -> usize {
-        self.sidecar_catalog.lock().len()
-    }
 
     /// Updates probed native engine capabilities and refreshes the internal [`ComputerUseRouter`].
     pub fn update_native_capabilities(
@@ -256,15 +252,6 @@ impl LiveComputerUseCoordinator {
         self.router.write().update_host_capabilities(updated);
     }
 
-    /// Updates the list of online registered cloud computer node IDs known to the router.
-    pub fn update_cloud_nodes(&self, node_ids: Vec<String>) {
-        let updated = {
-            let mut caps = self.host_caps.write();
-            caps.available_cloud_nodes = node_ids;
-            caps.clone()
-        };
-        self.router.write().update_host_capabilities(updated);
-    }
 
     /// Asynchronously probes the optional `cua-driver` binary (`FABUSHI_CUA_DRIVER_BIN` / PATH)
     /// and updates the coordinator's live capability snapshot.

@@ -261,9 +261,6 @@ impl UnlockedUserVaultKey {
         }
     }
 
-    pub fn load_from_keychain(user_id: u64) -> Result<Option<Self>, BotBrowserError> {
-        Self::load_from_keyring(user_id)
-    }
 
     pub fn delete_from_keyring(user_id: u64) -> Result<(), BotBrowserError> {
         Self::delete_from_keyring_account(&keyring_user_for(user_id))
@@ -294,9 +291,6 @@ impl UnlockedUserVaultKey {
         Ok(())
     }
 
-    pub fn delete_from_keychain(user_id: u64) -> Result<(), BotBrowserError> {
-        Self::delete_from_keyring(user_id)
-    }
 
     /// Persists this 256-bit root key atomically into a `0o600` (on Unix) local key file.
     pub fn save_to_file(&self, path: &Path) -> Result<(), BotBrowserError> {

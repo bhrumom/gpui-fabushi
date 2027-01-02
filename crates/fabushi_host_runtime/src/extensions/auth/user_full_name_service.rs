@@ -14,14 +14,6 @@ pub type UserFullNameFetch =
     Arc<dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync>;
 pub type UserFullNameLog = Arc<dyn Fn(&str) + Send + Sync>;
 
-pub fn production_user_full_name_fetch(backend_url: String) -> UserFullNameFetch {
-    Arc::new(move |access_token| {
-        let machine_id = get_or_create_host_machine_id(None)
-            .map_err(|error| format!("could not resolve Host machine id for Dashboard GetMe: {error}"))?;
-        fetch_sand_user_full_name(&backend_url, access_token, &machine_id)
-            .map_err(|error| error.to_string())
-    })
-}
 
 #[derive(Default)]
 struct ResolverState {
@@ -130,15 +122,6 @@ pub fn non_empty(value: Option<&str>) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-pub fn display_name_from(first_name: Option<&str>, last_name: Option<&str>) -> Option<String> {
-    let parts = [first_name, last_name]
-        .into_iter()
-        .flatten()
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    (!parts.is_empty()).then(|| parts.join(" "))
-}
 
 pub fn principal_from_access_token(access_token: &str) -> Option<String> {
     let payload = access_token.split('.').nth(1)?;

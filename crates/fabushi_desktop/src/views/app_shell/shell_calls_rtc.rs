@@ -2353,26 +2353,6 @@ impl AppShell {
         cx.notify();
     }
 
-    pub fn process_incoming_ai_audio_pcm(
-        &mut self,
-        pcm: &[i16],
-        sample_rate: u32,
-        channels: u16,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.rtc_talk
-            .ai_media_tap
-            .on_incoming_pcm_frame(pcm, sample_rate, channels);
-        if self.rtc_talk.ai_media_tap.trigger_vad_barge_in() {
-            self.rtc_talk.talk_coordinator.handle_barge_in();
-            self.rtc_talk.audio_player.stop();
-            self.rtc_talk.ai_media_tap.reset_barge_in();
-            cx.notify();
-            true
-        } else {
-            false
-        }
-    }
 
     pub fn hangup_active_call(&mut self, cx: &mut Context<Self>) {
         self.stop_live_call_media_only();
@@ -2426,10 +2406,6 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Opens the NetEase UU Remote-style Remote Computers hub (supersedes the legacy Cloud Host lease stub).
-    pub fn open_computer_workbench_live(&mut self, cx: &mut Context<Self>) {
-        self.open_remote_computers_hub(cx);
-    }
 
     fn start_voice_recording_ticker(&mut self, cx: &mut Context<Self>) {
         self.overlays.voice_recording_ticker_gen =

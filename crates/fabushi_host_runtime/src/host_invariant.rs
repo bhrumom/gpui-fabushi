@@ -36,18 +36,6 @@ impl Drop for InstalledInvariantReporter {
     }
 }
 
-#[track_caller]
-pub fn install_invariant_reporter(reporter: InvariantReporter) -> InstalledInvariantReporter {
-    let mut slot = reporter_slot()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if slot.is_some() {
-        drop(slot);
-        invariant_failure();
-    }
-    *slot = Some(Arc::clone(&reporter));
-    InstalledInvariantReporter { reporter }
-}
 
 #[cold]
 #[track_caller]

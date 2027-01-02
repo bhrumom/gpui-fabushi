@@ -4,9 +4,6 @@ use url::Url;
 
 use crate::extensions::trays::trays_service::PushErrorOptions;
 
-pub const PROVIDER_OVERLOAD_ERROR_TITLE: &str = "Model provider is overloaded";
-pub const PROVIDER_OVERLOAD_ERROR_DETAIL: &str =
-    "The model provider is under heavy load right now. This is usually temporary — retry, or switch to another model.";
 pub const SAND_INCLUDED_LIMIT_REASON: &str = "sand_included_limit";
 pub const MAX_TRAY_ACTIONS: usize = 3;
 pub const CURSOR_WEBSITE_ORIGIN: &str = "https://cursor.com";
@@ -384,27 +381,6 @@ pub fn describe_agent_run_error(
     }
 }
 
-pub fn provider_failure_tray(
-    agent_id: &str,
-    message: &str,
-    now_ms: i64,
-) -> PushErrorOptions {
-    let formatted = format_agent_run_error(message);
-    let detail = backend_detail_from_error_message(message);
-    let described = describe_agent_run_error(&formatted, detail.as_ref(), now_ms);
-    PushErrorOptions {
-        agent_id: Some(agent_id.to_string()),
-        title: described
-            .title
-            .unwrap_or_else(|| "Agent run failed".to_string()),
-        detail: described.detail,
-        error_kind: Some("agent_run_error".into()),
-        raw_detail: Some(message.to_string()),
-        actions: described.actions,
-        dedupe_key: Some(format!("agent-run-error:{agent_id}")),
-        ..PushErrorOptions::default()
-    }
-}
 
 fn div_ceil(value: i64, divisor: i64) -> i64 {
     value.saturating_add(divisor - 1) / divisor

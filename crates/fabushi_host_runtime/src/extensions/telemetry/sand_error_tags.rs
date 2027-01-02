@@ -29,17 +29,7 @@ impl SandErrorValue {
         self
     }
 
-    pub fn with_number(mut self, key: impl Into<String>, value: f64) -> Self {
-        self.payload
-            .insert(key.into(), SandErrorPayloadValue::Number(value));
-        self
-    }
 
-    pub fn with_bool(mut self, key: impl Into<String>, value: bool) -> Self {
-        self.payload
-            .insert(key.into(), SandErrorPayloadValue::Bool(value));
-        self
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

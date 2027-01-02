@@ -37,11 +37,6 @@ impl CallsGroupController {
         self.inner.mark_connected();
     }
 
-    pub fn toggle_mic(&mut self) -> MuteState {
-        let state = self.inner.toggle_self_mute();
-        self.is_muted_locally = matches!(state, MuteState::MutedByMe | MuteState::MutedByAdmin);
-        state
-    }
 
     pub fn handle_audio_level(&mut self, peer_id: u64, level: f32) {
         self.inner.update_audio_level(peer_id, level);

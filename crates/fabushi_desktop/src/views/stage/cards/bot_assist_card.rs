@@ -1198,10 +1198,6 @@ impl BotAssistCardModel {
         Self::new(payload)
     }
 
-    pub fn with_takeover_reason(mut self, reason: Option<TakeoverReason>) -> Self {
-        self.takeover_reason = reason;
-        self
-    }
 
     pub fn from_subagent_card(card: BotAssistCard) -> Self {
         let (card_id, session_id, origin, status, status_label, created_at_ms) = match &card {
@@ -1549,14 +1545,6 @@ impl BotAssistLoginDraft {
         mask_secret_bullets(&self.password)
     }
 
-    /// Returns plaintext password when `show_password` is toggled on, otherwise `"•"` bullets.
-    pub fn password_display(&self) -> String {
-        if self.show_password {
-            self.password.to_string()
-        } else {
-            self.masked_password()
-        }
-    }
 
     /// Cycles focus across `Username -> Password -> TotpSecret` (or reverse when `reverse == true`).
     pub fn cycle_field(&mut self, reverse: bool) -> BotAssistLoginField {

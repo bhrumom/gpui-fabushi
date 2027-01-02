@@ -112,12 +112,6 @@ impl IntegrationsRuntime {
         Self::default()
     }
 
-    /// Configures server-side OAuth/device/revoke endpoints for a specific integration
-    /// (for enterprise deployments and local integration tests).
-    pub fn set_driver_endpoints(&self, integration_id: &str, override_cfg: DriverEndpointOverride) {
-        let key = normalize_stored_integration_id(integration_id);
-        self.driver_overrides.write().insert(key, override_cfg);
-    }
 
     pub fn driver_override(&self, integration_id: &str) -> Option<DriverEndpointOverride> {
         let key = normalize_stored_integration_id(integration_id);
@@ -137,9 +131,6 @@ impl IntegrationsRuntime {
         self.oauth_extras.read().get(attempt_id).cloned()
     }
 
-    pub fn insert_command_meta(&self, attempt_id: String, meta: CommandAttemptMeta) {
-        self.command_owners.write().insert(attempt_id, meta);
-    }
 
     pub fn get_command_meta(&self, attempt_id: &str) -> Option<CommandAttemptMeta> {
         self.command_owners.read().get(attempt_id).cloned()

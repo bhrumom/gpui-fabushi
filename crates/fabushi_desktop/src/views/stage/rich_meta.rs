@@ -310,7 +310,6 @@ pub fn cached_local_file_render_image(path: &std::path::Path) -> Option<Arc<gpui
     Some(render_img)
 }
 
-pub type MessageMetaMap = HashMap<u64, MessageRichMeta>;
 
 /// Build a safe GPUI `ImageSource` from either a local cached file (synchronous BGRA8 `RenderImage`)
 /// or an HTTP(S)/file URL.

@@ -295,9 +295,6 @@ impl FabushiWorkspaceOps {
         Ok(rec)
     }
 
-    pub fn delete_diff_annotation(&self, ann_id: &str) -> Result<bool, ServerOpsError> {
-        Ok(self.state_db.kv_delete(&format!("ops:diff_ann:{ann_id}"))?)
-    }
 
     // ---- Artifacts ----
 
@@ -602,29 +599,7 @@ impl FabushiWorkspaceOps {
 
     // ---- Chat Journal & Profile State ----
 
-    pub fn append_journal(
-        &self,
-        session_id: &str,
-        role: String,
-        content: String,
-    ) -> Result<JournalEntryRecord, ServerOpsError> {
-        let rec = JournalEntryRecord {
-            entry_id: format!("jrn_{}", Uuid::new_v4().simple()),
-            session_id: session_id.to_string(),
-            role,
-            content,
-            created_at: Utc::now().to_rfc3339(),
-        };
-        self.save_json(&format!("ops:journal:{session_id}:{}", rec.entry_id), &rec)?;
-        Ok(rec)
-    }
 
-    pub fn list_journal(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<JournalEntryRecord>, ServerOpsError> {
-        self.list_prefix_json(&format!("ops:journal:{session_id}:"))
-    }
 
     pub fn get_profile_state(&self) -> Result<Value, ServerOpsError> {
         Ok(self

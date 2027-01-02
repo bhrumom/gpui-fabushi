@@ -194,10 +194,6 @@ impl ConversationStage {
         self.chat_avatar_url = url;
     }
 
-    pub fn set_message_meta(&mut self, msg_id: u64, meta: MessageRichMeta) {
-        self.message_meta.insert(msg_id, meta);
-        self.row_height_cache.mark_dirty();
-    }
 
     pub fn sync_pinned_tracker(&mut self) {
         let mut pinned_ids: Vec<i64> = self.messages.iter().filter(|m| m.is_pinned).map(|m| m.id as i64).collect();
@@ -233,9 +229,6 @@ impl ConversationStage {
         }
     }
 
-    pub fn purge_expired_messages_before(&mut self, now_ms: i64) -> usize {
-        self.purge_expired_messages_before_with_ids(now_ms).0
-    }
 
     pub fn purge_expired_messages_before_with_ids(&mut self, now_ms: i64) -> (usize, Vec<u64>) {
         let expired_ids: std::collections::HashSet<u64> = self
@@ -362,84 +355,8 @@ impl ConversationStage {
         }
     }
 
-    pub fn add_outgoing_text_message(&mut self, text: &str) {
-        let next_id = self
-            .messages
-            .iter()
-            .map(|m| m.id)
-            .filter(|&id| id < BOT_ASSIST_LOCAL_MSG_ID_BASE)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        self.add_message(MessageItemModel {
-            id: next_id,
-            sender_id: 1,
-            sender_name: "Me".to_string(),
-            avatar_initials: "ME".to_string(),
-            avatar_color: 0x2AABEE,
-            direction: MessageDirection::Outgoing,
-            timestamp: "12:00".to_string(),
-            delivery_status: DeliveryStatus::Sent,
-            reply_to: None,
-            reactions: vec![],
-            content: MessageContent::Text {
-                text: text.to_string(),
-                is_edited: false,
-            },
-            bot_keyboard: None,
-            is_pinned: false,
-        });
-    }
 
-    pub fn add_incoming_message(&mut self, sender_id: u64, text: &str) {
-        let next_id = self
-            .messages
-            .iter()
-            .map(|m| m.id)
-            .filter(|&id| id < BOT_ASSIST_LOCAL_MSG_ID_BASE)
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let sender_name = if self.chat_title.is_empty() || self.chat_title == "Select a chat" {
-            "Peer".to_string()
-        } else {
-            self.chat_title.clone()
-        };
-        let avatar_initials = if !self.chat_avatar_initials.is_empty() {
-            self.chat_avatar_initials.clone()
-        } else {
-            sender_name
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".to_string())
-        };
-        self.add_message(MessageItemModel {
-            id: next_id,
-            sender_id,
-            sender_name,
-            avatar_initials,
-            avatar_color: 0x9B59B6,
-            direction: MessageDirection::Incoming,
-            timestamp: "12:01".to_string(),
-            delivery_status: DeliveryStatus::Read,
-            reply_to: None,
-            reactions: vec![],
-            content: MessageContent::Text {
-                text: text.to_string(),
-                is_edited: false,
-            },
-            bot_keyboard: None,
-            is_pinned: false,
-        });
-    }
 
-    /// Merges server-fetched historical messages with existing local messages,
-    /// deduplicating by message ID while preserving local pending/sending messages
-    /// and reconciling server-side reaction/delivery updates on existing messages.
-    pub fn merge_historical_messages(&mut self, server_messages: Vec<MessageItemModel>) {
-        self.merge_historical_messages_preserving(server_messages, &HashSet::new());
-    }
 
     /// Merges server-fetched historical messages while preserving optimistic reactions on
     /// messages whose IDs are in `protected_reaction_msg_ids` (e.g. in-flight reaction requests)
@@ -685,9 +602,6 @@ impl ConversationStage {
             .filter(|b| b.size.width > px(1.0) && b.size.height > px(1.0))
     }
 
-    pub fn set_simulated_stage_bounds(&mut self, bounds: Option<Bounds<Pixels>>) {
-        self.stage_bounds_probe.set(bounds);
-    }
 
     pub fn effective_viewport_height(&self) -> f32 {
         self.simulated_viewport_height
@@ -792,15 +706,6 @@ impl ConversationStage {
         (row_top - scroll_top, row_bottom - scroll_top, viewport_h)
     }
 
-    /// Computes `(is_within_viewport, anchor_below)` in scroll-relative pixel coordinates
-    /// so scrolled chats never clip `ExpandedSelector` behind the top header or paint
-    /// `deferred` overlays from overscanned rows over stage chrome.
-    pub fn compute_reaction_overlay_placement(&self, idx: usize) -> (bool, bool) {
-        let (rel_top, rel_bottom, viewport_h) = self.row_viewport_vertical_span(idx);
-        let is_within_viewport = rel_bottom > 12.0 && rel_top < viewport_h - 12.0;
-        let anchor_below = should_open_selector_below(rel_top, rel_bottom, viewport_h);
-        (is_within_viewport, anchor_below)
-    }
 
     pub fn compute_reaction_overlay_layout(
         &self,
@@ -878,10 +783,6 @@ impl ConversationStage {
         self.unread_incoming_count = 0;
     }
 
-    pub fn set_simulated_scroll_offset(&mut self, offset: Point<Pixels>, max_offset: Size<Pixels>) {
-        self.scroll_handle.set_offset(offset);
-        self.simulated_max_offset = Some(max_offset);
-    }
 
     pub fn max_scroll_offset(&self) -> Size<Pixels> {
         if let Some(sim) = self.simulated_max_offset {
@@ -1647,16 +1548,6 @@ impl ConversationStage {
         })
     }
 
-    /// Inserts or updates a strictly local `MessageContent::LocalBotAssistCard` message for `chat_id`'s main chat.
-    pub fn upsert_bot_assist_card(
-        &mut self,
-        chat_id: u64,
-        local_msg_id: u64,
-        payload: bot_browser::AssistCardPayload,
-        timestamp: String,
-    ) {
-        self.upsert_bot_assist_card_in_thread(chat_id, None, local_msg_id, payload, timestamp);
-    }
 
     /// Inserts or updates a strictly local `MessageContent::LocalBotAssistCard` message inside
     /// `(chat_id, thread_id)` (updating `self.messages` whenever that exact timeline is active).
@@ -1995,24 +1886,6 @@ impl ConversationStage {
         updated
     }
 
-    /// Inserts or updates a `LocalBotAssistCard` with an optional structured `TakeoverReason` in Main Chat.
-    pub fn upsert_bot_assist_card_with_takeover_reason(
-        &mut self,
-        chat_id: u64,
-        local_msg_id: u64,
-        payload: bot_browser::AssistCardPayload,
-        takeover_reason: Option<bot_browser::TakeoverReason>,
-        timestamp: String,
-    ) {
-        self.upsert_bot_assist_card_with_takeover_reason_in_thread(
-            chat_id,
-            None,
-            local_msg_id,
-            payload,
-            takeover_reason,
-            timestamp,
-        );
-    }
 
     /// Inserts or updates a `LocalBotAssistCard` with an optional structured `TakeoverReason`
     /// inside `(chat_id, thread_id)`.

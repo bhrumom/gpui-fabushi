@@ -680,29 +680,7 @@ where
             .len()
     }
 
-    pub fn describe_workers(&self) -> Vec<AgentWorkerDescription> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .connections
-            .iter()
-            .map(|(path, connection)| connection.description(path.clone()))
-            .collect()
-    }
 
-    pub fn sweep_idle_at(&self, observed_now_ms: u64) -> usize {
-        let victims = take_idle_connections(
-            &self.inner,
-            observed_now_ms,
-            self.inner.options.idle_timeout_ms,
-        );
-        let count = victims.len();
-        for connection in victims {
-            connection.close();
-        }
-        count
-    }
 
     fn retain(&self, blob_db_path: &Path) {
         let mut state = self

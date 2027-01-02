@@ -18,13 +18,11 @@ use super::search_index_service::{
 };
 use super::search_index_writer::IndexEntry;
 
-pub const CONTENT_SEARCH_EXTENSION_ID: &str = "content-search";
 pub const GLOBAL_SEARCH_GATE: &str = "sand_global_search";
 pub const SEARCH_INDEX_FILENAME: &str = "search-index.db";
 pub const SEARCH_INDEX_DISPOSE_TIMEOUT_MS: u64 = 2_000;
 pub const AGENT_CONTENT_SEARCH_MAX_MATCHES_PER_AGENT: usize = 5;
 pub const AGENT_CONTENT_SEARCH_MAX_RESULTS: usize = 50;
-pub const CONTENT_SEARCH_DEPENDENCIES: &[&str] = &["experiments", "telemetry"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptMutation {
@@ -122,54 +120,6 @@ impl<I: ContentSearchIndex> Drop for ContentSearchExtension<I> {
     }
 }
 
-pub fn start_content_search_extension<F>(
-    factory: &F,
-    gate: Arc<dyn FeatureGateProperty>,
-    check_gate: Arc<dyn Fn(&str) -> bool + Send + Sync>,
-    mutations: Arc<dyn TranscriptMutationSource>,
-) -> ContentSearchExtension<F::Index>
-where
-    F: ContentSearchIndexFactory,
-{
-    let index = factory.create();
-    let state = Arc::new(Mutex::new(RuntimeState {
-        mutation_subscription: None,
-    }));
-
-    let apply_gate: Arc<dyn Fn(bool) + Send + Sync> = {
-        let index = Arc::clone(&index);
-        let state = Arc::clone(&state);
-        let mutations = Arc::clone(&mutations);
-        Arc::new(move |enabled| {
-            let Ok(mut runtime) = state.lock() else {
-                return;
-            };
-            if !enabled {
-                if let Some(mut subscription) = runtime.mutation_subscription.take() {
-                    subscription.dispose();
-                }
-                return;
-            }
-            if runtime.mutation_subscription.is_none() {
-                let target = Arc::clone(&index);
-                runtime.mutation_subscription = Some(mutations.subscribe(Arc::new(move |mutation| {
-                    target.apply_mutation(mutation);
-                })));
-            }
-            index.start();
-        })
-    };
-
-    let gate_subscription = gate.subscribe(Arc::clone(&apply_gate));
-    apply_gate(gate.get());
-
-    ContentSearchExtension {
-        index,
-        check_gate,
-        state,
-        gate_subscription: Mutex::new(Some(gate_subscription)),
-    }
-}
 
 
 pub type SearchIndexHealthReporter = Arc<dyn Fn(SearchIndexHealth) + Send + Sync>;
@@ -235,17 +185,6 @@ impl Drop for ProductionContentSearchExtension {
     }
 }
 
-pub fn start_production_content_search_extension(
-    experiments: Arc<HostExperimentsExtension>,
-    report: SearchIndexHealthReporter,
-) -> ProductionContentSearchExtension {
-    start_production_content_search_extension_with_paths(
-        &get_sand_root_dir(),
-        &get_sand_agents_root_dir(None),
-        experiments,
-        report,
-    )
-}
 
 pub fn start_production_content_search_extension_with_paths(
     sand_root_dir: &Path,

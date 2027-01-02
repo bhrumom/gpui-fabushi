@@ -23,8 +23,6 @@ use serde::{Deserialize, Serialize};
 
 use super::tokens::OpenBotColorScheme;
 
-/// View-transition CSS type tag (`theme-sweep.ts:L3`).
-pub const SWEEP_TYPE: &str = "theme-sweep";
 /// Duration of `sweepTheme` in milliseconds (`theme-sweep.ts:L4`).
 
 pub use fabushi_ui_specs::theme::transitions::{BEAM_MS, SWEEP_MS, ThemeTransitionKind};
@@ -43,8 +41,6 @@ pub const REVEAL: f32 = 0.14;
 /// Terminal normalized sweep radius `(1 + BEHIND * 2) / 0.86`.
 pub const END_RADIUS: f32 = 1.906_976_7;
 
-/// Ripple crest scale.
-pub const CREST: f32 = 0.09;
 /// Ripple forward push in px.
 pub const PUSH: f32 = 22.0;
 /// Ripple trailing trough pull in px.
@@ -53,8 +49,6 @@ pub const PULL: f32 = 8.0;
 pub const EDGE_GAIN: f32 = 2.2;
 /// Peak Gaussian blur stdDeviation in px.
 pub const BLUR: f32 = 9.0;
-/// Chromatic channel spread (`0.08` -> `[1.08, 1.0, 0.92]`).
-pub const CHANNEL_SPREAD: f32 = 0.08;
 /// Exact R/G/B chromatic displacement multipliers (`[1 + 0.08, 1.0, 1 - 0.08]`).
 pub const CHROMATIC_FACTORS: [f32; 3] = [1.08, 1.0, 0.92];
 /// Ripple ahead span in crest units.
@@ -214,21 +208,7 @@ pub fn beam_ring_perturbation(angle_rad: f32, time_sec: f32) -> f32 {
         + 0.02 * (angle_rad * 23.0 - time_sec * 5.3).sin()
 }
 
-/// Displacement curve `rippleMove(u)` (`theme-sweep.ts:L50-L54`).
-#[inline]
-pub fn ripple_move(u: f32) -> f32 {
-    let crest = (-u * u).exp();
-    let trough_arg = (u + 2.6) / 1.4;
-    let trough = (-(trough_arg * trough_arg)).exp();
-    0.5 + (0.5 * (crest * PUSH - trough * PULL)) / PUSH
-}
 
-/// Blur envelope `rippleBlur(u)` (`theme-sweep.ts:L56-L58`).
-#[inline]
-pub fn ripple_blur(u: f32) -> f32 {
-    let arg = (u * 0.5 + 0.2) / 0.9;
-    (-(arg * arg)).exp()
-}
 
 /// Chromatic R/G/B half-displacement offsets `[round(m * 1.08), round(m), round(m * 0.92)]` (`theme-sweep.ts:L284-L286`).
 #[inline]
@@ -315,13 +295,6 @@ impl ThemeSweepState {
         }
     }
 
-    /// Returns `(reveal_from_pct, reveal_to_pct)` mask stops (`theme-sweep.ts:L236-L246`).
-    pub fn reveal_stops_pct(&self) -> (f32, f32) {
-        let r = self.radius();
-        let from = (1.0 + (-REVEAL_LAG - REVEAL) / r).max(0.0) * 100.0;
-        let to = (1.0 + (-REVEAL_LAG) / r).max(0.0) * 100.0;
-        (from, to)
-    }
 
     /// Returns `[red_px, green_px, blue_px]` chromatic displacement offsets (`[1.08, 1.0, 0.92]`).
     pub fn chromatic_displacement_px(&self) -> [i32; 3] {

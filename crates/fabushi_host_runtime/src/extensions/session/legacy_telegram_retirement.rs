@@ -61,9 +61,6 @@ pub fn marker_path(account_data_root: &Path) -> PathBuf {
     feature_host_dir(account_data_root).join(RETIRED_MARKER_FILENAME)
 }
 
-pub fn legacy_telegram_dir(account_data_root: &Path) -> PathBuf {
-    feature_host_dir(account_data_root).join(TELEGRAM_DIRNAME)
-}
 
 pub fn current_timestamp_ms() -> u64 {
     SystemTime::now()

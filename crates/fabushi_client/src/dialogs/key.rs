@@ -55,9 +55,6 @@ impl DialogKey {
         matches!(self, DialogKey::History(_))
     }
 
-    pub fn is_folder(&self) -> bool {
-        matches!(self, DialogKey::Folder(_))
-    }
 
     pub fn is_topic(&self) -> bool {
         matches!(self, DialogKey::ForumTopic { .. })
@@ -181,26 +178,7 @@ impl DialogSearchState {
         self.in_chat.is_none() && self.tags.is_empty() && self.query.trim().is_empty()
     }
 
-    /// Default tab determination.
-    /// Upstream: `dialogs_key.cpp:L95-107`
-    pub fn default_tab_for_me(&self) -> ChatSearchTab {
-        match self.in_chat {
-            Some(DialogKey::ForumTopic { .. }) => ChatSearchTab::ThisTopic,
-            Some(_key) if self.is_community => ChatSearchTab::ThisCommunity,
-            Some(DialogKey::History(_)) | Some(DialogKey::SavedSublist(_)) => {
-                ChatSearchTab::ThisPeer
-            }
-            Some(DialogKey::Folder(_)) => ChatSearchTab::Archive,
-            _ => ChatSearchTab::MyMessages,
-        }
-    }
 
-    /// Chats list filter active check.
-    /// Upstream: `dialogs_key.cpp:L109-113`
-    pub fn filter_chats_list(&self) -> bool {
-        self.in_chat.is_none()
-            && (self.tab == ChatSearchTab::MyMessages || self.tab == ChatSearchTab::ThisPeer)
-    }
 }
 
 /// Hashtag vs Cashtag classifier.

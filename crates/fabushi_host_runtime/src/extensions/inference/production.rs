@@ -81,15 +81,6 @@ impl InferenceProductionExtras {
         Self { auth, port_factory, web_backend_factory }
     }
 
-    pub fn create_port(
-        &self,
-        on_model_experiment_applied: ModelExperimentApplied,
-    ) -> Arc<dyn AgentInferenceOwner> {
-        self.port_factory.create_host_inference(
-            Arc::clone(&self.auth),
-            on_model_experiment_applied,
-        )
-    }
 
     pub fn create_web_search(
         &self,
@@ -210,9 +201,6 @@ fn model_selection_from_value(value: Option<serde_json::Value>) -> Option<SandAg
 }
 
 impl ProductionAgentInferenceOwner {
-    pub fn configured_provider(&self) -> String {
-        self.settings.get_inference_provider()
-    }
 
     pub fn resolve_requested_model(
         &self,
@@ -269,9 +257,6 @@ impl ProductionAgentInferenceOwner {
         self.experiments.is_agent_network_enabled()
     }
 
-    pub fn has_cached_access_token(&self) -> bool {
-        self.auth.peek_access_token().is_some()
-    }
 }
 
 impl AgentInferenceOwner for ProductionAgentInferenceOwner {}
@@ -440,9 +425,6 @@ impl ProductionInferenceExtension {
         })
     }
 
-    pub fn attached_media_provider(&self) -> SandAttachedMediaUrlProvider {
-        self.attached_media.clone()
-    }
 
     pub fn run_summarization_prompt(
         &self,
@@ -534,32 +516,6 @@ impl ProductionInferenceExtension {
     }
 }
 
-pub fn start_production_inference_extension(
-    auth: Arc<HostAuthExtension>,
-    experiments: Arc<HostExperimentsExtension>,
-    settings: Arc<SettingsService>,
-) -> ProductionInferenceExtension {
-    let owner = Arc::new(ProductionAgentInferenceOwner {
-        auth: Arc::clone(&auth),
-        experiments,
-        settings: Arc::clone(&settings),
-    });
-    let ready_auth = Arc::clone(&auth);
-    let labeling_client = Arc::new(SandLabelingClient::production(Arc::clone(&auth)));
-    let attached_media = SandAttachedMediaUrlProvider::production(Arc::clone(&auth));
-    let service = HostInferenceService::new(ProductionInferenceSettings::new(settings));
-    ProductionInferenceExtension {
-        runtime: InferenceExtensionRuntime::new(
-            owner,
-            Arc::new(move || ready_auth.peek_access_token()),
-        ),
-        auth,
-        service,
-        labeling_client,
-        labeling_tracker: Arc::new(Mutex::new(FollowupLabelingTracker::default())),
-        attached_media,
-    }
-}
 
 
 #[cfg(test)]

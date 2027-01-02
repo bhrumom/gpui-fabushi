@@ -37,14 +37,6 @@ impl McpToolPolicy {
     }
 }
 
-/// Server lifecycle state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpServerState {
-    Ready,
-    Serving,
-    Closing,
-    Closed,
-}
 
 /// Stdio MCP server lifecycle controller with active work draining.
 #[derive(Debug, Clone)]
@@ -75,19 +67,7 @@ impl McpToolsServerLifecycle {
         self.active_requests.load(Ordering::SeqCst)
     }
 
-    /// Acquires a slot for request execution. Fails if server is closing.
-    pub fn enter_request(&self) -> Result<(), &'static str> {
-        if self.is_closing() {
-            return Err("Connection closed");
-        }
-        self.active_requests.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
 
-    /// Releases a slot after request completion.
-    pub fn exit_request(&self) {
-        self.active_requests.fetch_sub(1, Ordering::SeqCst);
-    }
 
     /// Initiates graceful close.
     pub fn close(&self) {
@@ -95,19 +75,3 @@ impl McpToolsServerLifecycle {
     }
 }
 
-/// Filters registered tools according to policy.
-pub fn filter_tools_for_mcp(
-    tools: &[McpToolDescriptor],
-    policy: &McpToolPolicy,
-) -> Vec<McpToolDescriptor> {
-    let mut seen = BTreeSet::new();
-    let mut filtered = Vec::new();
-
-    for t in tools {
-        if policy.is_allowed(&t.name) && seen.insert(t.name.clone()) {
-            filtered.push(t.clone());
-        }
-    }
-
-    filtered
-}

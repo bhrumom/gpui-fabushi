@@ -246,10 +246,6 @@ impl ActivityCapsuleState {
         true
     }
 
-    /// Flattens a Code Mode `execute` script part via [`CodeModeFlattener::flatten`].
-    pub fn update_code_mode_script(&mut self, part: &ExecuteScriptPart) {
-        self.flattened_code_mode = Some(CodeModeFlattener::flatten(part));
-    }
 
     /// Returns the single coherent tail label following `opencode_core` priority:
     /// `Preparing > WaitingUser > Retrying > Thinking > WaitingShell > WaitingScript > WaitingSubagents > Working`.

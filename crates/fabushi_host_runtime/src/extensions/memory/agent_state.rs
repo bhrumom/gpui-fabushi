@@ -141,54 +141,6 @@ impl SandAgentState {
     }
 
     pub fn with_clock(mut self, clock: AgentStateClock) -> Self { self.now = clock; self }
-    pub fn with_avatar_changed(mut self, callback: AvatarChanged) -> Self { self.on_avatar_changed = Some(callback); self }
-    pub fn with_box_file_reader(mut self, reader: AvatarBoxFileReader) -> Self { self.read_box_file = Some(reader); self }
-    pub fn with_agent_memory_remover(mut self, remover: AgentMemoryRemover) -> Self {
-        self.remove_agent_memory = Some(remover);
-        self
-    }
-    pub fn with_agent_memory_writer(mut self, writer: AgentMemoryWriter) -> Self {
-        self.write_agent_memory = Some(writer);
-        self
-    }
-    pub fn with_agent_profile_writer(mut self, writer: AgentProfileWriter) -> Self {
-        self.write_agent_profile = Some(writer);
-        self
-    }
-    pub fn with_agent_settings_writer(mut self, writer: AgentSettingsWriter) -> Self {
-        self.write_agent_settings = Some(writer);
-        self
-    }
-    pub fn with_agent_channel_disconnector(
-        mut self,
-        disconnector: AgentChannelDisconnector,
-    ) -> Self {
-        self.disconnect_agent_channel = Some(disconnector);
-        self
-    }
-    pub fn with_agent_automation_mutator(mut self, mutator: AgentAutomationMutator) -> Self {
-        self.mutate_agent_automation = Some(mutator);
-        self
-    }
-    pub fn with_agent_workflow_mutator(mut self, mutator: AgentWorkflowMutator) -> Self {
-        self.mutate_agent_workflow = Some(mutator);
-        self
-    }
-    pub fn with_agent_project_membership_mutator(
-        mut self,
-        mutator: AgentProjectMembershipMutator,
-    ) -> Self {
-        self.mutate_agent_project_membership = Some(mutator);
-        self
-    }
-    pub fn with_agent_avatar_mutator(mut self, mutator: AgentAvatarMutator) -> Self {
-        self.mutate_agent_avatar = Some(mutator);
-        self
-    }
-    pub fn with_agent_project_creator(mut self, creator: AgentProjectCreator) -> Self {
-        self.create_agent_project = Some(creator);
-        self
-    }
     pub fn agent_dir(&self) -> &Path { &self.agent_dir }
 
     pub fn write_memory(&self, content: &str, tier: MemoryTier, scope: MemoryScope, project: Option<&str>) -> StateWriteResult {

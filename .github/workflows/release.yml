@@ -39,6 +39,7 @@ jobs:
       is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
       app_name: ${{ steps.resolve.outputs.app_name }}
       bundle_id: ${{ steps.resolve.outputs.bundle_id }}
+      cargo_profile: ${{ steps.resolve.outputs.cargo_profile }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,15 +87,18 @@ jobs:
             IS_PRERELEASE="true"
             APP_NAME="Fabushi Beta"
             BUNDLE_ID="com.ombhrum.fabushi.beta"
+            CARGO_PROFILE="beta"
           else
             IS_PRERELEASE="false"
             APP_NAME="Fabushi"
             BUNDLE_ID="com.ombhrum.fabushi"
+            CARGO_PROFILE="release"
           fi
           echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
           echo "app_name=${APP_NAME}" >> "$GITHUB_OUTPUT"
           echo "bundle_id=${BUNDLE_ID}" >> "$GITHUB_OUTPUT"
+          echo "cargo_profile=${CARGO_PROFILE}" >> "$GITHUB_OUTPUT"
           if [ -z "$TAG_NAME" ]; then
             echo "tag_name=${REF_NAME}" >> "$GITHUB_OUTPUT"
             echo "is_release=false" >> "$GITHUB_OUTPUT"
@@ -295,7 +299,7 @@ jobs:
           cache-on-failure: false
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: "macos-15-release-fast-v1"
+          shared-key: "macos-15-${{ needs.prepare-release.outputs.cargo_profile }}-v2"
       - name: Build, Sign & Notarize Fabushi.app & Styled Drag-to-Applications DMG
         env:
           MACOS_CODESIGN_IDENTITY: ${{ env.MACOS_CODESIGN_IDENTITY }}
@@ -331,11 +335,12 @@ jobs:
           VERSION="${{ needs.prepare-release.outputs.version }}"
           APP_NAME="${{ needs.prepare-release.outputs.app_name }}"
           BUNDLE_ID="${{ needs.prepare-release.outputs.bundle_id }}"
+          CARGO_PROFILE="${{ needs.prepare-release.outputs.cargo_profile }}"
           # Build desktop multi-call binary (serves GUI + fabushi CLI) and remote daemon only.
           # gpui_telegram_server is Linux-only (deploy-backend.yml + release-linux-x86_64).
-          cargo build --release --bin gpui_telegram_desktop --bin fabushi-remote-daemon
-          codesign_with_retry --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" target/release/fabushi-remote-daemon
-          python3 scripts/package_release.py --version "$VERSION" --app-name "$APP_NAME" --bundle-id "$BUNDLE_ID" --skip-clean --notarize --require-styled-dmg --dmgbuild "$DMGBUILD_BIN"
+          cargo build --profile "$CARGO_PROFILE" --bin gpui_telegram_desktop --bin fabushi-remote-daemon
+          codesign_with_retry --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" "target/${CARGO_PROFILE}/fabushi-remote-daemon"
+          python3 scripts/package_release.py --version "$VERSION" --app-name "$APP_NAME" --bundle-id "$BUNDLE_ID" --profile "$CARGO_PROFILE" --skip-clean --notarize --require-styled-dmg --dmgbuild "$DMGBUILD_BIN"
       - name: Verify Styled DMG Layout, Gatekeeper Assessment & /Applications Install Smoke Test
         shell: bash
         run: |
@@ -423,7 +428,8 @@ jobs:
           echo "$cli_ver" | grep -Fq "$EXPECTED_VERSION"
           rm -f "$cli_link"
 
-          daemon_ver="$(./target/release/fabushi-remote-daemon --version)"
+          CARGO_PROFILE="${{ needs.prepare-release.outputs.cargo_profile }}"
+          daemon_ver="$("./target/${CARGO_PROFILE}/fabushi-remote-daemon" --version)"
           echo "Verified macOS remote daemon version: $daemon_ver"
           echo "$daemon_ver" | grep -Fq "$EXPECTED_VERSION"
       - uses: actions/upload-artifact@v4
@@ -437,8 +443,8 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS
             dist/RELEASE_NOTES.md
-            target/release/gpui_telegram_desktop
-            target/release/fabushi-remote-daemon
+            target/${{ needs.prepare-release.outputs.cargo_profile }}/gpui_telegram_desktop
+            target/${{ needs.prepare-release.outputs.cargo_profile }}/fabushi-remote-daemon
           retention-days: 30
       - name: Upload macOS Assets to GitHub Release
         if: needs.prepare-release.outputs.is_release == 'true'
@@ -448,7 +454,8 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"
-          cp target/release/fabushi-remote-daemon "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64"
+          CARGO_PROFILE="${{ needs.prepare-release.outputs.cargo_profile }}"
+          cp "target/${CARGO_PROFILE}/fabushi-remote-daemon" "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64"
           shasum -a 256 "dist/fabushi-remote-daemon-${TAG_NAME}-macos-arm64" >> dist/SHA256SUMS
           gh release view "$TAG_NAME" >/dev/null 2>&1 || { gh release create "$TAG_NAME" --draft --title "Fabushi ${TAG_NAME}" --generate-notes && sleep 3; }
           assets=(
@@ -515,20 +522,20 @@ jobs:
           cache-on-failure: false
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: "ubuntu-24-release-fast-v1"
+          shared-key: "ubuntu-24-${{ needs.prepare-release.outputs.cargo_profile }}-v2"
       - name: Build Turbo Release Linux Binaries
         run: |
           set -euo pipefail
           TAG_NAME="${{ needs.prepare-release.outputs.tag_name }}"
           EXPECTED_VERSION="${{ needs.prepare-release.outputs.version }}"
-          # Split desktop+daemon from server so tantivy & fabushi_miniapp/server never unify into desktop.
+          CARGO_PROFILE="${{ needs.prepare-release.outputs.cargo_profile }}"
+          # Features across desktop and server are unified, so build all three Linux binaries in one pass.
           # Never export raw RUSTFLAGS here so .cargo/config.toml's clang + -fuse-ld=mold stays active.
-          cargo build --release --bin gpui_telegram_desktop --bin fabushi-remote-daemon
-          cargo build --release --bin gpui_telegram_server
+          cargo build --profile "$CARGO_PROFILE" --bin gpui_telegram_desktop --bin fabushi-remote-daemon --bin gpui_telegram_server
           stage_dir="$RUNNER_TEMP/linux-stage"
           rm -rf "$stage_dir"
           mkdir -p "$stage_dir"
-          cp target/release/gpui_telegram_desktop target/release/gpui_telegram_server target/release/fabushi-remote-daemon "$stage_dir/"
+          cp "target/${CARGO_PROFILE}/gpui_telegram_desktop" "target/${CARGO_PROFILE}/gpui_telegram_server" "target/${CARGO_PROFILE}/fabushi-remote-daemon" "$stage_dir/"
           ln -s gpui_telegram_desktop "$stage_dir/fabushi"
           desktop_ver="$("$stage_dir/gpui_telegram_desktop" --version)"
           echo "Verified Linux desktop binary version: $desktop_ver"
@@ -621,20 +628,22 @@ jobs:
           cache-on-failure: false
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: "windows-latest-release-fast-v1"
+          shared-key: "windows-latest-${{ needs.prepare-release.outputs.cargo_profile }}-v2"
       - name: Build & Package Fabushi Windows x86_64 Installer & Portable ZIP
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${{ needs.prepare-release.outputs.version }}"
+          CARGO_PROFILE="${{ needs.prepare-release.outputs.cargo_profile }}"
           # Build desktop multi-call binary, thin console CLI shim, and remote daemon only.
-          cargo build --release --bin gpui_telegram_desktop --bin fabushi-cli-shim --bin fabushi-remote-daemon
-          python scripts/package_windows.py --version "$VERSION" --require-installer
+          cargo build --profile "$CARGO_PROFILE" --bin gpui_telegram_desktop --bin fabushi-cli-shim --bin fabushi-remote-daemon
+          python scripts/package_windows.py --version "$VERSION" --target-dir "target/${CARGO_PROFILE}" --require-installer
       - name: Smoke Test Windows Release Artifacts
         shell: bash
         run: |
           set -euo pipefail
           EXPECTED_VERSION="${{ needs.prepare-release.outputs.version }}"
+          CARGO_PROFILE="${{ needs.prepare-release.outputs.cargo_profile }}"
           test -f dist/Fabushi-*-windows-x86_64-setup.exe
           test -f dist/Fabushi-*-windows-x86_64.zip
           test -f dist/latest-windows.json
@@ -645,7 +654,7 @@ jobs:
           echo "Verified Windows console shim CLI: $shim_ver"
           echo "$shim_ver" | grep -qi "fabushi"
           echo "$shim_ver" | grep -Fq "$EXPECTED_VERSION"
-          daemon_ver="$(./target/release/fabushi-remote-daemon.exe --version)"
+          daemon_ver="$("./target/${CARGO_PROFILE}/fabushi-remote-daemon.exe" --version)"
           echo "Verified Windows remote daemon: $daemon_ver"
           echo "$daemon_ver" | grep -Fq "$EXPECTED_VERSION"
           ls -lh dist/ dist/windows-stage/ dist/windows-stage/bin/

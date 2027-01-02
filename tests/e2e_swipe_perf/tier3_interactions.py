@@ -103,7 +103,7 @@ def t3_x04_f04_x_f05_preprepared_html_and_mutation_observer_ready(ctx: RunContex
 
 
 def t3_x05_f05_x_f07_native_scroll_wheel_and_bridge_ownership_lock(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     check_in("scrollWheel:", wk, "T3-X05: macOS GPUIWKWebView::scrollWheel: required")
     br = _vm_cached(ctx, "bridge_fast_ready_and_lifecycle")
     check(br["hostScrollBlockedJsWheel"] and br["swipeLockBlockedMomentum"], "T3-X05: host scroll ownership & swipeLockUntil must eliminate split-brain double-jumps")
@@ -123,7 +123,7 @@ def t3_x06_f07_x_f08_finger_drag_animation_only_and_cached_cgimage(ctx: RunConte
 
 def t3_x07_f08_x_f09_deferred_resume_1deep_prewarm_and_shared_store(ctx: RunContext) -> None:
     ws = _desktop_scenes_joined(ctx)
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     pool_rs = ctx.read_repo_file("crates/fabushi_desktop/src/views/scenes/pool.rs")
     check(
         re.search(r"^[ \t]*(?!//)[^\n]*scene_slot_isolated\s*\(", ws, re.M) is None,

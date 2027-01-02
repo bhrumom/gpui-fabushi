@@ -120,6 +120,12 @@ def parse_args():
         help="Binary name (defaults to 'gpui_telegram_desktop')",
     )
     parser.add_argument(
+        "--profile",
+        type=str,
+        default="release",
+        help="Cargo build profile directory under target/ (defaults to 'release', e.g. 'beta')",
+    )
+    parser.add_argument(
         "--skip-clean",
         action="store_true",
         help="Skip executing clean_build_garbage.py",
@@ -597,13 +603,6 @@ def build_macos_app_bundle(
     dest_bin = macos_dir / binary_name
     shutil.copy2(source_bin, dest_bin)
     os.chmod(dest_bin, 0o755)
-    # Gate 6.7 packaged_accepted artifacts still name the compatibility binary
-    # dist/Fabushi.app/Contents/MacOS/fabushi_desktop. Keep that anchor beside
-    # the historical gpui_telegram_desktop executable.
-    if binary_name != "fabushi_desktop":
-        compat_bin = macos_dir / "fabushi_desktop"
-        shutil.copy2(source_bin, compat_bin)
-        os.chmod(compat_bin, 0o755)
 
     # 1b. Copy CLI & daemon helper binaries into Contents/Helpers/
     for helper_bin in helper_bins or []:
@@ -1598,19 +1597,20 @@ def main():
     if not args.skip_clean:
         run_clean_hygiene(repo_root)
 
-    # Step 2: Verify release binary exists
-    release_bin = target_dir / "release" / args.binary_name
+    # Step 2: Verify target profile binary exists
+    cargo_profile = (args.profile or "release").strip()
+    release_bin = target_dir / cargo_profile / args.binary_name
     if not release_bin.exists():
         if args.build_if_missing:
-            log(f"Binary {release_bin} not found. Invoking 'cargo build --release --bin {args.binary_name}'...")
+            log(f"Binary {release_bin} not found. Invoking 'cargo build --profile {cargo_profile} --bin {args.binary_name}'...")
             subprocess.run(
-                ["cargo", "build", "--release", "--bin", args.binary_name],
+                ["cargo", "build", "--profile", cargo_profile, "--bin", args.binary_name],
                 cwd=str(repo_root),
                 check=True,
             )
         else:
-            log(f"ERROR: Release binary does not exist at {release_bin}.")
-            log("Please run: cargo build --release --bin gpui_telegram_desktop")
+            log(f"ERROR: Binary does not exist at {release_bin}.")
+            log(f"Please run: cargo build --profile {cargo_profile} --bin gpui_telegram_desktop")
             sys.exit(1)
 
     log(f"Verified release binary: {release_bin} ({release_bin.stat().st_size} bytes)")
@@ -1621,11 +1621,11 @@ def main():
     # (dispatched when invoked via `/usr/local/bin/fabushi` symlink), eliminating ~35 MB of duplicate bundling.
     helper_bins: list[Path] = []
     for helper_name in ("fabushi-remote-daemon",):
-        helper_path = target_dir / "release" / helper_name
+        helper_path = target_dir / cargo_profile / helper_name
         if not helper_path.exists() and args.build_if_missing:
-            log(f"Helper {helper_path} not found. Invoking 'cargo build --release --bin {helper_name}'...")
+            log(f"Helper {helper_path} not found. Invoking 'cargo build --profile {cargo_profile} --bin {helper_name}'...")
             subprocess.run(
-                ["cargo", "build", "--release", "--bin", helper_name],
+                ["cargo", "build", "--profile", cargo_profile, "--bin", helper_name],
                 cwd=str(repo_root),
                 check=True,
             )

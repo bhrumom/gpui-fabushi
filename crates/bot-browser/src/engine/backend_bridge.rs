@@ -286,16 +286,18 @@ impl CefEngineCdpTransport {
                         "Page.navigate failed: {err}"
                     )));
                 }
-                let doc_committed = if prev_doc > 0 {
-                    tab.document > prev_doc
-                } else {
-                    tab.document > 0 || tab.url != prev_url
-                };
-                if !tab.loading
-                    && doc_committed
-                    && !tab.url.is_empty()
-                    && !tab.url.eq_ignore_ascii_case("about:blank")
-                {
+                // Require an authoritative engine commit (`tab.document > prev_doc`, or hash
+                // fragment update on the same document). Never trust host-side optimistic
+                // `tab.url != prev_url` set by `host.navigate()` when `prev_doc == 0`, which
+                // causes newly opened `about:blank` tabs to settle prematurely before CEF loads.
+                let doc_committed = is_navigation_document_committed(
+                    prev_doc,
+                    prev_url,
+                    target_url,
+                    tab.document,
+                    &tab.url,
+                );
+                if !tab.loading && doc_committed {
                     return Ok(tab.url);
                 }
             }
@@ -304,15 +306,28 @@ impl CefEngineCdpTransport {
             }
         }
         if let Some(tab) = self.host.tab(self.tab_id) {
-            let doc_committed = if prev_doc > 0 {
-                tab.document > prev_doc
-            } else {
-                true
-            };
-            if doc_committed && !tab.url.trim().is_empty() {
+            if let Some(refusal) = tab.prompts.refusal {
+                return Err(BotBrowserError::Cdp(format!(
+                    "navigation refused: {}",
+                    refusal.code
+                )));
+            }
+            if let Some(err) = tab.load_error {
+                return Err(BotBrowserError::Cdp(format!(
+                    "Page.navigate failed: {err}"
+                )));
+            }
+            if is_navigation_document_committed(
+                prev_doc,
+                prev_url,
+                target_url,
+                tab.document,
+                &tab.url,
+            ) {
                 return Ok(tab.url);
             }
         }
+        self.host.stop(self.tab_id);
         Err(BotBrowserError::Cdp(
             "CEF navigation timed out before committing a new document".to_string(),
         ))
@@ -561,7 +576,7 @@ impl CdpTransport for CefEngineCdpTransport {
                 &prev_url,
                 &prev_dl_ids,
                 &prev_dl_guids,
-                Duration::from_secs(15),
+                Duration::from_secs(20),
                 state_rx,
             )
             .await?;
@@ -1274,6 +1289,24 @@ fn same_document_hash_nav(prev_url: &str, target_url: &str) -> bool {
     !prev_base.is_empty() && prev_base == target_base
 }
 
+/// Returns `true` only when the CEF engine has authoritatively committed a non-blank document
+/// (either `tab_doc > prev_doc`, or a same-document `#fragment` transition on the same non-blank
+/// URL). Never treats host-side optimistic `tab.url != prev_url` while `tab_doc == 0` as committed.
+fn is_navigation_document_committed(
+    prev_doc: u64,
+    prev_url: &str,
+    target_url: &str,
+    tab_doc: u64,
+    tab_url: &str,
+) -> bool {
+    let trimmed = tab_url.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return false;
+    }
+    tab_doc > prev_doc
+        || (same_document_hash_nav(prev_url, target_url) && trimmed == target_url.trim())
+}
+
 #[async_trait]
 impl BrowserSessionBackend for CefEngineBackend {
     fn backend_kind(&self) -> BrowserBackendKind {
@@ -1335,7 +1368,6 @@ impl BrowserSessionBackend for CefEngineBackend {
             .navigate(self.tab_id, &canonical_url, false)
             .map_err(|code| BotBrowserError::Cdp(format!("navigation refused: {code}")))?;
 
-        let is_hash_nav = same_document_hash_nav(&prev_url, &canonical_url);
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut resolved_tab: Option<(String, String)> = None;
         let mut attachment_download_started = false;
@@ -1372,13 +1404,14 @@ impl BrowserSessionBackend for CefEngineBackend {
                     // fragment update on the same document). Never trust host-side optimistic
                     // `tab.url != prev_url` set by `host.navigate()` when `prev_doc == 0`, which
                     // would misreport a refused/stalled load as `Ok`.
-                    let doc_committed =
-                        tab.document > prev_doc || (is_hash_nav && tab.url == canonical_url);
-                    if !tab.loading
-                        && doc_committed
-                        && !tab.url.is_empty()
-                        && !tab.url.eq_ignore_ascii_case("about:blank")
-                    {
+                    let doc_committed = is_navigation_document_committed(
+                        prev_doc,
+                        &prev_url,
+                        &canonical_url,
+                        tab.document,
+                        &tab.url,
+                    );
+                    if !tab.loading && doc_committed {
                         resolved_tab = Some((tab.url, tab.title));
                         break;
                     }
@@ -1422,9 +1455,13 @@ impl BrowserSessionBackend for CefEngineBackend {
                 // pre-validated tab into `about:blank` (unless an unexpected non-blank URL is
                 // present) and wipe uploads/.
                 let committed_tab = self.host.tab(self.tab_id).filter(|t| {
-                    (t.document > prev_doc || (is_hash_nav && t.url == canonical_url))
-                        && !t.url.trim().is_empty()
-                        && !t.url.trim().eq_ignore_ascii_case("about:blank")
+                    is_navigation_document_committed(
+                        prev_doc,
+                        &prev_url,
+                        &canonical_url,
+                        t.document,
+                        &t.url,
+                    )
                 });
                 if let Some(t) = committed_tab {
                     (t.url, t.title)
@@ -3215,6 +3252,43 @@ mod lease_concurrency_tests {
             "https://example.com/docs"
         ));
         assert!(!same_document_hash_nav("about:blank", "about:blank#x"));
+    }
+
+    #[test]
+    fn navigation_document_commit_rejects_optimistic_url_when_prev_doc_is_zero() {
+        // Brand-new tab (`prev_doc == 0`, `prev_url == "about:blank"`) with host-side optimistic
+        // `tab.url` updated before CEF commits must NOT count as committed.
+        assert!(!is_navigation_document_committed(
+            0,
+            "about:blank",
+            "https://gemini.google.com/app",
+            0,
+            "https://gemini.google.com/app",
+        ));
+        // Blank URL never counts as committed even if document incremented.
+        assert!(!is_navigation_document_committed(
+            0,
+            "about:blank",
+            "https://gemini.google.com/app",
+            1,
+            "about:blank",
+        ));
+        // Authoritative engine document commit (`tab_doc > prev_doc`) with non-blank URL succeeds.
+        assert!(is_navigation_document_committed(
+            0,
+            "about:blank",
+            "https://gemini.google.com/app",
+            1,
+            "https://gemini.google.com/app",
+        ));
+        // Same-document hash fragment navigation succeeds without incrementing document.
+        assert!(is_navigation_document_committed(
+            2,
+            "https://example.com/docs",
+            "https://example.com/docs#section-2",
+            2,
+            "https://example.com/docs#section-2",
+        ));
     }
 
     #[test]

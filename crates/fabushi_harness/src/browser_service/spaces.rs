@@ -530,14 +530,22 @@ impl SpaceRegistry {
         space_id: Option<u64>,
         tab_id: Option<&str>,
     ) -> String {
-        if let Some(sid) = space_id {
+        let effective_space_id = space_id.or_else(|| self.active_space_id());
+        if let Some(sid) = effective_space_id {
             if let Some(tab) = tab_id.map(str::trim).filter(|s| !s.is_empty()) {
                 if let Ok(ledger) = self.ledger_store.read(sid) {
                     if let Some(entry) = ledger.pages.get(tab) {
                         return entry.target_id.clone();
                     }
+                    if let Some(entry) = ledger.pages.values().find(|e| e.target_id == tab) {
+                        return entry.target_id.clone();
+                    }
                 }
-                return format!("space-{sid}-{tab}");
+                return if space_id.is_some() {
+                    format!("space-{sid}-{tab}")
+                } else {
+                    tab.to_string()
+                };
             }
             if let Some(rec) = self.state.read().spaces.get(&sid) {
                 if let Some(ref lbl) = rec.active_tab_label {
@@ -548,13 +556,15 @@ impl SpaceRegistry {
                     }
                 }
             }
+            if let Ok(ledger) = self.ledger_store.read(sid) {
+                if let Some(entry) = ledger.pages.values().next() {
+                    return entry.target_id.clone();
+                }
+            }
             return format!("space-{sid}-p1");
         }
         if let Some(tab) = tab_id.map(str::trim).filter(|s| !s.is_empty()) {
             return tab.to_string();
-        }
-        if let Some(active) = self.active_space_id() {
-            return format!("space-{active}-p1");
         }
         "fabushi-browser-default".to_string()
     }

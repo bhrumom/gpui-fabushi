@@ -1282,7 +1282,10 @@ pub async fn oauth_authorize_login(
             .map(|c| {
                 let tool_count = crate::routes::marketplace::effective_tools_for_connection(&c).len();
                 let remote_executable =
-                    crate::routes::marketplace::is_remote_executable_connector(&c);
+                    crate::routes::marketplace::is_remote_executable_connector_for_server(
+                        &c,
+                        state.config.ssrf_allow_private_nets,
+                    );
                 json!({
                     "app_id": c.app_id,
                     "base_app_id": crate::routes::marketplace::base_app_id_for(&c.app_id),
@@ -2466,7 +2469,10 @@ fn render_consent_html(
     for c in &connectors {
         let cid = html_escape(&c.app_id);
         let cname = html_escape(&c.name);
-        let remote_ok = crate::routes::marketplace::is_remote_executable_connector(c);
+        let remote_ok = crate::routes::marketplace::is_remote_executable_connector_for_server(
+            c,
+            state.config.ssrf_allow_private_nets,
+        );
         let tool_count = crate::routes::marketplace::effective_tools_for_connection(c).len();
         let status_dot = if c.status.eq_ignore_ascii_case("connected") {
             if remote_ok {

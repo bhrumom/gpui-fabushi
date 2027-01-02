@@ -180,6 +180,22 @@ use crate::skills::{
     SkillScanFinding, SkillScanReport, SkillScanSeverity, scan_skill_content,
 };
 
+/// Median of 3 rounds, so one OS preemption cannot decide the result. Also returns the last round's timings in us.
+fn median_speedup_of_3(mut naive: impl FnMut(), mut opt: impl FnMut()) -> (f64, [f64; 3], [u128; 2]) {
+    let (mut ratios, mut last) = ([0.0f64; 3], [0u128; 2]);
+    for ratio in &mut ratios {
+        let t_naive = Instant::now();
+        naive();
+        last[0] = t_naive.elapsed().as_micros().max(1);
+        let t_opt = Instant::now();
+        opt();
+        last[1] = t_opt.elapsed().as_micros().max(1);
+        *ratio = last[0] as f64 / last[1] as f64;
+    }
+    ratios.sort_by(|a, b| a.total_cmp(b));
+    (ratios[1], ratios, last)
+}
+
 fn naive_tokenize_tool(text: &str) -> Vec<String> {
     let (mut tokens, mut ascii_buf, mut cjk_run) = (Vec::new(), String::new(), Vec::new());
     let flush_ascii = |buf: &mut String, out: &mut Vec<String>| {
@@ -368,33 +384,21 @@ fn perf_proof_tool_catalog_inverted_index_vs_naive_scan_ge_100x() {
         "inverted-index BM25 must match forward-scan BM25 ranking identically"
     );
 
-    // Median of 3 independent rounds eliminates single-slice OS scheduler preemption jitter.
     let iters = 15u32;
-    let mut ratios = [0.0f64; 3];
-    let (mut med_naive_us, mut med_opt_us) = (0u128, 0u128);
-    for r in 0..3 {
-        let t_naive = Instant::now();
-        for _ in 0..iters {
-            black_box(naive.search_naive(black_box(query), 8));
-        }
-        let naive_us = t_naive.elapsed().as_micros().max(1);
-
-        let t_opt = Instant::now();
-        for _ in 0..iters {
-            black_box(catalog.search(black_box(query), 8));
-        }
-        let opt_us = t_opt.elapsed().as_micros().max(1);
-
-        ratios[r] = naive_us as f64 / opt_us as f64;
-        if r == 1 {
-            med_naive_us = naive_us;
-            med_opt_us = opt_us;
-        }
-    }
-    ratios.sort_by(|a, b| a.total_cmp(b));
-    let speedup = ratios[1];
+    let (speedup, ratios, [last_naive, last_opt]) = median_speedup_of_3(
+        || {
+            for _ in 0..iters {
+                black_box(naive.search_naive(black_box(query), 8));
+            }
+        },
+        || {
+            for _ in 0..iters {
+                black_box(catalog.search(black_box(query), 8));
+            }
+        },
+    );
     eprintln!(
-        "[perf_proof] FabushiToolCatalog::search (D={total_tools}, {iters} queries/round, median of 3): sample naive={med_naive_us}us opt={med_opt_us}us median_speedup={speedup:.1}x"
+        "[perf_proof] FabushiToolCatalog::search (D={total_tools}, {iters} queries/round, median of 3): sample naive={last_naive}us opt={last_opt}us median_speedup={speedup:.1}x"
     );
     assert!(
         speedup >= 100.0,
@@ -426,35 +430,34 @@ fn perf_proof_tool_catalog_mcp_unregister_indexed_vs_naive_scan_ge_100x() {
     }
 
     // Measure 200 unregister lookups/removals for an absent/small server across 8,000 tools.
-    let rounds = 200u32;
-    let t_naive = Instant::now();
-    for r in 0..rounds {
-        let target = format!("ephemeral_srv_{r}");
-        let matches: Vec<String> = naive_map
-            .iter()
-            .filter_map(|(k, src)| match src {
-                ToolSource::Mcp { server_id } if server_id == &target => Some(k.clone()),
-                _ => None,
-            })
-            .collect();
-        black_box(matches.len());
-    }
-    let naive_us = t_naive.elapsed().as_micros().max(1);
-
-    let t_opt = Instant::now();
-    for r in 0..rounds {
-        let target = format!("ephemeral_srv_{r}");
-        black_box(catalog.unregister_mcp_server(&target));
-    }
-    let opt_us = t_opt.elapsed().as_micros().max(1);
-
-    let speedup = naive_us as f64 / opt_us as f64;
+    let calls = 200u32;
+    let (speedup, ratios, [last_naive, last_opt]) = median_speedup_of_3(
+        || {
+            for c in 0..calls {
+                let target = format!("ephemeral_srv_{c}");
+                let matches: Vec<String> = naive_map
+                    .iter()
+                    .filter_map(|(k, src)| match src {
+                        ToolSource::Mcp { server_id } if server_id == &target => Some(k.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                black_box(matches.len());
+            }
+        },
+        || {
+            for c in 0..calls {
+                let target = format!("ephemeral_srv_{c}");
+                black_box(catalog.unregister_mcp_server(&target));
+            }
+        },
+    );
     eprintln!(
-        "[perf_proof] FabushiToolCatalog::unregister_mcp_server (D={total_tools}, {rounds} calls): naive={naive_us}us opt={opt_us}us speedup={speedup:.1}x"
+        "[perf_proof] FabushiToolCatalog::unregister_mcp_server (D={total_tools}, {calls} calls/round, median of 3): sample naive={last_naive}us opt={last_opt}us median_speedup={speedup:.1}x"
     );
     assert!(
         speedup >= 100.0,
-        "expected >=100x speedup on indexed unregister_mcp_server, got {speedup:.1}x"
+        "expected >=100x speedup on indexed unregister_mcp_server, got {speedup:.1}x (rounds={ratios:?})"
     );
 }
 
@@ -617,32 +620,31 @@ fn perf_proof_skills_pending_proposals_indexed_vs_full_scan_ge_100x() {
         .expect("propose live");
     naive_map.insert(live.proposal_id.clone(), live);
 
-    let rounds = 80u32;
-    let t_naive = Instant::now();
-    for _ in 0..rounds {
-        let hits: Vec<_> = naive_map
-            .values()
-            .filter(|p| p.status == SkillProposalStatus::Pending)
-            .cloned()
-            .collect();
-        assert_eq!(black_box(hits.len()), 1);
-    }
-    let naive_us = t_naive.elapsed().as_micros().max(1);
-
-    let t_opt = Instant::now();
-    for _ in 0..rounds {
-        let hits = mgr.list_pending_proposals();
-        assert_eq!(black_box(hits.len()), 1);
-    }
-    let opt_us = t_opt.elapsed().as_micros().max(1);
-
-    let speedup = naive_us as f64 / opt_us as f64;
+    let calls = 80u32;
+    let (speedup, ratios, [last_naive, last_opt]) = median_speedup_of_3(
+        || {
+            for _ in 0..calls {
+                let hits: Vec<_> = naive_map
+                    .values()
+                    .filter(|p| p.status == SkillProposalStatus::Pending)
+                    .cloned()
+                    .collect();
+                assert_eq!(black_box(hits.len()), 1);
+            }
+        },
+        || {
+            for _ in 0..calls {
+                let hits = mgr.list_pending_proposals();
+                assert_eq!(black_box(hits.len()), 1);
+            }
+        },
+    );
     eprintln!(
-        "[perf_proof] FabushiSkillsManager::list_pending_proposals (H={history}, P=1, {rounds} calls): naive={naive_us}us opt={opt_us}us speedup={speedup:.1}x"
+        "[perf_proof] FabushiSkillsManager::list_pending_proposals (H={history}, P=1, {calls} calls/round, median of 3): sample naive={last_naive}us opt={last_opt}us median_speedup={speedup:.1}x"
     );
     assert!(
         speedup >= 100.0,
-        "expected >=100x speedup on indexed list_pending_proposals O(H)->O(P), got {speedup:.1}x"
+        "expected >=100x speedup on indexed list_pending_proposals O(H)->O(P), got {speedup:.1}x (rounds={ratios:?})"
     );
 }
 

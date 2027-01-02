@@ -90,6 +90,7 @@ impl HttpClient {
         &self,
         req: &PhoneVerifyRequest,
     ) -> Result<AuthStepOutcome, HttpClientError> {
+        self.ensure_request_egress_allowed(&Method::POST, "/api/v1/auth/phone/verify").await?;
         let client = self.client.clone();
         let url = self.endpoint_url("/api/v1/auth/phone/verify");
         let req_owned = req.clone();
@@ -471,6 +472,7 @@ impl HttpClient {
         &self,
         req: &SplitKeyLoginRequest,
     ) -> Result<AuthStepOutcome, HttpClientError> {
+        self.ensure_request_egress_allowed(&Method::POST, "/api/v1/auth/login").await?;
         let client = self.client.clone();
         let url = self.endpoint_url("/api/v1/auth/login");
         let req_owned = req.clone();

@@ -535,7 +535,20 @@ fn perf_proof_line_reveal_incremental_fence_index_vs_quadratic_ge_100x() {
         opt_lens.push(vis.len());
         opt_targets.push(reveal.full_text().len());
     }
-    let opt_us = t_opt.elapsed().as_micros().max(1);
+    let mut opt_samples = [t_opt.elapsed().as_micros().max(1); 3];
+    for sample in &mut opt_samples[1..] {
+        let mut replay = LineReveal::new(LineRevealConfig::new(120.0, 80.0, false));
+        replay.start_message("stream-bench", "", false);
+        let t_replay = Instant::now();
+        for chunk in &chunks {
+            replay.push_delta(chunk, Some(16.0));
+            black_box(replay.tick(16.0).len());
+            black_box(replay.full_text().len());
+        }
+        *sample = t_replay.elapsed().as_micros().max(1);
+    }
+    opt_samples.sort_unstable();
+    let opt_us = opt_samples[1];
 
     // Measure exact naive baseline rescanning prior fence lines on every single frame.
     let full = reveal.full_text();

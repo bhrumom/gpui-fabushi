@@ -164,6 +164,18 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
             72,
             crate::db::schema::MIGRATION_V72_TTL_EXPIRY_INDEXES,
         ),
+        (
+            73,
+            "ALTER TABLE user_vault_key_envelopes ADD COLUMN schema_v INTEGER NOT NULL DEFAULT 1;
+             ALTER TABLE user_vault_key_envelopes ADD COLUMN tier TEXT NOT NULL DEFAULT 'tier1';
+             ALTER TABLE user_vault_key_envelopes ADD COLUMN zk INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE user_vault_key_envelopes ADD COLUMN device_key_id TEXT;
+             ALTER TABLE user_vault_key_envelopes ADD COLUMN recovery_generation INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE user_vault_key_envelopes ADD COLUMN recovery_used INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE user_vault_items ADD COLUMN tier TEXT NOT NULL DEFAULT 'tier1';
+             ALTER TABLE user_vault_items ADD COLUMN zk INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE user_vault_items ADD COLUMN custody_kdf_alg TEXT NOT NULL DEFAULT 'account_key_v1';",
+        ),
     ];
 
     for (idx, &migration_sql) in ALL_MIGRATIONS.iter().enumerate() {

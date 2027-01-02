@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "atproto_pds"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "argon2",
  "atproto_core",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "atproto_relay"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "bot-browser"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1074,7 +1074,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_appview"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1098,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_feedgen"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_ozone"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -2223,7 +2223,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e_suite"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -2532,7 +2532,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_agent"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_app"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "fabushi_cli",
  "fabushi_desktop",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_cli"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -2605,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_cli_shim"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 
 [[package]]
 name = "fabushi_client"
@@ -2676,7 +2676,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_core"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "aes",
  "cbc",
@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_desktop"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "argon2",
  "async-compression",
@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_harness"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -2873,7 +2873,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_remote_daemon"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2902,7 +2902,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_remote_engine"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -2934,7 +2934,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_server"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "argon2",
  "async-compression",
@@ -4946,7 +4946,7 @@ checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
 
 [[package]]
 name = "mahayana-host-protocol"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "serde",
  "serde_json",

@@ -3,27 +3,10 @@ use std::path::Path;
 use rusqlite::params;
 use rusqlite::OptionalExtension;
 
-use crate::storage::store_db::{bump_db_write_generation, live_db_handle_count};
-use crate::transcript_mutation_events::{publish_transcript_mutation, TranscriptMutation};
+use crate::transcript_mutation_events::publish_transcript_mutation;
 
-use super::agent_db::{
-    decode_hex, encode_hex, newest_divider_anchor_timestamp_ms, open_projection_db, read_kv,
-    parse_transcript_entry, session_admission_identity_is_well_formed, session_work_write_is_admitted,
-    AgentDbProjectionError, CompactionCommit, SandAgentDb, SandAgentDbOptions, SessionProviderReview,
-    SessionWorkAdmissionRecord, KV_AWAITING, KV_EPISODE, KV_INTRODUCTION, KV_MEMORY_SNAPSHOT,
-    KV_ORIGIN, KV_PARTNERS, KV_PROFILE_SNAPSHOT, KV_PURPOSE, KV_SESSION_WORK_ADMISSION,
-    KV_SPEND_GUARD, KV_UNREAD,
-};
-use super::agent_db_recovery::{open_configured_db, DbRecoveryOptions};
+use super::agent_db::{parse_transcript_entry, AgentDbProjectionError, CompactionCommit, SandAgentDb, SandAgentDbOptions};
 use super::agent_db_schema::*;
-use super::agent_db_serde::{
-    parse_awaiting_state, parse_unread_state, AwaitingUserResponse, EpisodeTurn,
-    MemoryPromptSnapshot, UnreadState,
-};
-use super::agent_db_transcript_pages::{
-    read_transcript_tail, TranscriptPage, TranscriptWindowQuery,
-};
-use super::ocrm_agent_db_persisted_metadata::write_unread_state;
 
 
 

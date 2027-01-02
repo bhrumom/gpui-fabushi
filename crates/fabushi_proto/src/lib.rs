@@ -45,12 +45,6 @@ pub use ws::{
     SendMessageRequest, WsClientFrame, WsServerFrame,
 };
 
-pub mod api;
-pub use api::*;
-
-pub mod payments;
-pub use payments::*;
-
 pub mod user_vault;
 pub use user_vault::*;
 

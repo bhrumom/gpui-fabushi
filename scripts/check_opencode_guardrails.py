@@ -2,15 +2,17 @@
 """
 OpenCode-Rune Architectural Guardrails (`OC-F36`)
 
-Fast (<5s), zero-external-dependency Python 3 gate enforcing 6 invariants:
+Fast (<5s), zero-external-dependency Python 3 gate enforcing 5 active invariants:
   1. Zero `#![allow(dead_code)]` / `#![allow(unused)]` across `crates/*/src/**/*.rs`
   2. `#![forbid(unsafe_code)]` on pure-Rust crates (`opencode_core`, and
      `fabushi_subscription` once created in OC-M2)
   3. Zero billing/auth bypass & P0 stability regressions in server & desktop shell
   4. Zero-Telegram runtime purity across `crates/*/src/**/*.rs`
-  5. Exported desktop `pub const` layout contracts intact (exact path + value)
   6. File-size ratchet (`<= 800` lines) on `opencode_core` (and
      `fabushi_subscription` once created)
+
+Note: Former Rule 5 (fixed-file-path desktop `pub const` layout contracts) was
+retired so `fabushi_desktop` views can be split freely into parallel sub-crates.
 
 Usage:
   python3 scripts/check_opencode_guardrails.py              # Run live repo checks
@@ -345,42 +347,6 @@ _ALLOWED_TME_PARSER_CALL_RE = re.compile(
 )
 _LOCAL_URL_HANDLERS_SUFFIX = "crates/fabushi_core/src/core/local_url_handlers.rs"
 _LOCAL_URL_HANDLERS_PREFIX_ELEM_RE = re.compile(r'^\s*"https://t\.me/"\s*,?\s*$')
-
-DESKTOP_LAYOUT_CONTRACTS: tuple[tuple[str, str, str], ...] = (
-    ("crates/fabushi_desktop/src/views/nav_rail.rs", "NAV_RAIL_WIDTH", "52.0"),
-    ("crates/fabushi_desktop/src/views/chat_sidebar.rs", "DEFAULT_WIDTH", "288.0"),
-    ("crates/fabushi_desktop/src/views/chat_sidebar.rs", "ROW_HEIGHT", "62.0"),
-    (
-        "crates/fabushi_desktop/src/views/context_inspector.rs",
-        "DRAWER_WIDTH",
-        "320.0",
-    ),
-    (
-        "crates/fabushi_desktop/src/views/stage/history_element.rs",
-        "MSG_MIN_WIDTH",
-        "160.0",
-    ),
-    (
-        "crates/fabushi_desktop/src/views/stage/history_element.rs",
-        "MSG_MAX_WIDTH",
-        "430.0",
-    ),
-    (
-        "crates/fabushi_desktop/src/views/stage/cards/text_card.rs",
-        "MSG_MIN_WIDTH",
-        "160.0",
-    ),
-    (
-        "crates/fabushi_desktop/src/views/stage/cards/text_card.rs",
-        "MSG_MAX_WIDTH",
-        "430.0",
-    ),
-    (
-        "crates/fabushi_desktop/src/views/apple_sidebar.rs",
-        "OPENBOT_PAGE_RAIL_WIDTH",
-        "52.0",
-    ),
-)
 
 MAX_NEW_CRATE_FILE_LINES = 800
 
@@ -718,57 +684,6 @@ def rule_4_zero_telegram_purity(repo_root: Path, src_files: list[Path]) -> RuleR
 
 
 # ---------------------------------------------------------------------------
-# Rule 5: Exported desktop `pub const` layout contracts
-# ---------------------------------------------------------------------------
-
-def _check_layout_const_masked(
-    rel_path: str, prod_masked: str, const_name: str, expected_val: str
-) -> list[str]:
-    pat = re.compile(
-        rf"(?m)^\s*pub\s+const\s+{re.escape(const_name)}\s*:\s*f32\s*=\s*{re.escape(expected_val)}\s*;"
-    )
-    if not pat.search(prod_masked):
-        return [
-            f"{rel_path}: missing or altered layout contract `pub const {const_name}: f32 = {expected_val};`"
-        ]
-    return []
-
-
-def check_layout_const_text(rel_path: str, code: str, const_name: str, expected_val: str) -> list[str]:
-    """Assert exact `pub const <NAME>: f32 = <VALUE>;` in non-comment, non-test code."""
-    _, prod_masked = strip_cfg_test_items(code)
-    return _check_layout_const_masked(rel_path, prod_masked, const_name, expected_val)
-
-
-def rule_5_desktop_layout_contracts(repo_root: Path) -> RuleResult:
-    violations: list[str] = []
-    cache: dict[str, str | None] = {}
-    for rel, const_name, expected_val in DESKTOP_LAYOUT_CONTRACTS:
-        if rel not in cache:
-            path = repo_root / rel
-            if not path.is_file():
-                violations.append(f"{rel}: required layout contract file missing")
-                cache[rel] = None
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            _, prod_masked = strip_cfg_test_items(text)
-            cache[rel] = prod_masked
-        cached = cache[rel]
-        if cached is not None:
-            violations.extend(_check_layout_const_masked(rel, cached, const_name, expected_val))
-
-    return RuleResult(
-        rule_id="R5",
-        title="Exported desktop pub const layout contracts intact",
-        passed=not violations,
-        details=[
-            f"Verified {len(DESKTOP_LAYOUT_CONTRACTS)} exported layout constants across {len(cache)} files"
-        ],
-        violations=violations,
-    )
-
-
-# ---------------------------------------------------------------------------
 # Rule 6: File-size ratchet (`<= 800` lines) on new crates
 # ---------------------------------------------------------------------------
 
@@ -839,7 +754,6 @@ def run_all_rules(repo_root: Path) -> list[RuleResult]:
         rule_2_forbid_unsafe_pure_crates(repo_root),
         rule_3_p0_security_stability(repo_root),
         r4,
-        rule_5_desktop_layout_contracts(repo_root),
         rule_6_file_size_ratchet(repo_root),
     ]
 
@@ -1062,20 +976,6 @@ mod tests {
         _assert(bool(errs), f"R4 missed banned Telegram sample: {sample}")
 
 
-def _st_rule_5_layout_contracts() -> None:
-    good = "pub const NAV_RAIL_WIDTH: f32 = 52.0;\n"
-    _assert(check_layout_const_text("nav_rail.rs", good, "NAV_RAIL_WIDTH", "52.0") == [], "R5 good failed")
-    for bad in (
-        "pub const NAV_RAIL_WIDTH: f32 = 64.0;\n",
-        "const NAV_RAIL_WIDTH: f32 = 52.0;\n",
-        "// pub const NAV_RAIL_WIDTH: f32 = 52.0;\n",
-        'const S: &str = "\npub const NAV_RAIL_WIDTH: f32 = 52.0;\n";\n',
-        "#[cfg(test)] mod t { pub const NAV_RAIL_WIDTH: f32 = 52.0; }\n",
-    ):
-        errs = check_layout_const_text("nav_rail.rs", bad, "NAV_RAIL_WIDTH", "52.0")
-        _assert(len(errs) == 1, f"R5 missed layout regression: {bad!r}")
-
-
 def _st_rule_6_file_size_ratchet() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1104,7 +1004,6 @@ def run_self_tests() -> int:
         ("ST-2: Rule 2 (#![forbid(unsafe_code)]) enforces opencode_core & optional fabushi_subscription", _st_rule_2_forbid_unsafe),
         ("ST-3: Rule 3 (P0 billing/auth & panic regressions) catches all 9 patterns & passes clean", _st_rule_3_p0_security),
         ("ST-4: Rule 4 (Zero-Telegram purity) catches all banned hosts/IPs/outbound t.me & passes parsers", _st_rule_4_telegram_purity),
-        ("ST-5: Rule 5 (Desktop pub const layout contracts) catches drift/removal/commenting", _st_rule_5_layout_contracts),
         ("ST-6: Rule 6 (File-size <= 800 ratchet) enforces boundary on opencode_core & fabushi_subscription", _st_rule_6_file_size_ratchet),
     )
     t0 = time.monotonic()
@@ -1134,7 +1033,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run in-memory unit checks proving all 6 rules catch violations & pass clean code",
+        help="Run in-memory unit checks proving all 5 active rules catch violations & pass clean code",
     )
     parser.add_argument(
         "--repo-root",

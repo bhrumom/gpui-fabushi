@@ -1,0 +1,34 @@
+[package]
+name = "fabushi_desktop_browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+fabushi_desktop_ui = { workspace = true }
+fabushi_desktop_bots = { workspace = true }
+fabushi_ui_specs = { workspace = true }
+fabushi_proto = { workspace = true }
+fabushi_client = { workspace = true }
+fabushi_agent = { workspace = true }
+bot-browser = { workspace = true }
+browser-policy = { workspace = true }
+zeroize = { workspace = true }
+gpui = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+parking_lot = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2.7"

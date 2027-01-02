@@ -1,0 +1,27 @@
+[package]
+name = "fabushi_desktop_content_hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+fabushi_desktop_ui = { workspace = true }
+fabushi_desktop_bots = { workspace = true }
+fabushi_harness = { workspace = true }
+fabushi_ui_specs = { workspace = true }
+fabushi_core = { workspace = true }
+fabushi_proto = { workspace = true }
+fabushi_media = { workspace = true }
+fabushi_agent = { workspace = true }
+browser-policy = { workspace = true }
+gpui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

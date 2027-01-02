@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, Cursor, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},

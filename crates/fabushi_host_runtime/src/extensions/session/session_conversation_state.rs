@@ -21,10 +21,7 @@ use super::agent_db_transcript_pages::{
     TranscriptPage, TranscriptPageQuery, TranscriptWindow, TranscriptWindowQuery,
     read_transcript_page, read_transcript_tail, read_transcript_window,
 };
-use super::conversation_recovery::{
-    ConversationStructureRefs, OutlineItem as RecoveryOutlineItem,
-    conversation_structure_fully_resolves, parse_conversation_state_structure,
-};
+use super::conversation_recovery::{OutlineItem as RecoveryOutlineItem, conversation_structure_fully_resolves, parse_conversation_state_structure};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionConversationStateError {

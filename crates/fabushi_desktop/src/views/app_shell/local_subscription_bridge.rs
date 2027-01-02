@@ -188,13 +188,7 @@ impl ShellMagpieLocalState {
     }
 }
 
-/// Resolves the current desktop user's home directory across macOS, Linux, and Windows.
-pub fn resolve_local_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()))
-        .map(PathBuf::from)
-}
+pub use fabushi_desktop_ui::shared_helpers::resolve_local_home_dir;
 
 /// Resolves the local isolated OpenBot-style multi-account store directory (`provider-accounts`).
 /// Each additional account added via "+ 添加账号" lives in `<root>/<provider>/<slot>/`.

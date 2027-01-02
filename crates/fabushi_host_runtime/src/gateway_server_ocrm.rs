@@ -1,6 +1,6 @@
 //! Grok-aligned OpenClaw Host Gateway protocol and helper operations.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::io::{self, Cursor, Read, Write};
 use std::sync::{
     Arc, Mutex,
@@ -14,14 +14,8 @@ use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
-use crate::device_pairing_owner::DeviceTokenAuthorization;
-use crate::gateway_command_error::{
-    GatewayCommandErrorClassification, classify_gateway_command_error,
-};
-use crate::gateway_protocol::{
-    GATEWAY_PREPARE_UPGRADE_PATH, is_grok_gateway_command, parse_command_args,
-    slim_command_result, slim_event,
-};
+use crate::gateway_command_error::GatewayCommandErrorClassification;
+use crate::gateway_protocol::slim_event;
 
 use super::*;
 

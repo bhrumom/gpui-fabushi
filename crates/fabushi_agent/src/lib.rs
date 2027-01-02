@@ -10,7 +10,6 @@ pub mod opencode;
 pub mod proactive_driver;
 pub mod talk;
 pub mod tasks;
-pub mod wallet;
 
 pub(crate) mod sync_lock {
     use std::sync::{

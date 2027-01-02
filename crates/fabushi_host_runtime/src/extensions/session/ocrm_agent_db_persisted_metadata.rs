@@ -1,21 +1,10 @@
 use std::path::Path;
 use rusqlite::params;
 use rusqlite::OptionalExtension;
-use uuid::Uuid;
 
-use crate::storage::agent_paths::get_sand_agents_root_dir;
 use crate::storage::store_db::{bump_db_write_generation, live_db_handle_count};
 
-use super::agent_db::{
-    decode_hex, encode_hex, newest_divider_anchor_timestamp_ms, notify_agent_db_listeners,
-    open_projection_db, read_metadata_json, read_kv, AgentDbListenerChannel,
-    AgentDbProjectionError, AgentDbSerdeSnapshot, AgentMetadataProjection, SandAgentDb,
-    SandAgentDbOptions, SessionWorkAdmissionRecord, KV_AWAITING, KV_EPISODE, KV_HIDDEN_REPAIR,
-    KV_INTRODUCTION, KV_LEGACY_BLOB_RETIREMENT, KV_LATEST_REQUEST_ID, KV_MEMORY_SNAPSHOT,
-    KV_ORIGIN, KV_PARTNERS, KV_PENDING_MEMORY_MUTATION, KV_PENDING_PROFILE_MUTATION,
-    KV_PROFILE, KV_PROFILE_SNAPSHOT, KV_PURPOSE, KV_REQUEST_IDS, KV_SESSION_WORK_ADMISSION,
-    KV_SPEND_GUARD, KV_SPEND_GUARD_LEGACY, KV_STALE_ROOT_CLEANUP, KV_UNREAD,
-};
+use super::agent_db::{decode_hex, encode_hex, open_projection_db, read_metadata_json, read_kv, AgentDbProjectionError, AgentDbSerdeSnapshot, AgentMetadataProjection, SandAgentDb, SandAgentDbOptions, KV_AWAITING, KV_EPISODE, KV_HIDDEN_REPAIR, KV_LATEST_REQUEST_ID, KV_MEMORY_SNAPSHOT, KV_ORIGIN, KV_PARTNERS, KV_PROFILE, KV_PURPOSE, KV_REQUEST_IDS, KV_SPEND_GUARD, KV_SPEND_GUARD_LEGACY, KV_STALE_ROOT_CLEANUP, KV_UNREAD};
 use super::agent_db_recovery::{open_configured_db, DbRecoveryOptions};
 use super::agent_db_schema::*;
 use super::agent_db_serde::*;

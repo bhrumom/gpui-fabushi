@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 fabushi_core = { workspace = true }
 fabushi_proto = { workspace = true }
+fabushi_server_db = { workspace = true }
 fabushi_harness = { workspace = true }
 fabushi_miniapp = { workspace = true, features = ["server"] }
 fabushi_subscription = { workspace = true }
@@ -25,9 +26,6 @@ fabushi_media = { workspace = true }
 fabushi_webrtc = { workspace = true }
 fabushi_agent = { workspace = true }
 bot-browser = { workspace = true }
-fabushi-messaging-core = { path = "../../crates/fabushi_messaging_core" }
-mahayana-node-agent-coordinator = { path = "../../crates/fabushi_node_coordinator" }
-mahayana-host-runtime = { path = "../../crates/fabushi_host_runtime" }
 tokio = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
@@ -59,7 +57,6 @@ getrandom = { workspace = true }
 url = "2"
 reqwest = { workspace = true }
 async-trait = { workspace = true }
-crossbeam-queue = "0.3"
 tempfile = "3"
 
 [dev-dependencies]

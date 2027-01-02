@@ -6,8 +6,7 @@ pub mod bus;
 pub mod cloud_miniapp_studio_bridge;
 pub mod coding_agent_broker;
 pub mod config;
-pub mod db;
-pub mod domain;
+pub use fabushi_server_db as db;
 pub mod harness_service;
 pub mod hermes_im_bridge;
 pub mod media;
@@ -24,9 +23,5 @@ pub mod webrtc;
 pub mod ws;
 
 pub use config::ServerConfig;
-pub use domain::*;
 pub use server::{build_router, build_router_with_state};
 
-
-pub mod statistics;
-pub use statistics::*;

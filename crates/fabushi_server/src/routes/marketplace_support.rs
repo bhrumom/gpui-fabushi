@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const MCP_OAUTH_PREFERRED_PORT: u16 = 28_417;
 pub const MCP_OAUTH_REDIRECT_PATH: &str = "/mcp-auth";
-pub const GITHUB_CONNECTOR_MCP_SERVER_URL: &str = "https://api.githubcopilot.com/mcp/";
+pub use fabushi_server_db::shared_helpers::{GITHUB_CONNECTOR_MCP_SERVER_URL, native_connector_real_endpoint};
 pub use fabushi_harness::marketplace::{
     DEFAULT_GITHUB_APP_SLUG, DEFAULT_GITHUB_DEVICE_CLIENT_ID, DISCORD_BOT_PERMISSIONS,
     GITHUB_ACCESS_TOKEN_URL, GITHUB_OAUTH_AUTHORIZE_URL, GitHubRepoSummary, McpDiscoveredTool,
@@ -576,21 +576,6 @@ fn self_hosted_bot_api_base(metadata: &BTreeMap<String, String>) -> String {
     DEFAULT_SELF_HOSTED_BOT_API_BASE.to_string()
 }
 
-/// Returns the authentic official API / MCP / CLI endpoint for each native OpenBot connector.
-pub fn native_connector_real_endpoint(connector_id: &str) -> &'static str {
-    match connector_id.trim().to_ascii_lowercase().as_str() {
-        "slack" => "https://slack.com/api",
-        "discord" => "https://discord.com/api/v10",
-        "telegram" => DEFAULT_SELF_HOSTED_BOT_API_BASE,
-        "whatsapp" => "https://graph.facebook.com/v21.0",
-        "github" => GITHUB_CONNECTOR_MCP_SERVER_URL,
-        "x" => "https://api.x.com/2",
-        "onepassword" => "cli://op",
-        "bitwarden" => "cli://bw",
-        "protonpass" => "cli://pass-cli",
-        _ => "https://api.github.com",
-    }
-}
 
 pub(crate) fn tool_def(
     name: &str,

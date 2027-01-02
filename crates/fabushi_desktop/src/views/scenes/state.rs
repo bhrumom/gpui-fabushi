@@ -84,71 +84,7 @@ impl PublishTargetMode {
     }
 }
 
-/// Legacy category filter enum retained for API/test compatibility; the unified 刷一刷 feed
-/// streams all UI plugins, 3D worlds, games, and interactive code scenes without a category bar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ImmersiveFeedFilter {
-    #[default]
-    All,
-    CodeScenes,
-    Games,
-    Books,
-    Moments,
-}
-
-impl ImmersiveFeedFilter {
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::CodeScenes => "code_scenes",
-            Self::Games => "games",
-            Self::Books => "books",
-            Self::Moments => "moments",
-        }
-    }
-
-    pub fn label(self, lang: &str) -> &'static str {
-        let zh = lang.starts_with("zh");
-        match self {
-            Self::All => {
-                if zh {
-                    "全部"
-                } else {
-                    "All"
-                }
-            }
-            Self::CodeScenes => {
-                if zh {
-                    "代码场景"
-                } else {
-                    "Scenes"
-                }
-            }
-            Self::Games => {
-                if zh {
-                    "游戏"
-                } else {
-                    "Games"
-                }
-            }
-            Self::Books => {
-                if zh {
-                    "图书"
-                } else {
-                    "Books"
-                }
-            }
-            Self::Moments => {
-                if zh {
-                    "图文"
-                } else {
-                    "Moments"
-                }
-            }
-        }
-    }
-}
+pub use fabushi_desktop_ui::shared_helpers::ImmersiveFeedFilter;
 
 /// Canonical author / Bot binding attached to every item in the immersive vertical feed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

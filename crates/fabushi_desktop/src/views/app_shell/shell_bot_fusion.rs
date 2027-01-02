@@ -87,16 +87,7 @@ pub fn browser_compact_host_label(url: &str) -> String {
     stripped_www.to_string()
 }
 
-/// 3-state floating Bot dock inside fullscreen tab view (`image_8.png`, `image_9.png`, `image_10.png`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FullViewBotDockMode {
-    /// Bottom-center floating Bot input pill (`image_8.png`); clicking expands to `ExpandedChat`.
-    ComposerBar,
-    /// Expanded floating Bot chat panel (`image_9.png`) hosting live stage + composer.
-    ExpandedChat,
-    /// Collapsed bottom-right floating bot avatar button with live activity animation & pill.
-    MinimizedIcon,
-}
+pub use fabushi_desktop_ui::dock_avatar_frame::FullViewBotDockMode;
 
 /// Live avatar & activity snapshot mirrored into the fullscreen floating Bot dock button
 /// so it matches the chat header avatar's identity, mood, step activity, and status label.

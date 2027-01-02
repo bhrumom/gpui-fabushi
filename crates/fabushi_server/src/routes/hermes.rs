@@ -70,13 +70,7 @@ pub struct OptionalBotScopeQuery {
     pub bot_id: Option<u64>,
 }
 
-pub(crate) fn parse_bot_id_str_u64(raw: &str) -> Option<u64> {
-    raw.trim()
-        .trim_start_matches("bot_")
-        .parse::<u64>()
-        .ok()
-        .filter(|id| *id > 0)
-}
+pub(crate) use fabushi_server_db::shared_helpers::parse_bot_id_str_u64;
 
 pub(crate) fn extract_reserved_talk_session_owner(sid: &str) -> Option<u64> {
     let lower = sid.trim().to_ascii_lowercase();

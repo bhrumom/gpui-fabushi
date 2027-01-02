@@ -1,0 +1,45 @@
+[package]
+name = "fabushi_desktop_bots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+fabushi_desktop_ui = { workspace = true }
+fabushi_harness = { workspace = true }
+fabushi_ui_specs = { workspace = true }
+fabushi_proto = { workspace = true }
+fabushi_client = { workspace = true }
+fabushi_agent = { workspace = true }
+fabushi_miniapp = { workspace = true, features = ["server"] }
+fabushi_subscription = { workspace = true }
+bot-browser = { workspace = true }
+browser-policy = { workspace = true }
+gpui = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+parking_lot = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+sha2 = { workspace = true, features = ["oid"] }
+qrcode = { version = "0.14.1", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+raw-window-handle = "0.6.2"
+objc = "0.2.7"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

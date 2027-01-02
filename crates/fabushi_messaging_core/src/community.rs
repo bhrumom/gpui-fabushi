@@ -981,14 +981,12 @@ mod tests {
     #[test]
     fn crate_root_exports_pure_policy_types_and_functions() {
         use crate::{
-            authorize_topic_destination, evaluate_community_send_policy, CommunitySendContentFlags,
-            CommunitySendDenial, CommunitySendPolicyInput, TopicDestinationEligibilityInput,
+            evaluate_community_send_policy, CommunitySendContentFlags, CommunitySendDenial,
+            CommunitySendPolicyInput,
         };
         let _ = evaluate_community_send_policy;
-        let _ = authorize_topic_destination;
         let _ = CommunitySendDenial::NotMember;
         let _ = CommunitySendContentFlags::default();
-        let _ = TopicDestinationEligibilityInput::default();
         let _ = std::mem::size_of::<CommunitySendPolicyInput<'_>>();
     }
 }

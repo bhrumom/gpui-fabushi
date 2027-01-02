@@ -1,19 +1,17 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, Read, Seek, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
-use crate::extensions::attachments::media_store_shared::{
-    MEDIA_FILE_MODE, SaveMediaSourceError, SaveMediaSourceErrorCode, format_media_size,
-};
+use crate::extensions::attachments::media_store_shared::{MEDIA_FILE_MODE, SaveMediaSourceError, SaveMediaSourceErrorCode};
 use crate::host_paths::get_sand_root_dir;
 
 pub const MEDIA_MAX_BYTES: u64 = 5 * 1024 * 1024;

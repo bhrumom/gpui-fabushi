@@ -5,23 +5,12 @@ use crate::agents::agent_messaging::{
     AgentAddress, AgentGroupAddress,
     render_agent_directory_system_prompt as render_agent_directory_prompt,
 };
-use crate::automations::automation::{AutomationRecord, render_automations_system_prompt};
 use crate::extensions::session::channel_store::ChannelConnection;
 use crate::extensions::inference::provider_session::ProviderMessage;
-use crate::extensions::memory::memory_service::{
-    MemoryRecall, ProjectMemoryPromptRecall, UserMemoryRecall,
-};
 use crate::sand_multitask::SAND_MULTITASK_PROMPT_SECTION;
-use crate::sand_activity::SAND_EXTERNAL_SHELL_TOOL_NAME;
 
 use super::system_prompt::{
     SAND_CLOUD_AGENTS_DISABLED_PROMPT_SECTION, build_sand_base_system_prompt,
-};
-use super::sand_memory::{
-    FrozenMemoryPrompt, FrozenMemorySnapshot, MEMORY_PROJECT_SYSTEM_PROMPT_HEADER,
-    MEMORY_SYSTEM_PROMPT_HEADER, MEMORY_USER_SYSTEM_PROMPT_HEADER,
-    render_memory_system_prompt, render_project_memory_system_prompt,
-    render_user_memory_system_prompt, resolve_frozen_memory_prompt,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

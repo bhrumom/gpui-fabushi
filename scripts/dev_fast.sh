@@ -52,7 +52,7 @@ case "$MODE" in
     if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
       echo "[dev_fast] Running parallel nextest suite..."
       AI_GATEWAY_URL="http://127.0.0.1:9/api/ai/chat/stream" cargo nextest run \
-        -p fabushi_proto --test proto_tests --test api_rpc_endpoints_tests \
+        -p fabushi_proto --test proto_tests \
         -p fabushi_server --test db_pts_messaging_tests --test server_routes_auth_tests \
         -p fabushi_client --test auth_client_tests \
         -p fabushi_desktop \
@@ -64,7 +64,7 @@ case "$MODE" in
     else
       echo "[dev_fast] cargo-nextest not installed; falling back to cargo test..."
       AI_GATEWAY_URL="http://127.0.0.1:9/api/ai/chat/stream" cargo test \
-        -p fabushi_proto --test proto_tests --test api_rpc_endpoints_tests \
+        -p fabushi_proto --test proto_tests \
         -p fabushi_server --test db_pts_messaging_tests --test server_routes_auth_tests \
         -p fabushi_client --test auth_client_tests \
         -p fabushi_desktop \

@@ -18,9 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::extensions::attachments::media_store::{
     detect_mime_from_buffer, resolve_saved_media_extension,
 };
-use crate::extensions::attachments::media_store_shared::{
-    SaveMediaSourceError, SaveMediaSourceErrorCode,
-};
+use crate::extensions::attachments::media_store_shared::SaveMediaSourceErrorCode;
 
 pub const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024; // 50MB
 

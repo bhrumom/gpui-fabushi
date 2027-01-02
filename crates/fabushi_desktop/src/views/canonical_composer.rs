@@ -67,14 +67,7 @@ pub struct HermesSlashOption {
     pub accepts_args: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BotSlashCommandItem {
-    pub command: String,
-    pub description: String,
-    pub bot_username: String,
-    pub avatar_initials: String,
-    pub avatar_color: u32,
-}
+pub use fabushi_desktop_ui::shared_helpers::BotSlashCommandItem;
 
 fn slash_options_from_dynamic_commands(commands: &[DynamicSlashCommand]) -> Vec<HermesSlashOption> {
     let mut out = Vec::with_capacity(commands.len() + 16);

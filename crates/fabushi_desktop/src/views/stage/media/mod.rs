@@ -2,36 +2,14 @@
 //! Subsystem: history (`SPEC-06-HISTORY`)
 
 // --- Slice 5: Media Basic ---
-pub mod document;
-pub mod photo;
-pub mod gif;
-pub mod sticker;
-pub mod grouped;
-pub mod spoiler;
 
-pub use document::*;
-pub use photo::*;
-pub use gif::*;
-pub use sticker::*;
-pub use grouped::*;
-pub use spoiler::*;
 
 // --- Slice 6: Media Rich ---
 pub mod poll;
-pub mod web_page;
 pub mod invoice;
-pub mod transfer;
-pub mod todo;
-pub mod gift;
-pub mod location;
 
 pub use poll::*;
-pub use web_page::*;
 pub use invoice::*;
-pub use transfer::*;
-pub use todo::*;
-pub use gift::*;
-pub use location::*;
 
 /// Position of media within a containing message bubble.
 /// Upstream: `HistoryView::MediaInBubbleState` (`history_view_media.h:L57-L62`)

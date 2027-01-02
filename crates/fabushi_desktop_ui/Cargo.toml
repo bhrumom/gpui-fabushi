@@ -1,0 +1,36 @@
+[package]
+name = "fabushi_desktop_ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autobins = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+fabushi_ui_specs = { workspace = true }
+fabushi_core = { workspace = true }
+fabushi_proto = { workspace = true }
+fabushi_remote_engine = { workspace = true }
+bot-browser = { workspace = true }
+gpui = { workspace = true }
+image = { workspace = true }
+tiny-skia = "0.11.4"
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+parking_lot = { workspace = true }
+tokio = { workspace = true }
+futures = { workspace = true }
+notify = "8.2.0"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2.7"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"

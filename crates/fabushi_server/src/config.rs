@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_PUBLIC_BASE_URL: &str = "https://connect.ombhrum.com";
+pub use fabushi_server_db::shared_helpers::DEFAULT_PUBLIC_BASE_URL;
 pub const DEFAULT_WEBAUTHN_RP_ID: &str = "connect.ombhrum.com";
 pub const DEFAULT_WEBAUTHN_ORIGIN: &str = "https://connect.ombhrum.com";
 pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024; // 50 MiB

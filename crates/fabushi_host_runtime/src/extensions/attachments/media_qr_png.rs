@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::io::Write;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use uuid::Uuid;
 
 pub const COMPACT_MARGIN_MODULES: i32 = 1;
 pub const TERMINAL_BLACK_ON_WHITE: &str = "\x1b[47m\x1b[30m";

@@ -220,67 +220,11 @@ pub fn unwrap_apple_callback_uri(raw: &str) -> &str {
     }
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Leniently decodes valid `%XX` byte sequences (leaving malformed `%` literals intact)
-/// and converts the resulting bytes via `String::from_utf8_lossy`.
-pub(crate) fn lenient_percent_decode_once(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
+pub use fabushi_desktop_ui::shared_helpers::lenient_percent_decode_once;
 
 const MAX_PERCENT_DECODE_PASSES: usize = 16;
 
-/// Collapses arbitrary-depth repeated `%25` chains (`%252525...61` -> `%2561`) in a single O(N)
-/// scan so even 100x-nested percent-encoding converges in <= 2 decode passes with zero DoS risk.
-/// Safe for UTF-8 because `%`, `2`, and `5` are single-byte ASCII (`< 0x80`).
-pub(crate) fn collapse_repeated_percent25_chains(input: &str) -> String {
-    if !input.contains("%25") {
-        return input.to_string();
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 4 < bytes.len()
-            && bytes[i + 1] == b'2'
-            && bytes[i + 2] == b'5'
-            && bytes[i + 3] == b'2'
-            && bytes[i + 4] == b'5'
-        {
-            out.extend_from_slice(b"%25");
-            i += 3;
-            while i + 1 < bytes.len() && bytes[i] == b'2' && bytes[i + 1] == b'5' {
-                i += 2;
-            }
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
+pub use fabushi_desktop_ui::shared_helpers::collapse_repeated_percent25_chains;
 
 fn strip_candidate_noise(input: &str) -> String {
     input

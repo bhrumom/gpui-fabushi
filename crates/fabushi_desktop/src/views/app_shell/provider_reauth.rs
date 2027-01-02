@@ -369,65 +369,10 @@ pub fn classify_provider_recovery(
     }
 }
 
-/// Validates an external browser URL (`http://` or `https://`), rejecting control characters,
-/// whitespace, dangerous raw characters, and (on Windows `cmd /C start`) shell metacharacters.
-pub fn validate_external_browser_url_for_os(
-    url: &str,
-    windows_cmd_strict: bool,
-) -> Result<String, String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("Empty external URL".to_string());
-    }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("External URL contains forbidden control or whitespace characters".to_string());
-    }
-    if trimmed
-        .chars()
-        .any(|c| matches!(c, '"' | '\'' | '<' | '>' | '|' | '^' | '`' | '\\'))
-    {
-        return Err("External URL contains unsafe characters".to_string());
-    }
-    if windows_cmd_strict && trimmed.chars().any(|c| matches!(c, '&' | '%')) {
-        return Err("External URL contains unsafe Windows shell metacharacters".to_string());
-    }
-    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("Invalid external URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(
-            "Only http:// and https:// URLs with a valid host can be opened externally".to_string(),
-        );
-    }
-    Ok(parsed.to_string())
-}
-
-/// Validates an external browser URL for the current target OS.
-pub fn validate_external_browser_url(url: &str) -> Result<String, String> {
-    validate_external_browser_url_for_os(url, cfg!(target_os = "windows"))
-}
-
-/// Opens an `http://` or `https://` URL in the user's default system browser.
-pub fn open_external_url_in_system_browser(url: &str) -> Result<(), String> {
-    let validated = validate_external_browser_url(url)?;
-    #[cfg(target_os = "macos")]
-    let spawn_res = std::process::Command::new("open").arg(&validated).spawn();
-    #[cfg(target_os = "linux")]
-    let spawn_res = std::process::Command::new("xdg-open")
-        .arg(&validated)
-        .spawn();
-    #[cfg(target_os = "windows")]
-    let spawn_res = std::process::Command::new("cmd")
-        .args(["/C", "start", "", &validated])
-        .spawn();
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let spawn_res: std::io::Result<std::process::Child> = Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "Unsupported OS for external browser launch",
-    ));
-
-    spawn_res
-        .map(|_| ())
-        .map_err(|e| format!("无法打开系统浏览器: {e}"))
-}
+pub use fabushi_desktop_ui::shared_helpers::{
+    open_external_url_in_system_browser, validate_external_browser_url,
+    validate_external_browser_url_for_os,
+};
 
 /// Resolves a CLI binary across `$PATH` plus standard macOS / Linux / Windows SDK locations
 /// (important when the GUI desktop app is launched from Finder/Dock with a minimal `$PATH`).

@@ -1,16 +1,9 @@
 use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 
-use super::sand_auto_review::{
-    SandAutoReviewController, SandAutoReviewDecision, SandAutoReviewMode,
-    SandAutoReviewRequest, SandAutoReviewRequestOutcome, SandAutoReviewSurface,
-    fingerprint_sand_auto_review_target, sand_auto_review_approval_expiry_policy,
-};
-use super::sand_auto_review_classifier_run::{
-    AutoReviewClassifierDecision, AutoReviewClassifierError,
-};
+use super::sand_auto_review::fingerprint_sand_auto_review_target;
 use super::sand_auto_review_summaries::summarize_sand_computer_typed_text;
 
 pub const SAND_COMPUTER_CLASSIFIER_TARGET_ACTION: &str = "sand_computer";

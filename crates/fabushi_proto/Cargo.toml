@@ -9,7 +9,6 @@ fabushi_core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
-uuid = { workspace = true }
 sha2 = { workspace = true }
 fabushi-messaging-core = { path = "../../crates/fabushi_messaging_core" }
 mahayana-node-agent-coordinator = { path = "../../crates/fabushi_node_coordinator" }

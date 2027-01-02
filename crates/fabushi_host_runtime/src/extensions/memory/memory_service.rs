@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::fmt;
@@ -6,13 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use sha1::{Digest, Sha1};
-use sha2::Sha256;
 use serde::{Deserialize, Serialize};
 
 use super::project_membership::AgentProjectMembership;
-use crate::watched_directory::{ChangeListener, WatchedDirectory};
 
 pub const MEMORY_DIRNAME: &str = "memory";
 pub const PROFILE_FILENAME: &str = "profile.md";

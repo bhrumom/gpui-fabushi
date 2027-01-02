@@ -3,13 +3,9 @@ use std::sync::Arc;
 use prost::Message;
 use serde_json::Value;
 
-use crate::cursor_backend::{resolve_sand_ghost_mode_header, send_cursor_unary};
-use crate::extensions::auth::credential_renewer::get_configured_backend_url;
 use crate::extensions::auth::extension::HostAuthExtension;
 
-use super::generated_inference_codec::{
-    GetSignedUrlForAttachedMediaRequest, GetSignedUrlForAttachedMediaResponse, InferenceReason,
-};
+use super::generated_inference_codec::InferenceReason;
 
 use super::sand_model_experiment::{
     SandAgentModelParameter, SandAgentModelSelection,

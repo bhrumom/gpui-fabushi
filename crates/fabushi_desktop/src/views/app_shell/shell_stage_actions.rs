@@ -5363,37 +5363,7 @@ fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
     total_str.parse::<u64>().ok()
 }
 
-pub(crate) fn open_path_with_os(path: &std::path::Path, reveal_parent: bool) {
-    let target = if reveal_parent {
-        path.parent().unwrap_or(path)
-    } else {
-        path
-    };
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = std::process::Command::new("open");
-        if reveal_parent && path.is_file() {
-            cmd.arg("-R").arg(path);
-        } else {
-            cmd.arg(target);
-        }
-        let _ = cmd.spawn();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = std::process::Command::new("explorer");
-        if reveal_parent && path.is_file() {
-            cmd.arg(format!("/select,{}", path.display()));
-        } else {
-            cmd.arg(target);
-        }
-        let _ = cmd.spawn();
-    }
-}
+pub use fabushi_desktop_ui::shared_helpers::open_path_with_os;
 
 impl AppShell {
     /// Plays/pauses/seeks a voice message using its real `Voice.file_id` (`TD-F37`) and

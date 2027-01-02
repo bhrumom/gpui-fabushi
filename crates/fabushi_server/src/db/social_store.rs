@@ -119,7 +119,7 @@ impl ServerDatabase {
             // Stories rule: allow viewers authorized by active story privacy policy.
             let now_ms = chrono::Utc::now().timestamp_millis();
             let mut story_stmt = conn
-                .prepare("SELECT user_id, privacy FROM stories WHERE media_id = ?1 AND expires_at_ms > ?2").map_db()?;
+                .prepare_cached("SELECT user_id, privacy FROM stories WHERE media_id = ?1 AND expires_at_ms > ?2").map_db()?;
             let story_rows: Vec<(i64, String)> = story_stmt
                 .query_map(params![media_id, now_ms], |r| Ok((r.get(0)?, r.get(1)?))).map_db()?
                 .collect::<std::result::Result<Vec<_>, _>>().map_db()?;
@@ -157,7 +157,7 @@ impl ServerDatabase {
 
     pub fn list_sticker_sets(&self, user_id: UserId) -> Result<Vec<StickerSetDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT s.set_id, s.short_name, s.title, s.is_animated, s.is_video, EXISTS(SELECT 1 FROM user_sticker_sets u WHERE u.user_id = ?1 AND u.set_id = s.set_id) FROM sticker_sets s ORDER BY s.created_at_ms ASC"
             ).map_db()?;
             let raw_sets: Vec<(StickerSetDto, bool, bool)> = stmt.query_map(params![user_id.0 as i64], |r| Ok((StickerSetDto {
@@ -166,7 +166,7 @@ impl ServerDatabase {
             }, r.get::<_, i64>(3)? != 0, r.get::<_, i64>(4)? != 0))).map_db()?.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
             let mut out = Vec::with_capacity(raw_sets.len());
             for (mut s, anim, vid) in raw_sets {
-                let mut st = conn.prepare("SELECT sticker_id, set_id, emoji, mime_type, width, height, file_id FROM stickers WHERE set_id = ?1 ORDER BY sort_order ASC").map_db()?;
+                let mut st = conn.prepare_cached("SELECT sticker_id, set_id, emoji, mime_type, width, height, file_id FROM stickers WHERE set_id = ?1 ORDER BY sort_order ASC").map_db()?;
                 s.stickers = st.query_map(params![s.set_id], |r| Ok(StickerItemDto {
                     id: r.get(0)?, set_id: r.get(1)?, emoji: r.get(2)?, mime_type: r.get(3)?,
                     width: r.get::<_, i64>(4)? as u32, height: r.get::<_, i64>(5)? as u32,
@@ -293,7 +293,7 @@ impl ServerDatabase {
     pub fn search_gifs(&self, query: &str, limit: usize) -> Result<Vec<GifResultDto>> {
         let q = format!("%{}%", query.trim().to_lowercase());
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare("SELECT gif_id, title, width, height, mime_type, url, preview_url, file_id FROM gifs_catalog WHERE lower(title) LIKE ?1 OR lower(tags) LIKE ?1 ORDER BY created_at_ms DESC LIMIT ?2").map_db()?;
+            let mut stmt = conn.prepare_cached("SELECT gif_id, title, width, height, mime_type, url, preview_url, file_id FROM gifs_catalog WHERE lower(title) LIKE ?1 OR lower(tags) LIKE ?1 ORDER BY created_at_ms DESC LIMIT ?2").map_db()?;
             let rows = stmt.query_map(params![q, limit as i64], |r| {
                 let id: String = r.get(0)?;
                 let stored_fid: Option<String> = r.get(7)?;
@@ -345,7 +345,7 @@ impl ServerDatabase {
     pub fn list_active_stories(&self, viewer: UserId) -> Result<Vec<StoryDto>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 r#"SELECT s.story_id, s.user_id, u.username, u.first_name, s.media_id, s.media_type, s.caption, s.privacy, s.view_count,
                           EXISTS(SELECT 1 FROM story_views sv WHERE sv.story_id = s.story_id AND sv.viewer_user_id = ?1), s.created_at_ms, s.expires_at_ms
                    FROM stories s
@@ -619,7 +619,7 @@ impl ServerDatabase {
 
     pub fn list_calls_for_user(&self, user_id: UserId) -> Result<Vec<CallRecordDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT call_id, caller_id, callee_id, is_video, state, duration_secs, rating, started_at_ms, ended_at_ms FROM calls WHERE caller_id = ?1 OR callee_id = ?1 ORDER BY started_at_ms DESC LIMIT 100"
             ).map_db()?;
             let rows = stmt.query_map(params![user_id.0 as i64], |r| Ok(CallRecordDto {

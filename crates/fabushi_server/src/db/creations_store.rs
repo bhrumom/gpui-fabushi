@@ -249,6 +249,12 @@ const CREATION_COLS: &str = r#"
     moderation_model, moderation_verdict_json
 "#;
 
+fn select_creation_by_id(conn: &rusqlite::Connection, creation_id: &str) -> rusqlite::Result<CreationDbRow> {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let sql = SQL.get_or_init(|| format!("SELECT {CREATION_COLS} FROM user_creations WHERE creation_id = ?1"));
+    conn.prepare_cached(sql)?.query_row(params![creation_id], CreationDbRow::from_row)
+}
+
 #[derive(Debug, Clone)]
 struct CreationDbRow {
     creation_id: String,
@@ -424,11 +430,7 @@ impl CreationDbRow {
 }
 
 fn fetch_creation_row_tx(tx: &Transaction<'_>, creation_id: &str) -> Result<Option<CreationDbRow>> {
-    tx.query_row(
-        &format!("SELECT {CREATION_COLS} FROM user_creations WHERE creation_id = ?1"),
-        params![creation_id],
-        CreationDbRow::from_row,
-    )
+    select_creation_by_id(tx, creation_id)
     .optional()
     .map_db()
 }
@@ -1177,11 +1179,7 @@ impl ServerDatabase {
     ) -> std::result::Result<UserCreationDto, CreationOpError> {
         let caller_id = caller_user_id.0 as i64;
         let row_opt = self.pool.with_reader(|conn| {
-            conn.query_row(
-                &format!("SELECT {CREATION_COLS} FROM user_creations WHERE creation_id = ?1"),
-                params![creation_id],
-                CreationDbRow::from_row,
-            )
+            select_creation_by_id(conn, creation_id)
             .optional()
             .map_db()
         })?;
@@ -2169,7 +2167,7 @@ impl ServerDatabase {
             }
 
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT audit_id, creation_id, actor_user_id, from_status, to_status,
                            action, reason, notes, validation_errors_json, created_at_ms
@@ -2590,7 +2588,7 @@ impl ServerDatabase {
                 || !matches!(vis, Some(CreationVisibility::Public | CreationVisibility::Unlisted))
             { return Ok(Err(CreationOpError::NotFound)); }
 
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"
                     SELECT r.review_id, r.creation_id, r.user_id, r.rating, r.title, r.body,
                            r.created_at_ms, r.updated_at_ms, u.first_name, u.last_name, u.username
@@ -2766,7 +2764,7 @@ impl ServerDatabase {
                 }));
             }
 
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"
                     SELECT s.creation_id, s.user_id, s.best_score, s.metadata_json, s.achieved_at_ms,
                            u.first_name, u.last_name, u.username

@@ -819,7 +819,7 @@ fn load_existing_tailnet_ips_in_tx(
     owner_user_id: u64,
 ) -> Result<HashMap<String, String>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             r#"
             SELECT node_id, device_id, machine_public_key, tailnet_ip
             FROM computer_nodes
@@ -853,7 +853,7 @@ impl ServerDatabase {
     fn load_bound_bot_ids_map(&self, owner_user_id: u64) -> Result<HashMap<String, Vec<u64>>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT bot_id, bound_node_id
                     FROM bot_computer_configs
@@ -2138,7 +2138,7 @@ impl ServerDatabase {
             let mut out = Vec::new();
             if let Some(ref nid) = normalized_filter {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         r#"
                         SELECT command_id, owner_user_id, node_id, caller_label, op_summary, ok, exit_code, created_at_ms
                         FROM computer_command_audit
@@ -2167,7 +2167,7 @@ impl ServerDatabase {
                 }
             } else {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         r#"
                         SELECT command_id, owner_user_id, node_id, caller_label, op_summary, ok, exit_code, created_at_ms
                         FROM computer_command_audit

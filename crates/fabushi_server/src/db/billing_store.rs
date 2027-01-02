@@ -213,7 +213,7 @@ pub fn load_or_create_byok_key_file(key_path: &Path) -> Result<[u8; 32]> {
 }
 
 fn sqlite_main_db_path(conn: &Connection) -> Result<Option<PathBuf>> {
-    let mut stmt = conn.prepare("PRAGMA database_list").map_db()?;
+    let mut stmt = conn.prepare_cached("PRAGMA database_list").map_db()?;
     let rows = stmt
         .query_map([], |row| {
             Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?))
@@ -1267,9 +1267,13 @@ fn ensure_personal_workspace_tx(
 }
 
 fn get_workspace_tx(tx: &Connection, workspace_id: &str) -> Result<Option<BillingWorkspaceRecord>> {
-    let sql =
-        format!("SELECT {WORKSPACE_SELECT_COLS} FROM billing_workspaces WHERE workspace_id = ?1");
-    tx.query_row(&sql, params![workspace_id], workspace_from_row)
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let sql = SQL.get_or_init(|| {
+        format!("SELECT {WORKSPACE_SELECT_COLS} FROM billing_workspaces WHERE workspace_id = ?1")
+    });
+    tx.prepare_cached(sql)
+        .map_db()?
+        .query_row(params![workspace_id], workspace_from_row)
         .optional()
         .map_db()
 }
@@ -1381,7 +1385,7 @@ fn expire_stale_reservations_tx(
     now_ms: i64,
 ) -> Result<()> {
     let mut stmt = tx
-        .prepare(
+        .prepare_cached(
             "SELECT reservation_id, user_id, billing_source, reserved_allowance_ppm, created_at_ms
              FROM billing_usage_reservations
              WHERE workspace_id = ?1 AND state = 'reserved' AND expires_at_ms <= ?2",
@@ -2008,9 +2012,14 @@ fn attempt_credit_renewal_tx(
     now_ms: i64,
     skip_advance_on_insufficient: bool,
 ) -> Result<BillingRenewalOutcome> {
-    let sql = format!("SELECT {SUB_SELECT_COLS} FROM billing_subscriptions WHERE sub_id = ?1");
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let sql = SQL.get_or_init(|| {
+        format!("SELECT {SUB_SELECT_COLS} FROM billing_subscriptions WHERE sub_id = ?1")
+    });
     let mut sub = tx
-        .query_row(&sql, params![sub_id], subscription_from_row)
+        .prepare_cached(sql)
+        .map_db()?
+        .query_row(params![sub_id], subscription_from_row)
         .optional()
         .map_db()?
         .ok_or_else(|| TelegramError::NotFound(format!("subscription `{sub_id}` not found")))?;
@@ -3183,7 +3192,7 @@ impl ServerDatabase {
     pub fn billing_expire_all_stale_reservations(&self, now_ms: i64) -> Result<usize> {
         self.pool.with_transaction(|tx| {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT reservation_id, workspace_id, user_id, billing_source,
                             reserved_allowance_ppm, created_at_ms
                      FROM billing_usage_reservations
@@ -3245,7 +3254,7 @@ impl ServerDatabase {
 
             // 1. Downgrade subscriptions marked `cancel_at_period_end = 1` once period ended.
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT sub_id, workspace_id, subscriber_user_id
                      FROM billing_subscriptions
                      WHERE status IN ('active', 'grace_retry')
@@ -3281,7 +3290,7 @@ impl ServerDatabase {
 
             // 2. Process due credit-funded renewals (`pay_with_credit`, active or grace_retry).
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT sub_id
                      FROM billing_subscriptions
                      WHERE payment_rail = 'credit'
@@ -3313,7 +3322,7 @@ impl ServerDatabase {
 
             // 3. Expire non-auto-renewing one-time rail subscriptions past period end.
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT sub_id, workspace_id, subscriber_user_id
                      FROM billing_subscriptions
                      WHERE payment_rail IN ('alipay', 'wechat', 'redeem')

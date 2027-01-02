@@ -259,12 +259,19 @@ async fn actions_get(
                 format!("/actions/artifacts/{encoded_id}/zip")
             };
             let url = repo_url(base, &owner, &repo, &suffix);
-            // Use a non-redirecting client so GitHub's 302 Location header is returned directly
-            // without downloading potentially huge binary archives into memory.
-            let no_redirect = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| MarketplaceDriverError::Http(redact_secrets(&e.to_string())))?;
+            // Use a pooled non-redirecting client so GitHub's 302 Location header is returned
+            // directly without downloading potentially huge binary archives into memory.
+            static NO_REDIRECT_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+                std::sync::OnceLock::new();
+            let no_redirect = NO_REDIRECT_CLIENT
+                .get_or_init(|| {
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .map_err(|e| redact_secrets(&e.to_string()))
+                })
+                .as_ref()
+                .map_err(|e| MarketplaceDriverError::Http(e.clone()))?;
             let resp = github_api_request(no_redirect.get(&url), tok)
                 .send()
                 .await

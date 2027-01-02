@@ -7795,16 +7795,6 @@ impl Drop for FencedFloorReleaseGuard {
     }
 }
 
-#[allow(dead_code)]
-pub(crate) async fn maybe_trigger_bot_reply(
-    state: &Arc<AppState>,
-    chat_id: ChatId,
-    sender_id: UserId,
-    text: &str,
-) {
-    maybe_trigger_bot_reply_with_reply_to(state, chat_id, sender_id, text, None).await;
-}
-
 pub(crate) async fn maybe_trigger_bot_reply_with_reply_to(
     state: &Arc<AppState>,
     chat_id: ChatId,

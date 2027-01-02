@@ -43,7 +43,7 @@ impl ServerDatabase {
     pub fn load_acp_tasks(&self) -> Result<Vec<(String, Value)>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare("SELECT task_id, payload_json FROM acp_tasks ORDER BY updated_at_ms ASC")
+                .prepare_cached("SELECT task_id, payload_json FROM acp_tasks ORDER BY updated_at_ms ASC")
                 .map_db()?;
             let rows = stmt
                 .query_map([], |r| {
@@ -59,7 +59,7 @@ impl ServerDatabase {
     pub fn load_acp_tasks_for_user(&self, owner_user_id: u64) -> Result<Vec<(String, Value)>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare("SELECT task_id, payload_json FROM acp_tasks WHERE owner_user_id = ?1 ORDER BY updated_at_ms ASC")
+                .prepare_cached("SELECT task_id, payload_json FROM acp_tasks WHERE owner_user_id = ?1 ORDER BY updated_at_ms ASC")
                 .map_db()?;
             let rows = stmt.query_map(params![owner_user_id as i64], |r| {
                     let id: String = r.get(0)?;
@@ -101,7 +101,7 @@ impl ServerDatabase {
 
     pub fn load_approval_gates(&self) -> Result<Vec<(String, Value)>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare("SELECT gate_id, payload_json FROM acp_approval_gates ORDER BY updated_at_ms ASC").map_db()?;
+            let mut stmt = conn.prepare_cached("SELECT gate_id, payload_json FROM acp_approval_gates ORDER BY updated_at_ms ASC").map_db()?;
             let rows = stmt.query_map([], |r| {
                 let id: String = r.get(0)?;
                 let raw: String = r.get(1)?;
@@ -186,7 +186,7 @@ impl ServerDatabase {
 
     pub fn load_mcp_servers(&self) -> Result<Vec<(String, String, String, String, Value)>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare("SELECT server_id, name, endpoint, status, tools_json FROM mcp_servers_db ORDER BY updated_at_ms ASC").map_db()?;
+            let mut stmt = conn.prepare_cached("SELECT server_id, name, endpoint, status, tools_json FROM mcp_servers_db ORDER BY updated_at_ms ASC").map_db()?;
             let rows = stmt.query_map([], |r| {
                 let tools_raw: String = r.get(4)?;
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, serde_json::from_str(&tools_raw).unwrap_or(Value::Array(vec![]))))
@@ -201,7 +201,7 @@ impl ServerDatabase {
     ) -> Result<Vec<(String, String, String, String, Value)>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare("SELECT server_id, name, endpoint, status, tools_json FROM mcp_servers_db WHERE owner_user_id = ?1 ORDER BY updated_at_ms ASC")
+                .prepare_cached("SELECT server_id, name, endpoint, status, tools_json FROM mcp_servers_db WHERE owner_user_id = ?1 ORDER BY updated_at_ms ASC")
                 .map_db()?;
             let rows = stmt.query_map(params![owner_user_id as i64], |r| {
                     let tools_raw: String = r.get(4)?;

@@ -2661,13 +2661,7 @@ impl AppShell {
     }
 
 
-    /// Opens or navigates within the lazy `SettingsRouter` modal and dismisses conflicting popovers.
-    pub fn navigate_settings_to(&mut self, target: SettingsSectionType, cx: &mut Context<Self>) {
-        self.leave_browser_panel_if_active(cx);
-        self.leave_community_panel_if_active(cx);
-        self.clear_ime_and_blur_content_hub_for_transition(true, cx);
-        let was_outside = self.active_panel != ActiveWorkspacePanel::Settings;
-        self.active_panel = ActiveWorkspacePanel::Settings;
+    pub(crate) fn dismiss_compose_and_menus_for_panel_switch(&mut self, cx: &mut Context<Self>) {
         self.sidebar.update(cx, |sb, sb_cx| {
             sb.cancel_compose_mode();
             sb.is_account_popover_open = false;
@@ -2685,6 +2679,16 @@ impl AppShell {
             st.ttl_submenu_open = false;
             st_cx.notify();
         });
+    }
+
+    /// Opens or navigates within the lazy `SettingsRouter` modal and dismisses conflicting popovers.
+    pub fn navigate_settings_to(&mut self, target: SettingsSectionType, cx: &mut Context<Self>) {
+        self.leave_browser_panel_if_active(cx);
+        self.leave_community_panel_if_active(cx);
+        self.clear_ime_and_blur_content_hub_for_transition(true, cx);
+        let was_outside = self.active_panel != ActiveWorkspacePanel::Settings;
+        self.active_panel = ActiveWorkspacePanel::Settings;
+        self.dismiss_compose_and_menus_for_panel_switch(cx);
 
         self.settings_router
             .update(cx, |r, rcx| r.navigate_to(target, was_outside, rcx));

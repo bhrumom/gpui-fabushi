@@ -1270,38 +1270,6 @@ pub(crate) fn render_openbot_dialog_avatar_with_badge_interactive(
 
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_dialog_row_item_with_width<V: 'static>(
-    item: &DialogItemModel,
-    index: usize,
-    is_selected: bool,
-    sidebar_width_px: f32,
-    meta: &SidebarDialogMeta,
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    cx: &mut Context<V>,
-    on_select: impl Fn(&mut V, &mut Context<V>) + 'static,
-    on_context: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
-    on_toggle_topics: impl Fn(&mut V, &mut Context<V>) + 'static,
-    on_open_miniapp: impl Fn(&mut V, String, &mut Context<V>) + 'static,
-) -> AnyElement {
-    render_dialog_row_item_with_drop(
-        item,
-        index,
-        is_selected,
-        sidebar_width_px,
-        meta,
-        palette,
-        lang_id,
-        cx,
-        on_select,
-        on_context,
-        on_toggle_topics,
-        on_open_miniapp,
-        |_, _, _| {},
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn render_dialog_row_item_with_drop<V: 'static>(
     item: &DialogItemModel,
     index: usize,

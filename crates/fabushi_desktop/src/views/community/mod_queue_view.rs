@@ -44,6 +44,15 @@ use super::state::{
 };
 use super::workspace::{run_on_community_tokio, CommunityWorkspace};
 
+#[inline]
+fn mod_card_shell(bg_hex: u32, border_hex: u32) -> Div {
+    div()
+        .rounded(px(12.0))
+        .bg(rgb(bg_hex))
+        .border_1()
+        .border_color(rgb(border_hex))
+}
+
 /// Maximum subscribed ATProto moderation labelers per user (`20`, aligned with `BSKY_LABELER_SUB_CAP`).
 pub const BSKY_MODERATION_LABELER_CAP: usize = BSKY_LABELER_SUB_CAP;
 /// Exact 4-label adult content filter set in Bluesky `ModerationScreen` (`BSKY-F29`).
@@ -3449,12 +3458,7 @@ fn render_bsky_user_moderation_tab(
         .gap(px(12.0))
         // 1. Adult Content & Exact 4 Content Filter Labels
         .child(
-            div()
-                .p(px(14.0))
-                .rounded(px(12.0))
-                .bg(rgb(bsky.bg_contrast_25))
-                .border_1()
-                .border_color(rgb(bsky.border_contrast_low))
+            mod_card_shell(bsky.bg_contrast_25, bsky.border_contrast_low).p(px(14.0))
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
@@ -3603,12 +3607,7 @@ fn render_bsky_user_moderation_tab(
         )
         // 2. Subscribed Labelers (20-cap)
         .child(
-            div()
-                .p(px(14.0))
-                .rounded(px(12.0))
-                .bg(rgb(bsky.bg_contrast_25))
-                .border_1()
-                .border_color(rgb(bsky.border_contrast_low))
+            mod_card_shell(bsky.bg_contrast_25, bsky.border_contrast_low).p(px(14.0))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -3689,12 +3688,7 @@ fn render_bsky_user_moderation_tab(
         )
         // 3. Muted Words & Tags CRUD
         .child(
-            div()
-                .p(px(14.0))
-                .rounded(px(12.0))
-                .bg(rgb(bsky.bg_contrast_25))
-                .border_1()
-                .border_color(rgb(bsky.border_contrast_low))
+            mod_card_shell(bsky.bg_contrast_25, bsky.border_contrast_low).p(px(14.0))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -3853,12 +3847,7 @@ fn render_bsky_user_moderation_tab(
         )
         // 4. Muted Accounts, Blocked Accounts & Moderation Lists summary cards
         .child(
-            div()
-                .p(px(14.0))
-                .rounded(px(12.0))
-                .bg(rgb(bsky.bg_contrast_25))
-                .border_1()
-                .border_color(rgb(bsky.border_contrast_low))
+            mod_card_shell(bsky.bg_contrast_25, bsky.border_contrast_low).p(px(14.0))
                 .flex()
                 .flex_wrap()
                 .gap(px(8.0))
@@ -4184,12 +4173,7 @@ fn render_bsky_ozone_console_tab(
         .gap(px(12.0))
         // 1. 4-Tier Ozone Team RBAC Bar + 5 Queue Status Tabs
         .child(
-            div()
-                .p(px(13.0))
-                .rounded(px(12.0))
-                .bg(rgb(bsky.bg_contrast_25))
-                .border_1()
-                .border_color(rgb(bsky.border_contrast_low))
+            mod_card_shell(bsky.bg_contrast_25, bsky.border_contrast_low).p(px(13.0))
                 .flex()
                 .flex_col()
                 .gap(px(9.0))
@@ -4311,12 +4295,7 @@ fn render_bsky_ozone_console_tab(
         )
         // 2. Queue Subject List for Active Tab
         .child(
-            div()
-                .p(px(13.0))
-                .rounded(px(12.0))
-                .bg(rgb(bsky.bg_contrast_25))
-                .border_1()
-                .border_color(rgb(bsky.border_contrast_low))
+            mod_card_shell(bsky.bg_contrast_25, bsky.border_contrast_low).p(px(13.0))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -4411,12 +4390,7 @@ fn render_bsky_ozone_console_tab(
         )
         // 3. Emit Ozone Moderation Event Panel (all 7 events + label/comment IME inputs)
         .child(
-            div()
-                .p(px(13.0))
-                .rounded(px(12.0))
-                .bg(rgb(bsky.bg_contrast_25))
-                .border_1()
-                .border_color(rgb(bsky.border_contrast_low))
+            mod_card_shell(bsky.bg_contrast_25, bsky.border_contrast_low).p(px(13.0))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -4553,12 +4527,7 @@ fn render_bsky_ozone_console_tab(
         )
         // 4. Signed Human + AI-Bot AutoMod Audit Trail
         .child(
-            div()
-                .p(px(13.0))
-                .rounded(px(12.0))
-                .bg(rgb(bsky.bg_contrast_25))
-                .border_1()
-                .border_color(rgb(bsky.border_contrast_low))
+            mod_card_shell(bsky.bg_contrast_25, bsky.border_contrast_low).p(px(13.0))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))

@@ -212,7 +212,7 @@ impl AgenticStateBackend for ServerDatabase {
 
             match action.as_str() {
                 "list" => self.pool.with_reader(|conn| {
-                        let mut stmt = conn.prepare(
+                        let mut stmt = conn.prepare_cached(
                                 "SELECT name, provider, endpoint, masked_secret, connected, updated_at_ms, last_tested_at_ms FROM agentic_connections WHERE scope_key = ?1 ORDER BY name ASC",
                             ).map_db()?;
                         let mut rows = stmt.query(params![scope_key]).map_db()?;
@@ -338,7 +338,7 @@ impl AgenticStateBackend for ServerDatabase {
                             },
                         ).optional().map_db()?.unwrap_or_default();
 
-                    let mut stmt = conn.prepare(
+                    let mut stmt = conn.prepare_cached(
                             "SELECT action_type, payload_json FROM agentic_ui_action_log WHERE scope_key = ?1 ORDER BY created_at_ms DESC LIMIT 10",
                         ).map_db()?;
                     let mut rows = stmt.query(params![scope_key]).map_db()?;
@@ -454,7 +454,7 @@ impl AgenticStateBackend for ServerDatabase {
             match action.as_str() {
                 "list" => {
                     let mut jobs = self.pool.with_reader(|conn| {
-                        let mut stmt = conn.prepare(
+                        let mut stmt = conn.prepare_cached(
                             "SELECT id, name, schedule, timezone, target_chat_id, prompt, model, enabled, next_run_at, last_run_at, created_at, execution_mode, script_program, script_args_json, script_cwd, inline_script, interpreter, workflow_json FROM hermes_cron_jobs WHERE scope_key = ?1 ORDER BY created_at DESC",
                         ).map_db()?;
                         let mut rows = stmt.query(params![scope_key]).map_db()?;
@@ -847,7 +847,7 @@ impl AgenticStateBackend for ServerDatabase {
                             ));
                         }
                         let mut stmt = conn
-                            .prepare(
+                            .prepare_cached(
                                 "SELECT id, job_id, run_at, status, output_preview, error, duration_ms FROM hermes_cron_history WHERE job_id = ?1 AND scope_key = ?2 ORDER BY run_at DESC LIMIT ?3",
                             )
                             .map_db()?;
@@ -1063,7 +1063,7 @@ impl AgenticStateBackend for ServerDatabase {
             match action {
                 "kanban_list_boards" => self.pool.with_reader(|conn| {
                         let mut stmt = conn
-                            .prepare("SELECT id, name, description, columns_json, created_at, updated_at FROM hermes_kanban_boards WHERE scope_key = ?1 ORDER BY created_at DESC")
+                            .prepare_cached("SELECT id, name, description, columns_json, created_at, updated_at FROM hermes_kanban_boards WHERE scope_key = ?1 ORDER BY created_at DESC")
                             .map_db()?;
                         let mut rows = stmt.query(params![scope_key]).map_db()?;
                         let mut boards = Vec::new();
@@ -1180,7 +1180,7 @@ impl AgenticStateBackend for ServerDatabase {
                                 ).optional().map_db()?
                                 .ok_or_else(|| fabushi_core::error::TelegramError::NotFound(format!("Board '{board_id}' not found")))?;
                             let mut stmt = conn
-                                .prepare("SELECT id, board_id, column_name, title, description, priority, assignee, created_at, updated_at FROM hermes_kanban_cards WHERE board_id = ?1 AND scope_key = ?2 ORDER BY position ASC")
+                                .prepare_cached("SELECT id, board_id, column_name, title, description, priority, assignee, created_at, updated_at FROM hermes_kanban_cards WHERE board_id = ?1 AND scope_key = ?2 ORDER BY position ASC")
                                 .map_db()?;
                             let mut rows = stmt.query(params![board_id, scope_key]).map_db()?;
                             let mut cards = Vec::new();
@@ -1462,7 +1462,7 @@ impl AgenticStateBackend for ServerDatabase {
                     let board_id = args.get("board_id").and_then(|v| v.as_str());
                     self.pool.with_reader(|conn| {
                             let mut stmt = conn
-                                .prepare("SELECT id, board_id, column_name, title, description, priority, assignee FROM hermes_kanban_cards WHERE scope_key = ?1")
+                                .prepare_cached("SELECT id, board_id, column_name, title, description, priority, assignee FROM hermes_kanban_cards WHERE scope_key = ?1")
                                 .map_db()?;
                             let mut rows = stmt.query(params![scope_key]).map_db()?;
                             let mut cards = Vec::new();

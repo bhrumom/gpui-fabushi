@@ -975,35 +975,36 @@ mod tests {
         serde_json::from_slice(&bytes).expect("parse json response")
     }
 
+    async fn send_req(
+        app: &Router,
+        method: &str,
+        uri: impl AsRef<str>,
+        token: Option<&str>,
+        body: Option<Body>,
+    ) -> Response {
+        let mut req = Request::builder().method(method).uri(uri.as_ref());
+        if let Some(tok) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let body = match body {
+            Some(b) => {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                b
+            }
+            None => Body::empty(),
+        };
+        app.clone().oneshot(req.body(body).unwrap()).await.unwrap()
+    }
+
     #[tokio::test]
     async fn shop_routes_require_auth_bearer() {
         let state = test_state();
         let app = router().with_state(state);
 
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/shop/goods")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "GET", "/api/v1/fabushi/shop/goods", None, None).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/shop/goods")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"title":"Sticker","price_cents":100}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "POST", "/api/v1/fabushi/shop/goods", None, Some(Body::from(r#"{"title":"Sticker","price_cents":100}"#))).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
@@ -1032,19 +1033,7 @@ mod tests {
             visibility: fabushi_proto::ContentVisibility::Public,
         })
         .unwrap();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/shop/goods")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(create_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "POST", "/api/v1/fabushi/shop/goods", Some(&alice_token), Some(Body::from(create_body))).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         let created: ShopGoodsMutationResponse = read_json(resp).await;
         assert_eq!(created.goods.owner_user_id, 8101);
@@ -1061,100 +1050,32 @@ mod tests {
         let gid = created.goods.id.clone();
 
         // 2. GET single + GET list with search/category filter.
-        let get_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri(format!("/api/v1/fabushi/shop/goods/{gid}"))
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let get_resp = send_req(&app, "GET", format!("/api/v1/fabushi/shop/goods/{gid}"), Some(&bob_token), None).await;
         assert_eq!(get_resp.status(), StatusCode::OK);
         let fetched: ShopGoodsMutationResponse = read_json(get_resp).await;
         assert_eq!(fetched.goods.id, gid);
 
-        let list_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/shop/goods?status=on_sale&category=lifestyle&q=tea")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let list_resp = send_req(&app, "GET", "/api/v1/fabushi/shop/goods?status=on_sale&category=lifestyle&q=tea", Some(&bob_token), None).await;
         assert_eq!(list_resp.status(), StatusCode::OK);
         let listed: ShopGoodsListResponse = read_json(list_resp).await;
         assert_eq!(listed.total, 1);
         assert_eq!(listed.goods[0].id, gid);
 
         // 3. Bob CANNOT update or delete Alice's goods (403 Forbidden).
-        let bob_upd = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/v1/fabushi/shop/goods/{gid}"))
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"price_cents":1}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_upd = send_req(&app, "PUT", format!("/api/v1/fabushi/shop/goods/{gid}"), Some(&bob_token), Some(Body::from(r#"{"price_cents":1}"#))).await;
         assert_eq!(bob_upd.status(), StatusCode::FORBIDDEN);
 
-        let bob_del = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/api/v1/fabushi/shop/goods/{gid}"))
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_del = send_req(&app, "DELETE", format!("/api/v1/fabushi/shop/goods/{gid}"), Some(&bob_token), None).await;
         assert_eq!(bob_del.status(), StatusCode::FORBIDDEN);
 
         // 4. Alice updates and soft-deletes her own goods.
-        let alice_upd = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri(format!("/api/v1/fabushi/shop/goods/{gid}"))
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"price_cents":9900,"status":"off_shelf"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let alice_upd = send_req(&app, "PUT", format!("/api/v1/fabushi/shop/goods/{gid}"), Some(&alice_token), Some(Body::from(r#"{"price_cents":9900,"status":"off_shelf"}"#))).await;
         assert_eq!(alice_upd.status(), StatusCode::OK);
         let updated: ShopGoodsMutationResponse = read_json(alice_upd).await;
         assert_eq!(updated.goods.price_cents, 9900);
         assert_eq!(updated.goods.status, FabushiShopGoodsStatus::OffShelf);
 
-        let alice_del = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/api/v1/fabushi/shop/goods/{gid}"))
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let alice_del = send_req(&app, "DELETE", format!("/api/v1/fabushi/shop/goods/{gid}"), Some(&alice_token), None).await;
         assert_eq!(alice_del.status(), StatusCode::OK);
         let deleted: DeleteShopGoodsResponse = read_json(alice_del).await;
         assert!(deleted.deleted);
@@ -1169,19 +1090,7 @@ mod tests {
             r#"{"title":"JS scheme","price_cents":100,"images":["javascript:alert(1)"]}"#,
             r#"{"title":"Too many images","price_cents":100,"images":["https://a.example/1.png","https://a.example/2.png","https://a.example/3.png","https://a.example/4.png","https://a.example/5.png","https://a.example/6.png","https://a.example/7.png","https://a.example/8.png","https://a.example/9.png","https://a.example/10.png"]}"#,
         ] {
-            let bad_resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/v1/fabushi/shop/goods")
-                        .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(bad_json))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let bad_resp = send_req(&app, "POST", "/api/v1/fabushi/shop/goods", Some(&alice_token), Some(Body::from(bad_json))).await;
             assert_eq!(
                 bad_resp.status(),
                 StatusCode::BAD_REQUEST,
@@ -1251,19 +1160,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/shop/goods")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(hijack_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "POST", "/api/v1/fabushi/shop/goods", Some(&bob_token), Some(Body::from(hijack_body))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // Bob cannot attach Alice's private media file.
@@ -1274,19 +1171,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/shop/goods")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(launder_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "POST", "/api/v1/fabushi/shop/goods", Some(&bob_token), Some(Body::from(launder_body))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // Alice succeeds creating goods as her owned bot with her own media file.
@@ -1300,18 +1185,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/shop/goods")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(ok_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "POST", "/api/v1/fabushi/shop/goods", Some(&alice_token), Some(Body::from(ok_body))).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         let created: ShopGoodsMutationResponse = read_json(resp).await;
         assert_eq!(

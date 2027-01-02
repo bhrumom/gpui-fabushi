@@ -602,6 +602,45 @@ fn toggle_chat_dialog_flag(
 }
 
 impl AppShell {
+    pub(crate) fn restore_local_draft_if_not_in_flight(
+        &self,
+        chat_id: u64,
+        active_topic_id: Option<i64>,
+    ) {
+        if self
+            .session_sync
+            .has_unmodified_in_flight_send_draft(chat_id)
+        {
+            return;
+        }
+        let cur_text = self
+            .session_sync
+            .last_draft_text_by_chat
+            .get(&chat_id)
+            .cloned()
+            .unwrap_or_default();
+        let dto = (!cur_text.trim().is_empty()).then(|| DraftDto {
+            chat_id: chat_id as i64,
+            text: cur_text,
+            entities: Vec::new(),
+            reply_to_msg_id: None,
+            topic_id: active_topic_id,
+            date_ms: chrono::Utc::now().timestamp_millis(),
+        });
+        self.client
+            .local_store
+            .set_draft(ChatId(chat_id as i64), dto);
+    }
+
+    pub(crate) fn resolve_poll_id(&self, mid: u64, cx: &gpui::App) -> u64 {
+        self.stage
+            .read(cx)
+            .message_meta
+            .get(&mid)
+            .and_then(|m| m.poll_id)
+            .unwrap_or(mid)
+    }
+
     /// Computes the active palette and propagates theme and locale to all mounted views and overlays.
     pub fn sync_theme_and_locale_to_views(&mut self, cx: &mut Context<Self>) {
         let lang = self.active_lang_id();
@@ -812,30 +851,8 @@ impl AppShell {
                                 .client
                                 .local_store
                                 .set_draft(ChatId(chat_id as i64), None);
-                        } else if fence.is_valid(shell)
-                            && !shell.is_e2ee_chat(chat_id)
-                            && !shell
-                                .session_sync
-                                .has_unmodified_in_flight_send_draft(chat_id)
-                        {
-                            let cur_text = shell
-                                .session_sync
-                                .last_draft_text_by_chat
-                                .get(&chat_id)
-                                .cloned()
-                                .unwrap_or_default();
-                            let dto = (!cur_text.trim().is_empty()).then(|| DraftDto {
-                                chat_id: chat_id as i64,
-                                text: cur_text,
-                                entities: Vec::new(),
-                                reply_to_msg_id: None,
-                                topic_id: active_topic_id,
-                                date_ms: chrono::Utc::now().timestamp_millis(),
-                            });
-                            shell
-                                .client
-                                .local_store
-                                .set_draft(ChatId(chat_id as i64), dto);
+                        } else if fence.is_valid(shell) && !shell.is_e2ee_chat(chat_id) {
+                            shell.restore_local_draft_if_not_in_flight(chat_id, active_topic_id);
                         }
                     });
                 }
@@ -949,28 +966,8 @@ impl AppShell {
                             .session_sync
                             .last_saved_draft_by_chat
                             .insert(chat_id, text);
-                    } else if !shell
-                        .session_sync
-                        .has_unmodified_in_flight_send_draft(chat_id)
-                    {
-                        let cur_text = shell
-                            .session_sync
-                            .last_draft_text_by_chat
-                            .get(&chat_id)
-                            .cloned()
-                            .unwrap_or_default();
-                        let dto = (!cur_text.trim().is_empty()).then(|| DraftDto {
-                            chat_id: chat_id as i64,
-                            text: cur_text,
-                            entities: Vec::new(),
-                            reply_to_msg_id: None,
-                            topic_id: active_topic_id,
-                            date_ms: chrono::Utc::now().timestamp_millis(),
-                        });
-                        shell
-                            .client
-                            .local_store
-                            .set_draft(ChatId(chat_id as i64), dto);
+                    } else {
+                        shell.restore_local_draft_if_not_in_flight(chat_id, active_topic_id);
                     }
                 });
             }
@@ -2775,28 +2772,8 @@ impl AppShell {
                             shell.composer.update(cx, |c, _| c.set_text(dr.text));
                         }
                     }
-                } else if !shell
-                    .session_sync
-                    .has_unmodified_in_flight_send_draft(chat_id)
-                {
-                    let cur_text = shell
-                        .session_sync
-                        .last_draft_text_by_chat
-                        .get(&chat_id)
-                        .cloned()
-                        .unwrap_or_default();
-                    let dto = (!cur_text.trim().is_empty()).then(|| DraftDto {
-                        chat_id: chat_id as i64,
-                        text: cur_text,
-                        entities: Vec::new(),
-                        reply_to_msg_id: None,
-                        topic_id: active_topic_id,
-                        date_ms: chrono::Utc::now().timestamp_millis(),
-                    });
-                    shell
-                        .client
-                        .local_store
-                        .set_draft(ChatId(chat_id as i64), dto);
+                } else {
+                    shell.restore_local_draft_if_not_in_flight(chat_id, active_topic_id);
                 }
                 let my_uid = shell.session_sync.user_id.unwrap_or(0);
                 let my_name = shell
@@ -4022,13 +3999,7 @@ impl AppShell {
             );
         }
         if let Some((mid, opt)) = poll_vote {
-            let poll_id = self
-                .stage
-                .read(cx)
-                .message_meta
-                .get(&mid)
-                .and_then(|m| m.poll_id)
-                .unwrap_or(mid);
+            let poll_id = self.resolve_poll_id(mid, cx);
             self.stage.update(cx, |st, _| st.vote_poll(mid, opt));
             if let Some(fence) = self.capture_client_fence() {
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
@@ -4049,13 +4020,7 @@ impl AppShell {
             }
         }
         if let Some((mid, option_ids)) = poll_vote_multi {
-            let poll_id = self
-                .stage
-                .read(cx)
-                .message_meta
-                .get(&mid)
-                .and_then(|m| m.poll_id)
-                .unwrap_or(mid);
+            let poll_id = self.resolve_poll_id(mid, cx);
             if let Some(fence) = self.capture_client_fence() {
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
@@ -4070,13 +4035,7 @@ impl AppShell {
             }
         }
         if let Some(mid) = poll_retract {
-            let poll_id = self
-                .stage
-                .read(cx)
-                .message_meta
-                .get(&mid)
-                .and_then(|m| m.poll_id)
-                .unwrap_or(mid);
+            let poll_id = self.resolve_poll_id(mid, cx);
             if let Some(fence) = self.capture_client_fence() {
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {
@@ -4115,13 +4074,7 @@ impl AppShell {
             }
         }
         if let Some(mid) = poll_close {
-            let poll_id = self
-                .stage
-                .read(cx)
-                .message_meta
-                .get(&mid)
-                .and_then(|m| m.poll_id)
-                .unwrap_or(mid);
+            let poll_id = self.resolve_poll_id(mid, cx);
             if let Some(fence) = self.capture_client_fence() {
                 cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
                     if !fence.preflight_ui(&weak, app).await {

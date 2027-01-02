@@ -55,48 +55,12 @@ base64 = "0.22"
 chacha20poly1305 = { workspace = true }
 hkdf = { workspace = true }
 zeroize = { workspace = true }
-# Keep shared crate features aligned with the desktop graph.
-image = { workspace = true }
-zstd = { workspace = true }
-log = { version = "0.4", features = ["serde", "kv_serde", "kv_unstable_serde"] }
-indexmap = { version = "2", features = ["serde"] }
-smallvec = { version = "1", features = ["union"] }
-hashbrown = { version = "0.15", features = ["raw-entry"] }
-rustix = { version = "1", features = ["event", "net", "pipe", "process", "time"] }
-zerocopy = { version = "0.8", features = ["derive"] }
-bytemuck = { version = "1", features = ["derive"] }
-time = { version = "0.3", features = ["serde", "serde-well-known"] }
-deranged = { version = "0.5", features = ["serde"] }
-mime_guess = "2"
-either = "1"
-stable_deref_trait = { version = "1", features = ["std"] }
-regex-automata = { version = "0.4", features = ["perf"] }
-schemars = { version = "1", features = ["indexmap2"] }
-async-compression = { version = "0.4", features = ["deflate", "deflate64", "futures-io"] }
-futures-io = { version = "0.3", features = ["std"] }
-half = { version = "2", features = ["num-traits"] }
-rgb = { version = "0.8", features = ["argb", "bytemuck", "grb"] }
-prettyplease = { version = "0.2", features = ["verbatim"] }
-hashbrown_v16 = { package = "hashbrown", version = "0.16", features = ["raw-entry"] }
-hashbrown_v17 = { package = "hashbrown", version = "0.17", features = ["raw-entry"] }
-nix = { version = "0.31", features = ["uio"] }
-rand_08 = { package = "rand", version = "0.8", features = ["std", "std_rng"] }
-rand_09 = { package = "rand", version = "0.9" }
-rand_core_09 = { package = "rand_core", version = "0.9", features = ["std"] }
-rand_core_10 = { package = "rand_core", version = "0.10" }
-syn_v2 = { package = "syn", version = "2", features = ["fold"] }
-tungstenite_024 = { package = "tungstenite", version = "0.24", features = ["handshake"] }
 getrandom = { workspace = true }
 url = "2"
 reqwest = { workspace = true }
 async-trait = { workspace = true }
 crossbeam-queue = "0.3"
 tempfile = "3"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-core-graphics-types = "0.2"
-objc2-metal = { version = "0.3.2", features = ["std", "block2", "MTLDevice", "MTLCommandQueue", "MTLCommandBuffer", "MTLCommandEncoder", "MTLRenderCommandEncoder", "MTLRenderPipeline", "MTLLibrary", "MTLBuffer", "MTLTexture", "MTLPixelFormat", "MTLRenderPass", "MTLResource", "MTLAllocation", "MTLTypes"] }
-objc2-quartz-core = { version = "0.3.2", features = ["std", "objc2-core-foundation", "objc2-metal", "CAMetalLayer"] }
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }

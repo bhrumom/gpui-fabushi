@@ -1360,30 +1360,17 @@ pub struct FloatingComputerStreamState {
 }
 
 impl FloatingComputerStreamState {
-    /// Constructs a local single-window stream state (never whole-desktop mirror).
-    pub fn new_local_window(
-        pid: u32,
-        window_id: u64,
-        app_name: impl Into<String>,
-        window_title: impl Into<String>,
+    fn new_base(
+        stream_id: String,
+        node_id: String,
+        source: FloatingCuaSourceKind,
+        target: StreamTargetKind,
     ) -> Self {
-        let app_s = app_name.into();
-        let title_s = window_title.into();
         Self {
-            stream_id: format!("local-win-{pid}-{window_id}"),
-            node_id: "local:desktop".to_string(),
-            source: FloatingCuaSourceKind::LocalWindow {
-                pid,
-                window_id,
-                app_name: app_s.clone(),
-                window_title: title_s.clone(),
-            },
-            target: StreamTargetKind::Window {
-                pid,
-                window_id,
-                app_name: app_s,
-                title: title_s,
-            },
+            stream_id,
+            node_id,
+            source,
+            target,
             mode: WindowStreamMode::Watch,
             controller: TakeoverController::Agent,
             status: FloatingCuaConnectionStatus::Connecting,
@@ -1425,6 +1412,33 @@ impl FloatingComputerStreamState {
             last_error: None,
             fusion_ui: FloatingCuaFusionUiState::default(),
         }
+    }
+
+    /// Constructs a local single-window stream state (never whole-desktop mirror).
+    pub fn new_local_window(
+        pid: u32,
+        window_id: u64,
+        app_name: impl Into<String>,
+        window_title: impl Into<String>,
+    ) -> Self {
+        let app_s = app_name.into();
+        let title_s = window_title.into();
+        Self::new_base(
+            format!("local-win-{pid}-{window_id}"),
+            "local:desktop".to_string(),
+            FloatingCuaSourceKind::LocalWindow {
+                pid,
+                window_id,
+                app_name: app_s.clone(),
+                window_title: title_s.clone(),
+            },
+            StreamTargetKind::Window {
+                pid,
+                window_id,
+                app_name: app_s,
+                title: title_s,
+            },
+        )
     }
 
     /// Constructs a dedicated Trajectory Replay window (never stuck in `Connecting` live stream
@@ -1441,62 +1455,25 @@ impl FloatingComputerStreamState {
         } else {
             trajectory.node_id.clone()
         };
-        let mut st = Self {
+        let mut st = Self::new_base(
             stream_id,
             node_id,
-            source: FloatingCuaSourceKind::LocalWindow {
+            FloatingCuaSourceKind::LocalWindow {
                 pid: 0,
                 window_id: 0,
                 app_name: title_clean.clone(),
                 window_title: String::new(),
             },
-            target: StreamTargetKind::Window {
+            StreamTargetKind::Window {
                 pid: 0,
                 window_id: 0,
                 app_name: title_clean,
                 title: String::new(),
             },
-            mode: WindowStreamMode::Watch,
-            controller: TakeoverController::Agent,
-            status: FloatingCuaConnectionStatus::Closed("trajectory_replay".to_string()),
-            media_ticket: None,
-            guestd_endpoint_loopback: None,
-            latest_frame: None,
-            frame_width: 0,
-            frame_height: 0,
-            target_logical_bounds: None,
-            frame_seq: 0,
-            fps_estimate: 0.0,
-            last_frame_ms: 0,
-            last_frame_age_ms: 0,
-            target_idle: false,
-            paused: false,
-            active_step_label: None,
-            agent_cursors: Vec::new(),
-            checkpoint_banner: None,
-            viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
-            human_lease_session_id: None,
-            timeline_open: true,
-            timeline_selected_step: None,
-            timeline_show_after: true,
-            timeline_frame_view: 0,
-            timeline_playing: false,
-            is_replay_only: true,
-            replay_cached_frame: None,
-            replay_cached_dims: (0, 0),
-            replay_cached_key: None,
-            trajectory: None,
-            ffmpeg_export_status: None,
-            quick_launcher_open: false,
-            pip_open: false,
-            pip_presentation: CuaPipPresentationMode::ExpandedPip,
-            pre_takeover_window_size: None,
-            pre_timeline_window_size: None,
-            active_mouse_button: None,
-            last_mouse_move_at: None,
-            last_error: None,
-            fusion_ui: FloatingCuaFusionUiState::default(),
-        };
+        );
+        st.status = FloatingCuaConnectionStatus::Closed("trajectory_replay".to_string());
+        st.timeline_open = true;
+        st.is_replay_only = true;
         st.set_trajectory(trajectory);
         st
     }
@@ -1508,55 +1485,15 @@ impl FloatingComputerStreamState {
             Some(d) => format!("local-desktop-{d}"),
             None => "local-desktop-primary".to_string(),
         };
-        Self {
-            stream_id: sid,
-            node_id: "local:desktop".to_string(),
-            source: FloatingCuaSourceKind::LocalDesktop {
+        Self::new_base(
+            sid,
+            "local:desktop".to_string(),
+            FloatingCuaSourceKind::LocalDesktop {
                 display_id,
                 display_label: lbl,
             },
-            target: StreamTargetKind::Desktop { display_id },
-            mode: WindowStreamMode::Watch,
-            controller: TakeoverController::Agent,
-            status: FloatingCuaConnectionStatus::Connecting,
-            media_ticket: None,
-            guestd_endpoint_loopback: None,
-            latest_frame: None,
-            frame_width: 0,
-            frame_height: 0,
-            target_logical_bounds: None,
-            frame_seq: 0,
-            fps_estimate: 0.0,
-            last_frame_ms: 0,
-            last_frame_age_ms: 0,
-            target_idle: false,
-            paused: false,
-            active_step_label: None,
-            agent_cursors: Vec::new(),
-            checkpoint_banner: None,
-            viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
-            human_lease_session_id: None,
-            timeline_open: false,
-            timeline_selected_step: None,
-            timeline_show_after: true,
-            timeline_frame_view: 0,
-            timeline_playing: false,
-            is_replay_only: false,
-            replay_cached_frame: None,
-            replay_cached_dims: (0, 0),
-            replay_cached_key: None,
-            trajectory: None,
-            ffmpeg_export_status: None,
-            quick_launcher_open: false,
-            pip_open: false,
-            pip_presentation: CuaPipPresentationMode::ExpandedPip,
-            pre_takeover_window_size: None,
-            pre_timeline_window_size: None,
-            active_mouse_button: None,
-            last_mouse_move_at: None,
-            last_error: None,
-            fusion_ui: FloatingCuaFusionUiState::default(),
-        }
+            StreamTargetKind::Desktop { display_id },
+        )
     }
 
     /// Constructs a sandbox (Lume VM or Docker Sandbox) live floating stream state from an attachment DTO.
@@ -1588,60 +1525,19 @@ impl FloatingComputerStreamState {
             .map(|t| t.session_id.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("sandbox-{}", attachment.sandbox_id));
-        Self {
-            stream_id,
-            node_id: attachment.sandbox_id.clone(),
-            source,
-            target,
-            mode: WindowStreamMode::Watch,
-            controller: TakeoverController::Agent,
-            status: if attachment.is_loopback_endpoint() {
-                FloatingCuaConnectionStatus::Connecting
-            } else {
-                FloatingCuaConnectionStatus::Unavailable(
-                    "Refused non-loopback guestd endpoint".to_string(),
-                )
-            },
-            media_ticket: attachment.media_ticket,
-            guestd_endpoint_loopback: Some(attachment.guestd_endpoint_loopback),
-            latest_frame: None,
-            frame_width: 0,
-            frame_height: 0,
-            target_logical_bounds: None,
-            frame_seq: 0,
-            fps_estimate: 0.0,
-            last_frame_ms: 0,
-            last_frame_age_ms: 0,
-            target_idle: false,
-            paused: false,
-            active_step_label: None,
-            agent_cursors: Vec::new(),
-            checkpoint_banner: None,
-            viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
-            human_lease_session_id: None,
-            timeline_open: false,
-            timeline_selected_step: None,
-            timeline_show_after: true,
-            timeline_frame_view: 0,
-            timeline_playing: false,
-            is_replay_only: false,
-            replay_cached_frame: None,
-            replay_cached_dims: (0, 0),
-            replay_cached_key: None,
-            trajectory: None,
-            ffmpeg_export_status: None,
-            quick_launcher_open: false,
-            pip_open: false,
-            pip_presentation: CuaPipPresentationMode::ExpandedPip,
-            pre_takeover_window_size: None,
-            pre_timeline_window_size: None,
-            active_mouse_button: None,
-            last_mouse_move_at: None,
-            last_error: None,
-            fusion_ui: FloatingCuaFusionUiState::default(),
-        }
+        let status = if attachment.is_loopback_endpoint() {
+            FloatingCuaConnectionStatus::Connecting
+        } else {
+            FloatingCuaConnectionStatus::Unavailable(
+                "Refused non-loopback guestd endpoint".to_string(),
+            )
+        };
+        let mut st = Self::new_base(stream_id, attachment.sandbox_id.clone(), source, target);
+        st.status = status;
+        st.media_ticket = attachment.media_ticket;
+        st.guestd_endpoint_loopback = Some(attachment.guestd_endpoint_loopback);
+        st
     }
-
 
     /// Constructs a floating stream state while matching this machine's local device/host ID.
     pub fn from_stream_event_with_local_device(
@@ -1669,52 +1565,10 @@ impl FloatingComputerStreamState {
         } else {
             format!("cua-stream-{}", ev.node_id)
         };
-        let mut state = Self {
-            stream_id,
-            node_id: ev.node_id.clone(),
-            source,
-            target: ev.target.clone(),
-            mode,
-            controller: TakeoverController::Agent,
-            status: FloatingCuaConnectionStatus::Connecting,
-            media_ticket: ticket,
-            guestd_endpoint_loopback: None,
-            latest_frame: None,
-            frame_width: 0,
-            frame_height: 0,
-            target_logical_bounds: None,
-            frame_seq: 0,
-            fps_estimate: 0.0,
-            last_frame_ms: ev.timestamp_ms,
-            last_frame_age_ms: 0,
-            target_idle: false,
-            paused: false,
-            active_step_label: None,
-            agent_cursors: Vec::new(),
-            checkpoint_banner: None,
-            viewport_bounds: Arc::new(std::sync::Mutex::new(None)),
-            human_lease_session_id: None,
-            timeline_open: false,
-            timeline_selected_step: None,
-            timeline_show_after: true,
-            timeline_frame_view: 0,
-            timeline_playing: false,
-            is_replay_only: false,
-            replay_cached_frame: None,
-            replay_cached_dims: (0, 0),
-            replay_cached_key: None,
-            trajectory: None,
-            ffmpeg_export_status: None,
-            quick_launcher_open: false,
-            pip_open: false,
-            pip_presentation: CuaPipPresentationMode::ExpandedPip,
-            pre_takeover_window_size: None,
-            pre_timeline_window_size: None,
-            active_mouse_button: None,
-            last_mouse_move_at: None,
-            last_error: None,
-            fusion_ui: FloatingCuaFusionUiState::default(),
-        };
+        let mut state = Self::new_base(stream_id, ev.node_id.clone(), source, ev.target.clone());
+        state.mode = mode;
+        state.media_ticket = ticket;
+        state.last_frame_ms = ev.timestamp_ms;
         state.apply_event_in_place_with_local_device(ev, local_device_id, current_host_node_id);
         state
     }

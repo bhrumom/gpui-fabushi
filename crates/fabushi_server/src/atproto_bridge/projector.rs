@@ -2012,8 +2012,49 @@ pub async fn sync_mod_action_to_ozone(
 // Non-Breaking JSON Enrichment Helpers (Zero Struct Changes to Proto DTOs)
 // ============================================================================
 
-/// Injects `"did"` and `"atproto_handle"` into a serialized `CommunityActorDto` JSON object.
-pub fn enrich_actor_value(db: &ServerDatabase, val: &mut Value) {
+/// Request-scoped memoization cache to eliminate N+1 SQLite lookups when enriching
+/// feeds, search results, profiles, identity lists, and nested comment trees.
+#[derive(Default)]
+struct EnrichCache {
+    actors: std::collections::HashMap<String, Option<(String, String)>>,
+    records: std::collections::HashMap<(&'static str, String), Option<(String, String)>>,
+}
+
+impl EnrichCache {
+    fn actor_link(&mut self, db: &ServerDatabase, actor_id: &str) -> Option<(String, String)> {
+        if let Some(cached) = self.actors.get(actor_id) {
+            return cached.clone();
+        }
+        let fetched = db
+            .get_atproto_actor_link_by_actor_id(actor_id)
+            .ok()
+            .flatten()
+            .map(|l| (l.did, l.atproto_handle));
+        self.actors.insert(actor_id.to_owned(), fetched.clone());
+        fetched
+    }
+
+    fn record_link(
+        &mut self,
+        db: &ServerDatabase,
+        entity_kind: &'static str,
+        entity_id: &str,
+    ) -> Option<(String, String)> {
+        let key = (entity_kind, entity_id.to_owned());
+        if let Some(cached) = self.records.get(&key) {
+            return cached.clone();
+        }
+        let fetched = db
+            .get_atproto_record_link_by_entity(entity_kind, entity_id)
+            .ok()
+            .flatten()
+            .map(|l| (l.at_uri, l.cid));
+        self.records.insert(key, fetched.clone());
+        fetched
+    }
+}
+
+fn enrich_actor_value_cached(db: &ServerDatabase, cache: &mut EnrichCache, val: &mut Value) {
     let Some(obj) = val.as_object_mut() else {
         return;
     };
@@ -2024,14 +2065,13 @@ pub fn enrich_actor_value(db: &ServerDatabase, val: &mut Value) {
     else {
         return;
     };
-    if let Ok(Some(link)) = db.get_atproto_actor_link_by_actor_id(&actor_id) {
-        obj.insert("did".to_owned(), json!(link.did));
-        obj.insert("atproto_handle".to_owned(), json!(link.atproto_handle));
+    if let Some((did, handle)) = cache.actor_link(db, &actor_id) {
+        obj.insert("did".to_owned(), Value::String(did));
+        obj.insert("atproto_handle".to_owned(), Value::String(handle));
     }
 }
 
-/// Injects `"at_uri"`, `"uri"`, `"cid"`, and `"author_did"` into a serialized `CommunityPostDto`.
-pub fn enrich_post_value(db: &ServerDatabase, val: &mut Value) {
+fn enrich_post_value_cached(db: &ServerDatabase, cache: &mut EnrichCache, val: &mut Value) {
     let Some(obj) = val.as_object_mut() else {
         return;
     };
@@ -2039,27 +2079,26 @@ pub fn enrich_post_value(db: &ServerDatabase, val: &mut Value) {
         .get("post_id")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        && let Ok(Some(link)) = db.get_atproto_record_link_by_entity("post", &post_id)
+        && let Some((at_uri, cid)) = cache.record_link(db, "post", &post_id)
     {
-        obj.insert("at_uri".to_owned(), json!(link.at_uri));
-        obj.insert("uri".to_owned(), json!(link.at_uri));
-        obj.insert("cid".to_owned(), json!(link.cid));
+        obj.insert("at_uri".to_owned(), Value::String(at_uri.clone()));
+        obj.insert("uri".to_owned(), Value::String(at_uri));
+        obj.insert("cid".to_owned(), Value::String(cid));
     }
     if let Some(author_id) = obj
         .get("author_actor_id")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        && let Ok(Some(link)) = db.get_atproto_actor_link_by_actor_id(&author_id)
+        && let Some((did, _)) = cache.actor_link(db, &author_id)
     {
-        obj.insert("author_did".to_owned(), json!(link.did));
+        obj.insert("author_did".to_owned(), Value::String(did));
     }
     if let Some(author_obj) = obj.get_mut("author") {
-        enrich_actor_value(db, author_obj);
+        enrich_actor_value_cached(db, cache, author_obj);
     }
 }
 
-/// Recursively injects `"at_uri"`, `"uri"`, `"cid"`, and `"author_did"` into `CommunityCommentDto`.
-pub fn enrich_comment_value(db: &ServerDatabase, val: &mut Value) {
+fn enrich_comment_value_cached(db: &ServerDatabase, cache: &mut EnrichCache, val: &mut Value) {
     let Some(obj) = val.as_object_mut() else {
         return;
     };
@@ -2067,49 +2106,68 @@ pub fn enrich_comment_value(db: &ServerDatabase, val: &mut Value) {
         .get("comment_id")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        && let Ok(Some(link)) = db.get_atproto_record_link_by_entity("comment", &comment_id)
+        && let Some((at_uri, cid)) = cache.record_link(db, "comment", &comment_id)
     {
-        obj.insert("at_uri".to_owned(), json!(link.at_uri));
-        obj.insert("uri".to_owned(), json!(link.at_uri));
-        obj.insert("cid".to_owned(), json!(link.cid));
+        obj.insert("at_uri".to_owned(), Value::String(at_uri.clone()));
+        obj.insert("uri".to_owned(), Value::String(at_uri));
+        obj.insert("cid".to_owned(), Value::String(cid));
     }
     if let Some(author_id) = obj
         .get("author_actor_id")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        && let Ok(Some(link)) = db.get_atproto_actor_link_by_actor_id(&author_id)
+        && let Some((did, _)) = cache.actor_link(db, &author_id)
     {
-        obj.insert("author_did".to_owned(), json!(link.did));
+        obj.insert("author_did".to_owned(), Value::String(did));
     }
     if let Some(children) = obj.get_mut("children").and_then(Value::as_array_mut) {
         for child in children {
-            enrich_comment_value(db, child);
+            enrich_comment_value_cached(db, cache, child);
         }
     }
+}
+
+/// Injects `"did"` and `"atproto_handle"` into a serialized `CommunityActorDto` JSON object.
+pub fn enrich_actor_value(db: &ServerDatabase, val: &mut Value) {
+    let mut cache = EnrichCache::default();
+    enrich_actor_value_cached(db, &mut cache, val);
+}
+
+/// Injects `"at_uri"`, `"uri"`, `"cid"`, and `"author_did"` into a serialized `CommunityPostDto`.
+pub fn enrich_post_value(db: &ServerDatabase, val: &mut Value) {
+    let mut cache = EnrichCache::default();
+    enrich_post_value_cached(db, &mut cache, val);
+}
+
+/// Recursively injects `"at_uri"`, `"uri"`, `"cid"`, and `"author_did"` into `CommunityCommentDto`.
+pub fn enrich_comment_value(db: &ServerDatabase, val: &mut Value) {
+    let mut cache = EnrichCache::default();
+    enrich_comment_value_cached(db, &mut cache, val);
 }
 
 pub fn enrich_identities_response_value(db: &ServerDatabase, val: &mut Value) {
     let Some(obj) = val.as_object_mut() else {
         return;
     };
+    let mut cache = EnrichCache::default();
     if let Some(human) = obj.get_mut("human_actor") {
-        enrich_actor_value(db, human);
+        enrich_actor_value_cached(db, &mut cache, human);
         if let Some(did) = human
             .get("did")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
         {
-            obj.insert("did".to_owned(), json!(did));
+            obj.insert("did".to_owned(), Value::String(did));
         }
     }
     if let Some(bots) = obj.get_mut("bot_actors").and_then(Value::as_array_mut) {
         for b in bots {
-            enrich_actor_value(db, b);
+            enrich_actor_value_cached(db, &mut cache, b);
         }
     }
     if let Some(all) = obj.get_mut("all_actors").and_then(Value::as_array_mut) {
         for a in all {
-            enrich_actor_value(db, a);
+            enrich_actor_value_cached(db, &mut cache, a);
         }
     }
     if !obj.contains_key("did")
@@ -2117,9 +2175,9 @@ pub fn enrich_identities_response_value(db: &ServerDatabase, val: &mut Value) {
             .get("active_actor_id")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
-        && let Ok(Some(link)) = db.get_atproto_actor_link_by_actor_id(&active_id)
+        && let Some((did, _)) = cache.actor_link(db, &active_id)
     {
-        obj.insert("did".to_owned(), json!(link.did));
+        obj.insert("did".to_owned(), Value::String(did));
     }
 }
 
@@ -2127,10 +2185,11 @@ pub fn enrich_actor_profile_response_value(db: &ServerDatabase, val: &mut Value)
     let Some(obj) = val.as_object_mut() else {
         return;
     };
+    let mut cache = EnrichCache::default();
     let mut top_did: Option<String> = None;
     let mut top_handle: Option<String> = None;
     if let Some(actor) = obj.get_mut("actor") {
-        enrich_actor_value(db, actor);
+        enrich_actor_value_cached(db, &mut cache, actor);
         top_did = actor
             .get("did")
             .and_then(Value::as_str)
@@ -2141,19 +2200,19 @@ pub fn enrich_actor_profile_response_value(db: &ServerDatabase, val: &mut Value)
             .map(ToOwned::to_owned);
     }
     if let Some(did) = top_did {
-        obj.insert("did".to_owned(), json!(did));
+        obj.insert("did".to_owned(), Value::String(did));
     }
     if let Some(handle) = top_handle {
-        obj.insert("atproto_handle".to_owned(), json!(handle));
+        obj.insert("atproto_handle".to_owned(), Value::String(handle));
     }
     if let Some(posts) = obj.get_mut("recent_posts").and_then(Value::as_array_mut) {
         for p in posts {
-            enrich_post_value(db, p);
+            enrich_post_value_cached(db, &mut cache, p);
         }
     }
     if let Some(comments) = obj.get_mut("recent_comments").and_then(Value::as_array_mut) {
         for c in comments {
-            enrich_comment_value(db, c);
+            enrich_comment_value_cached(db, &mut cache, c);
         }
     }
 }
@@ -2162,11 +2221,12 @@ pub fn enrich_create_post_response_value(db: &ServerDatabase, val: &mut Value) {
     let Some(obj) = val.as_object_mut() else {
         return;
     };
+    let mut cache = EnrichCache::default();
     let mut top_pid: Option<String> = None;
     let mut top_uri: Option<String> = None;
     let mut top_cid: Option<String> = None;
     if let Some(post) = obj.get_mut("post") {
-        enrich_post_value(db, post);
+        enrich_post_value_cached(db, &mut cache, post);
         top_pid = post
             .get("post_id")
             .and_then(Value::as_str)
@@ -2181,18 +2241,18 @@ pub fn enrich_create_post_response_value(db: &ServerDatabase, val: &mut Value) {
             .map(ToOwned::to_owned);
     }
     if let Some(pid) = top_pid {
-        obj.insert("post_id".to_owned(), json!(pid));
+        obj.insert("post_id".to_owned(), Value::String(pid));
     }
     if let Some(uri) = top_uri {
-        obj.insert("at_uri".to_owned(), json!(uri));
-        obj.insert("uri".to_owned(), json!(uri));
+        obj.insert("at_uri".to_owned(), Value::String(uri.clone()));
+        obj.insert("uri".to_owned(), Value::String(uri));
     }
     if let Some(cid) = top_cid {
-        obj.insert("cid".to_owned(), json!(cid));
+        obj.insert("cid".to_owned(), Value::String(cid));
     }
     if let Some(tps) = obj.get_mut("thread_posts").and_then(Value::as_array_mut) {
         for tp in tps {
-            enrich_post_value(db, tp);
+            enrich_post_value_cached(db, &mut cache, tp);
         }
     }
 }
@@ -2201,10 +2261,11 @@ pub fn enrich_create_comment_response_value(db: &ServerDatabase, val: &mut Value
     let Some(obj) = val.as_object_mut() else {
         return;
     };
+    let mut cache = EnrichCache::default();
     let mut top_uri: Option<String> = None;
     let mut top_cid: Option<String> = None;
     if let Some(cmt) = obj.get_mut("comment") {
-        enrich_comment_value(db, cmt);
+        enrich_comment_value_cached(db, &mut cache, cmt);
         top_uri = cmt
             .get("at_uri")
             .and_then(Value::as_str)
@@ -2215,11 +2276,11 @@ pub fn enrich_create_comment_response_value(db: &ServerDatabase, val: &mut Value
             .map(ToOwned::to_owned);
     }
     if let Some(uri) = top_uri {
-        obj.insert("at_uri".to_owned(), json!(uri));
-        obj.insert("uri".to_owned(), json!(uri));
+        obj.insert("at_uri".to_owned(), Value::String(uri.clone()));
+        obj.insert("uri".to_owned(), Value::String(uri));
     }
     if let Some(cid) = top_cid {
-        obj.insert("cid".to_owned(), json!(cid));
+        obj.insert("cid".to_owned(), Value::String(cid));
     }
 }
 
@@ -2227,22 +2288,23 @@ pub fn enrich_post_detail_value(db: &ServerDatabase, val: &mut Value) {
     let Some(obj) = val.as_object_mut() else {
         return;
     };
+    let mut cache = EnrichCache::default();
     if let Some(post) = obj.get_mut("post") {
-        enrich_post_value(db, post);
+        enrich_post_value_cached(db, &mut cache, post);
     }
     if let Some(tc) = obj.get_mut("thread_chain").and_then(Value::as_array_mut) {
         for p in tc {
-            enrich_post_value(db, p);
+            enrich_post_value_cached(db, &mut cache, p);
         }
     }
     if let Some(qc) = obj.get_mut("quote_chain").and_then(Value::as_array_mut) {
         for p in qc {
-            enrich_post_value(db, p);
+            enrich_post_value_cached(db, &mut cache, p);
         }
     }
     if let Some(cmts) = obj.get_mut("comments").and_then(Value::as_array_mut) {
         for c in cmts {
-            enrich_comment_value(db, c);
+            enrich_comment_value_cached(db, &mut cache, c);
         }
     }
 }
@@ -2251,9 +2313,10 @@ pub fn enrich_feed_response_value(db: &ServerDatabase, val: &mut Value) {
     let Some(items) = val.get_mut("items").and_then(Value::as_array_mut) else {
         return;
     };
+    let mut cache = EnrichCache::default();
     for item in items {
         if let Some(post) = item.get_mut("post") {
-            enrich_post_value(db, post);
+            enrich_post_value_cached(db, &mut cache, post);
         }
     }
 }
@@ -2262,14 +2325,15 @@ pub fn enrich_search_response_value(db: &ServerDatabase, val: &mut Value) {
     let Some(obj) = val.as_object_mut() else {
         return;
     };
+    let mut cache = EnrichCache::default();
     if let Some(posts) = obj.get_mut("posts").and_then(Value::as_array_mut) {
         for p in posts {
-            enrich_post_value(db, p);
+            enrich_post_value_cached(db, &mut cache, p);
         }
     }
     if let Some(actors) = obj.get_mut("actors").and_then(Value::as_array_mut) {
         for a in actors {
-            enrich_actor_value(db, a);
+            enrich_actor_value_cached(db, &mut cache, a);
         }
     }
 }

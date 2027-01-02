@@ -153,7 +153,7 @@ impl ServerDatabase {
                 ).map_db()?;
 
             let items = if let Some(cat) = category {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                         r#"SELECT category, item_key, revision, nonce_b64, ciphertext_b64, deleted, updated_at_ms
                            FROM user_vault_items
                            WHERE user_id = ?1 AND revision > ?2 AND category = ?3
@@ -172,7 +172,7 @@ impl ServerDatabase {
                     }).map_db()?;
                 rows.collect::<std::result::Result<Vec<_>, _>>().map_db()?
             } else {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                         r#"SELECT category, item_key, revision, nonce_b64, ciphertext_b64, deleted, updated_at_ms
                            FROM user_vault_items
                            WHERE user_id = ?1 AND revision > ?2
@@ -488,7 +488,7 @@ impl ServerDatabase {
         let uid = user_id.0 as i64;
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"SELECT request_id, device_name, device_public_key_b64,
                               verification_code, status, created_at, expires_at
                        FROM user_vault_device_sync_requests

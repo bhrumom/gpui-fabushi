@@ -154,6 +154,9 @@ impl HistoryStore {
         conn.execute_batch(
             "PRAGMA secure_delete = ON;
              PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16384;
              CREATE TABLE IF NOT EXISTS pages (
                  url TEXT PRIMARY KEY,
                  bare TEXT NOT NULL,
@@ -210,7 +213,7 @@ impl HistoryStore {
     }
 
     pub fn recent(&self, limit: usize) -> Vec<HistoryVisit> {
-        let mut stmt = match self.conn.prepare(
+        let mut stmt = match self.conn.prepare_cached(
             "SELECT url, title, favicon, visit_count, last_visited_ms
              FROM pages
              ORDER BY last_visited_ms DESC
@@ -335,7 +338,7 @@ impl HistoryStore {
     pub fn tombstones(&self) -> BTreeMap<String, i64> {
         let cutoff = now_ms().saturating_sub(HISTORY_TOMBSTONE_TTL_MS);
         let mut out = BTreeMap::new();
-        let Ok(mut stmt) = self.conn.prepare(
+        let Ok(mut stmt) = self.conn.prepare_cached(
             "SELECT url, deleted_at_ms FROM history_tombstones WHERE deleted_at_ms >= ?1",
         ) else {
             return out;

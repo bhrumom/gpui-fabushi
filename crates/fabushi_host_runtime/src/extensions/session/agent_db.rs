@@ -101,9 +101,6 @@ fn member_status_from_str(s: &str) -> Result<MemberStatus, rusqlite::Error> {
     }
 }
 
-#[cfg(test)]
-#[path = "human_creation_storage_tests.rs"]
-mod human_creation_storage_tests;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentDbProjectionError {

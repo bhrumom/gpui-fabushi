@@ -486,6 +486,28 @@ fn format_creation_mutation_error(
 }
 
 impl AppShell {
+    pub(crate) fn apply_creation_mutation_error(
+        &mut self,
+        lang: &str,
+        creation_id: &str,
+        err: HttpClientError,
+        cx: &mut Context<Self>,
+    ) {
+        let (msg, parsed_errs) = format_creation_mutation_error(lang, err);
+        self.content_hub.update(cx, |h, hcx| {
+            let same_modal = h.publish_modal.is_open
+                && h.publish_modal.target_creation_id.as_deref() == Some(creation_id);
+            if same_modal {
+                h.publish_modal.is_submitting = false;
+                h.publish_modal.server_error = Some(msg.clone());
+                if let Some(errs) = parsed_errs {
+                    h.publish_modal.validation_errors = errs;
+                }
+                hcx.notify();
+            }
+        });
+        self.show_toast(msg, 3000, cx);
+    }
     /// Synchronizes `AppleAppSidebar`'s active highlight to match `self.active_panel`.
     pub fn sync_apple_sidebar_to_active_panel(&mut self, cx: &mut Context<Self>) {
         let (target, highlight) = match self.active_panel {
@@ -3569,21 +3591,7 @@ impl AppShell {
                         shell.sync_apple_sidebar_badges(cx);
                     }
                     Err(err) => {
-                        let (msg, parsed_errs) = format_creation_mutation_error(&lang, err);
-                        shell.content_hub.update(cx, |h, hcx| {
-                            let same_modal = h.publish_modal.is_open
-                                && h.publish_modal.target_creation_id.as_deref()
-                                    == Some(creation_id.as_str());
-                            if same_modal {
-                                h.publish_modal.is_submitting = false;
-                                h.publish_modal.server_error = Some(msg.clone());
-                                if let Some(errs) = parsed_errs {
-                                    h.publish_modal.validation_errors = errs;
-                                }
-                                hcx.notify();
-                            }
-                        });
-                        shell.show_toast(msg, 3000, cx);
+                        shell.apply_creation_mutation_error(&lang, &creation_id, err, cx);
                     }
                 }
                 cx.notify();
@@ -3626,21 +3634,7 @@ impl AppShell {
                             if !hub_session_fence_matches(&fence, shell) {
                                 return;
                             }
-                            let (msg, parsed_errs) = format_creation_mutation_error(&lang, err);
-                            shell.content_hub.update(cx, |h, hcx| {
-                                let same_modal = h.publish_modal.is_open
-                                    && h.publish_modal.target_creation_id.as_deref()
-                                        == Some(creation_id.as_str());
-                                if same_modal {
-                                    h.publish_modal.is_submitting = false;
-                                    h.publish_modal.server_error = Some(msg.clone());
-                                    if let Some(errs) = parsed_errs {
-                                        h.publish_modal.validation_errors = errs;
-                                    }
-                                    hcx.notify();
-                                }
-                            });
-                            shell.show_toast(msg, 3000, cx);
+                            shell.apply_creation_mutation_error(&lang, &creation_id, err, cx);
                             cx.notify();
                         });
                         return;

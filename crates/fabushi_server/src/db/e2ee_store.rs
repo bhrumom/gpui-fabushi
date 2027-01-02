@@ -79,7 +79,7 @@ impl ServerDatabase {
         self.pool.with_transaction(|tx| {
             let device_rows: Vec<(String, Option<String>, String, String, u32, String, String, i64)> =
                 if let Some(dev_id) = optional_device_id {
-                    let mut stmt = tx.prepare(
+                    let mut stmt = tx.prepare_cached(
                             r#"SELECT device_id, device_name, identity_key, identity_signing_key,
                                       signed_prekey_id, signed_prekey_pub, signed_prekey_sig, signed_prekey_ts_ms
                                FROM e2ee_devices
@@ -101,7 +101,7 @@ impl ServerDatabase {
                     rows.collect::<std::result::Result<Vec<_>, _>>()
                         .map_err(|e| TelegramError::Database(e.to_string()))?
                 } else {
-                    let mut stmt = tx.prepare(
+                    let mut stmt = tx.prepare_cached(
                             r#"SELECT device_id, device_name, identity_key, identity_signing_key,
                                       signed_prekey_id, signed_prekey_pub, signed_prekey_sig, signed_prekey_ts_ms
                                FROM e2ee_devices

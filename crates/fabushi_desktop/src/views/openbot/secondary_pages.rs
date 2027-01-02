@@ -4600,6 +4600,22 @@ fn render_live_quotas_and_credits_section(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn cmp_usage_metric_desc(
+    use_tokens: bool,
+    a_tok: u64,
+    a_cost: f64,
+    b_tok: u64,
+    b_cost: f64,
+) -> std::cmp::Ordering {
+    let cmp_cost = || b_cost.partial_cmp(&a_cost).unwrap_or(std::cmp::Ordering::Equal);
+    if use_tokens {
+        b_tok.cmp(&a_tok).then_with(cmp_cost)
+    } else {
+        cmp_cost().then_with(|| b_tok.cmp(&a_tok))
+    }
+}
+
 fn build_openbot_usage_view(
     state: &UsageAndCreditsState,
     usage_rings: &[UsageRingMetric],
@@ -4730,20 +4746,7 @@ fn build_openbot_usage_view(
 
     // Sort providers dynamically by active metric mode (1:1 OpenBot `AgentUsageReport.tsx`)
     let mut sorted_series: Vec<&ProviderUsageSeries> = state.series.iter().collect();
-    sorted_series.sort_by(|a, b| {
-        if use_tokens {
-            b.analytics_tokens.cmp(&a.analytics_tokens).then_with(|| {
-                b.cost_usd
-                    .partial_cmp(&a.cost_usd)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-        } else {
-            b.cost_usd
-                .partial_cmp(&a.cost_usd)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.analytics_tokens.cmp(&a.analytics_tokens))
-        }
-    });
+    sorted_series.sort_unstable_by(|a, b| cmp_usage_metric_desc(use_tokens, a.analytics_tokens, a.cost_usd, b.analytics_tokens, b.cost_usd));
 
     // Left Overview Column (flat on canvas, 268px wide, NO overflow collision into chart Y-axis)
     let mut left_col = div()
@@ -5323,20 +5326,7 @@ fn build_openbot_usage_view(
                 );
             } else {
                 let mut rows: Vec<&UsageModelRow> = state.by_model.iter().collect();
-                rows.sort_by(|a, b| {
-                    if use_tokens {
-                        b.analytics_tokens.cmp(&a.analytics_tokens).then_with(|| {
-                            b.cost_usd
-                                .partial_cmp(&a.cost_usd)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                    } else {
-                        b.cost_usd
-                            .partial_cmp(&a.cost_usd)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| b.analytics_tokens.cmp(&a.analytics_tokens))
-                    }
-                });
+                rows.sort_unstable_by(|a, b| cmp_usage_metric_desc(use_tokens, a.analytics_tokens, a.cost_usd, b.analytics_tokens, b.cost_usd));
                 for m in rows {
                     let share = if use_tokens {
                         if total_ana > 0 {
@@ -5457,20 +5447,7 @@ fn build_openbot_usage_view(
                 );
             } else {
                 let mut rows: Vec<&UsageAgentRow> = state.by_agent.iter().collect();
-                rows.sort_by(|a, b| {
-                    if use_tokens {
-                        b.analytics_tokens.cmp(&a.analytics_tokens).then_with(|| {
-                            b.cost_usd
-                                .partial_cmp(&a.cost_usd)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                    } else {
-                        b.cost_usd
-                            .partial_cmp(&a.cost_usd)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| b.analytics_tokens.cmp(&a.analytics_tokens))
-                    }
-                });
+                rows.sort_unstable_by(|a, b| cmp_usage_metric_desc(use_tokens, a.analytics_tokens, a.cost_usd, b.analytics_tokens, b.cost_usd));
                 for a in rows {
                     let share = if use_tokens {
                         if total_ana > 0 {
@@ -5673,20 +5650,7 @@ fn build_openbot_usage_view(
                 );
             } else {
                 let mut rows: Vec<&UsageSkillRow> = state.by_skill.iter().collect();
-                rows.sort_by(|a, b| {
-                    if use_tokens {
-                        b.analytics_tokens.cmp(&a.analytics_tokens).then_with(|| {
-                            b.cost_usd
-                                .partial_cmp(&a.cost_usd)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                    } else {
-                        b.cost_usd
-                            .partial_cmp(&a.cost_usd)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| b.analytics_tokens.cmp(&a.analytics_tokens))
-                    }
-                });
+                rows.sort_unstable_by(|a, b| cmp_usage_metric_desc(use_tokens, a.analytics_tokens, a.cost_usd, b.analytics_tokens, b.cost_usd));
                 for sk in rows {
                     let share = if use_tokens {
                         if total_skill_tok > 0 {

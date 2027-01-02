@@ -572,7 +572,7 @@ impl ServerDatabase {
                 )
                 .map_db()?;
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT audit_id, domain, target_id, mode, actor_user_id, billed_user_id,
                             visibility, model_id, content_sha256, outcome, overall_score,
                             confidence, summary_zh, summary_en, verdict_json, created_at_ms
@@ -753,7 +753,7 @@ impl ServerDatabase {
                 )
                 .map_db()?;
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT report_id, domain, target_id, target_title, reporter_user_id,
                             author_user_id, reason_category, reason_detail, content_sha256,
                             status, takedown_applied, billed_model_id, verdict_json,

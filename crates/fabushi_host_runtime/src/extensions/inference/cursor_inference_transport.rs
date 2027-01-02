@@ -442,7 +442,7 @@ pub fn decode_cursor_connect_frames(
     Ok(events)
 }
 
-fn json_to_proto(value: &Value) -> ProtoValue {
+pub(crate) fn json_to_proto(value: &Value) -> ProtoValue {
     let kind = match value {
         Value::Null => Kind::NullValue(0),
         Value::Bool(value) => Kind::BoolValue(*value),

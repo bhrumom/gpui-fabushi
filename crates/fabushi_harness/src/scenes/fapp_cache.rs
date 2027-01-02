@@ -696,9 +696,7 @@ pub(super) async fn serve_local_video_file(
         if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{file_len}")) {
             h.insert(header::CONTENT_RANGE, v);
         }
-        if let Ok(v) = HeaderValue::from_str(&chunk_len.to_string()) {
-            h.insert(header::CONTENT_LENGTH, v);
-        }
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(chunk_len));
         return resp;
     }
 
@@ -721,8 +719,6 @@ pub(super) async fn serve_local_video_file(
     {
         h.insert(header::CONTENT_RANGE, v);
     }
-    if let Ok(v) = HeaderValue::from_str(&first_len.to_string()) {
-        h.insert(header::CONTENT_LENGTH, v);
-    }
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(first_len));
     resp
 }

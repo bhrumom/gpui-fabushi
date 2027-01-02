@@ -112,62 +112,6 @@ fn format_ttl_badge(ttl_seconds: u32, lang_id: &str) -> String {
 
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_stage_top_bar_with_group<V: 'static>(
-    chat_id: Option<u64>,
-    title: &str,
-    subtitle: &str,
-    initials: &str,
-    avatar_url: Option<&str>,
-    active_fabushi_bot: Option<&FabushiBotSummaryDto>,
-    is_bot_chat: bool,
-    is_group_chat: bool,
-    group_member_tiles: Option<&[(String, u32)]>,
-    bot_activity_state: &str,
-    select_mode_active: bool,
-    selected_count: usize,
-    message_ttl_seconds: u32,
-    search_open: bool,
-    search_query: &str,
-    search_match_cursor: usize,
-    search_match_total: usize,
-    is_inspector_open: bool,
-    is_bot_companion_open: bool,
-    more_menu_open: bool,
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, TopBarUiAction, &mut Context<V>) + Clone + 'static,
-) -> AnyElement {
-    render_stage_top_bar_with_group_ext(
-        chat_id,
-        title,
-        subtitle,
-        initials,
-        avatar_url,
-        active_fabushi_bot,
-        is_bot_chat,
-        is_group_chat,
-        group_member_tiles,
-        bot_activity_state,
-        select_mode_active,
-        selected_count,
-        message_ttl_seconds,
-        search_open,
-        search_query,
-        search_match_cursor,
-        search_match_total,
-        is_inspector_open,
-        is_bot_companion_open,
-        more_menu_open,
-        false,
-        palette,
-        lang_id,
-        cx,
-        on_action,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn render_stage_top_bar_with_group_ext<V: 'static>(
     chat_id: Option<u64>,
     title: &str,

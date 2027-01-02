@@ -559,7 +559,7 @@ pub fn list_comment_tree_conn(
     limit: usize,
 ) -> Result<Vec<CommunityCommentDto>> {
     let mut stmt = conn
-        .prepare("SELECT comment_id FROM community_comments WHERE post_id = ?1 ORDER BY created_at_ms ASC LIMIT ?2")
+        .prepare_cached("SELECT comment_id FROM community_comments WHERE post_id = ?1 ORDER BY created_at_ms ASC LIMIT ?2")
         .map_err(|e| db_err("prepare comment ids", e))?;
     let rows = stmt
         .query_map(params![post_id, limit.clamp(1, 2000) as i64], |r| r.get::<_, String>(0))

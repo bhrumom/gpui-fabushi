@@ -519,47 +519,6 @@ fn banner_row<V: 'static>(
 
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_text_input_strip_with_bot_menu<V: 'static>(
-    text: &str,
-    cursor: usize,
-    selection: Option<(usize, usize)>,
-    preedit: Option<&str>,
-    is_focused: bool,
-    is_editing: bool,
-    has_attachments: bool,
-    is_formatting_open: bool,
-    is_emoji_open: bool,
-    content_height: Pixels,
-    overflow_scroll: bool,
-    bot_menu_view: Option<AnyElement>,
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, ComposerBarAction, &mut Context<V>) + Clone + 'static,
-) -> AnyElement {
-    render_text_input_strip_with_options(
-        text,
-        cursor,
-        selection,
-        preedit,
-        is_focused,
-        is_editing,
-        has_attachments,
-        is_formatting_open,
-        is_emoji_open,
-        content_height,
-        overflow_scroll,
-        bot_menu_view,
-        None,
-        false,
-        palette,
-        lang_id,
-        cx,
-        on_action,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn render_text_input_strip_with_options<V: 'static>(
     text: &str,
     cursor: usize,

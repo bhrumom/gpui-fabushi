@@ -10273,6 +10273,26 @@ struct ResolvedWkLocator {
     visible: bool,
 }
 
+impl ResolvedWkLocator {
+    fn into_ok_outcome(
+        self,
+        operation: &str,
+        duration_ms: u64,
+        extracted_text: Option<String>,
+    ) -> ActionOutcome {
+        ActionOutcome {
+            ok: true,
+            operation: operation.to_string(),
+            duration_ms,
+            matched_strategy: self.strategy,
+            matched_selector: self.selector,
+            x: self.center_x,
+            y: self.center_y,
+            extracted_text,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct RawWkDomNode {
     ref_id: String,
@@ -11725,16 +11745,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
             return Err(err);
         }
         let duration_ms = self.record_op("click_locator", &label, started, true, None);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "click_locator".to_string(),
-            duration_ms,
-            matched_strategy: resolved.strategy,
-            matched_selector: resolved.selector,
-            x: resolved.center_x,
-            y: resolved.center_y,
-            extracted_text: None,
-        })
+        Ok(resolved.into_ok_outcome("click_locator", duration_ms, None))
         })
     }
 
@@ -11782,16 +11793,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
             return Err(err);
         }
         let duration_ms = self.record_op("hover_locator", &label, started, true, None);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "hover_locator".to_string(),
-            duration_ms,
-            matched_strategy: resolved.strategy,
-            matched_selector: resolved.selector,
-            x: resolved.center_x,
-            y: resolved.center_y,
-            extracted_text: None,
-        })
+        Ok(resolved.into_ok_outcome("hover_locator", duration_ms, None))
         })
     }
 
@@ -11899,16 +11901,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
             None
         };
         let duration_ms = self.record_op("fill_locator", &label, started, true, detail);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "fill_locator".to_string(),
-            duration_ms,
-            matched_strategy: resolved.strategy,
-            matched_selector: resolved.selector,
-            x: resolved.center_x,
-            y: resolved.center_y,
-            extracted_text: None,
-        })
+        Ok(resolved.into_ok_outcome("fill_locator", duration_ms, None))
         })
     }
 
@@ -12235,16 +12228,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
                 Ok(resolved) if resolved.visible => {
                     let duration_ms =
                         self.record_op("wait_for_locator", &label, started, true, None);
-                    return Ok(ActionOutcome {
-                        ok: true,
-                        operation: "wait_for_locator".to_string(),
-                        duration_ms,
-                        matched_strategy: resolved.strategy,
-                        matched_selector: resolved.selector,
-                        x: resolved.center_x,
-                        y: resolved.center_y,
-                        extracted_text: None,
-                    });
+                    return Ok(resolved.into_ok_outcome("wait_for_locator", duration_ms, None));
                 }
                 Ok(_) | Err(BotBrowserError::LocatorNotFound(_)) => {
                     if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
@@ -13014,16 +12998,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
                 return Err(err);
             }
             let duration_ms = self.record_op("click_locator_with_options", &label, started, true, None);
-            Ok(ActionOutcome {
-                ok: true,
-                operation: "click_locator_with_options".to_string(),
-                duration_ms,
-                matched_strategy: resolved.strategy,
-                matched_selector: resolved.selector,
-                x: resolved.center_x,
-                y: resolved.center_y,
-                extracted_text: None,
-            })
+            Ok(resolved.into_ok_outcome("click_locator_with_options", duration_ms, None))
         })
     }
 
@@ -13079,16 +13054,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
                 )));
             }
             let duration_ms = self.record_op("fill_locator_with_options", &label, started, true, None);
-            Ok(ActionOutcome {
-                ok: true,
-                operation: "fill_locator_with_options".to_string(),
-                duration_ms,
-                matched_strategy: resolved.strategy,
-                matched_selector: resolved.selector,
-                x: resolved.center_x,
-                y: resolved.center_y,
-                extracted_text: None,
-            })
+            Ok(resolved.into_ok_outcome("fill_locator_with_options", duration_ms, None))
         })
     }
 
@@ -13116,16 +13082,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
                 )));
             }
             let duration_ms = self.record_op("select_options_multi", &label, started, true, None);
-            Ok(ActionOutcome {
-                ok: true,
-                operation: "select_options_multi".to_string(),
-                duration_ms,
-                matched_strategy: resolved.strategy,
-                matched_selector: resolved.selector,
-                x: resolved.center_x,
-                y: resolved.center_y,
-                extracted_text: resolved.text,
-            })
+            Ok(resolved.into_ok_outcome("select_options_multi", duration_ms, resolved.text))
         })
     }
 
@@ -13156,16 +13113,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
                 true,
                 None,
             );
-            Ok(ActionOutcome {
-                ok: true,
-                operation: "scroll_target_into_view_or_container".to_string(),
-                duration_ms,
-                matched_strategy: resolved.strategy,
-                matched_selector: resolved.selector,
-                x: resolved.center_x,
-                y: resolved.center_y,
-                extracted_text: None,
-            })
+            Ok(resolved.into_ok_outcome("scroll_target_into_view_or_container", duration_ms, None))
         })
     }
 
@@ -13295,16 +13243,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
                 )));
             }
             let duration_ms = self.record_op("paste_rich_text", &label, started, true, None);
-            Ok(ActionOutcome {
-                ok: true,
-                operation: "paste_rich_text".to_string(),
-                duration_ms,
-                matched_strategy: resolved.strategy,
-                matched_selector: resolved.selector,
-                x: resolved.center_x,
-                y: resolved.center_y,
-                extracted_text: None,
-            })
+            Ok(resolved.into_ok_outcome("paste_rich_text", duration_ms, None))
         })
     }
 
@@ -13706,16 +13645,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
                         if resolved.found && resolved.acted {
                             let duration_ms =
                                 self.record_op("upload_sandboxed_files", &label, started, true, None);
-                            return Ok(ActionOutcome {
-                                ok: true,
-                                operation: "upload_sandboxed_files".to_string(),
-                                duration_ms,
-                                matched_strategy: resolved.strategy,
-                                matched_selector: resolved.selector,
-                                x: resolved.center_x,
-                                y: resolved.center_y,
-                                extracted_text: None,
-                            });
+                            return Ok(resolved.into_ok_outcome("upload_sandboxed_files", duration_ms, None));
                         }
                     }
                 }
@@ -13757,16 +13687,7 @@ impl BrowserSessionBackend for WkWebViewBackend {
                 return Err(BotBrowserError::LocatorNotFound(label));
             }
             let duration_ms = self.record_op("drop_sandboxed_files", &label, started, true, None);
-            Ok(ActionOutcome {
-                ok: true,
-                operation: "drop_sandboxed_files".to_string(),
-                duration_ms,
-                matched_strategy: resolved.strategy,
-                matched_selector: resolved.selector,
-                x: resolved.center_x,
-                y: resolved.center_y,
-                extracted_text: None,
-            })
+            Ok(resolved.into_ok_outcome("drop_sandboxed_files", duration_ms, None))
         })
     }
 

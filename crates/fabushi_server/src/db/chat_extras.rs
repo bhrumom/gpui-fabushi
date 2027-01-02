@@ -54,7 +54,7 @@ impl ServerDatabase {
 
     pub fn list_contacts(&self, owner: UserId) -> Result<Vec<ContactDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 r#"SELECT c.contact_user_id, c.first_name, c.last_name, u.username, COALESCE(c.phone, u.phone), u.is_bot,
                           EXISTS(SELECT 1 FROM contacts c2 WHERE c2.owner_user_id = c.contact_user_id AND c2.contact_user_id = c.owner_user_id) AS mutual
                    FROM contacts c JOIN users u ON u.user_id = c.contact_user_id
@@ -158,7 +158,7 @@ impl ServerDatabase {
         public_base_url: &str,
     ) -> Result<Vec<InviteLinkDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT invite_id, chat_id, creator_id, code, title, usage_limit, usage_count, expire_date_ms, request_needed, is_revoked, created_at_ms FROM chat_invites WHERE chat_id = ?1 ORDER BY created_at_ms DESC"
             ).map_db()?;
             let rows = stmt.query_map(params![chat_id.0], |r| {
@@ -261,7 +261,7 @@ impl ServerDatabase {
 
     pub fn list_folders(&self, user_id: UserId) -> Result<Vec<FolderDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 r#"SELECT folder_id, title, emoticon, pinned_chat_ids_json, included_chat_ids_json, excluded_chat_ids_json,
                           include_contacts, include_non_contacts, include_groups, include_channels, include_bots,
                           exclude_muted, exclude_read, exclude_archived, sort_order
@@ -374,7 +374,7 @@ impl ServerDatabase {
     ) -> Result<Vec<FolderShareLinkDto>> {
         let base = public_base_url.trim_end_matches('/');
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT slug, folder_id, title, chat_ids_json, created_at_ms FROM chat_folder_links WHERE owner_user_id = ?1 AND folder_id = ?2 ORDER BY created_at_ms DESC",
                 ).map_db()?;
             let rows = stmt.query_map(params![owner.0 as i64, folder_id], |r| {
@@ -652,7 +652,7 @@ impl ServerDatabase {
 
     pub fn list_pinned_messages(&self, chat_id: ChatId) -> Result<Vec<i64>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT pm.message_id
                      FROM pinned_messages pm
                      INNER JOIN messages m ON m.chat_id = pm.chat_id AND m.message_id = pm.message_id
@@ -670,7 +670,7 @@ impl ServerDatabase {
         viewer_id: Option<UserId>,
     ) -> Result<Vec<fabushi_proto::contracts::chats::PinnedMessageDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT pm.message_id, pm.pinned_by, pm.pinned_at_ms, m.content_json
                      FROM pinned_messages pm
                      INNER JOIN messages m ON m.chat_id = pm.chat_id AND m.message_id = pm.message_id
@@ -703,7 +703,7 @@ impl ServerDatabase {
 
     fn query_pinned_ids_tx(tx: &rusqlite::Transaction<'_>, chat_id: ChatId) -> Result<Vec<i64>> {
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 "SELECT pm.message_id
                  FROM pinned_messages pm
                  INNER JOIN messages m ON m.chat_id = pm.chat_id AND m.message_id = pm.message_id
@@ -784,7 +784,7 @@ impl ServerDatabase {
         self.pool.with_transaction(|tx| {
             let ids: Vec<MsgId> = {
                 let mut stmt = tx
-                    .prepare("SELECT message_id FROM messages WHERE chat_id = ?1 ORDER BY message_id ASC")
+                    .prepare_cached("SELECT message_id FROM messages WHERE chat_id = ?1 ORDER BY message_id ASC")
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
                 let rows = stmt.query_map(params![chat_id.0], |r| Ok(MsgId(r.get(0)?)))
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
@@ -810,7 +810,7 @@ impl ServerDatabase {
         let expired_pairs: Vec<(i64, i64)> = self.pool.with_reader(|conn| {
             let mut expired = Vec::new();
             {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     r#"SELECT chat_id, message_id
                        FROM messages INDEXED BY idx_messages_ttl_expiry
                        WHERE ttl_seconds > 0
@@ -820,14 +820,14 @@ impl ServerDatabase {
                 expired.extend(rows.collect::<std::result::Result<Vec<(i64, i64)>, _>>().map_db()?);
             }
             let ttl_chats: Vec<(i64, i64)> = {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT chat_id, message_ttl_seconds FROM chats WHERE message_ttl_seconds > 0",
                 ).map_db()?;
                 let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_db()?;
                 rows.collect::<std::result::Result<Vec<_>, _>>().map_db()?
             };
             for (chat_id, ttl_seconds) in ttl_chats {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     r#"SELECT message_id FROM messages
                        WHERE chat_id = ?1
                          AND (ttl_seconds IS NULL OR ttl_seconds = 0)
@@ -1013,7 +1013,7 @@ impl ServerDatabase {
 
     pub fn list_blocked_users(&self, owner: UserId) -> Result<Vec<BlockedUserDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"SELECT u.user_id, u.first_name, u.last_name, u.username, u.phone, b.blocked_at_ms
                        FROM blocked_users b JOIN users u ON u.user_id = b.blocked_user_id
                        WHERE b.owner_user_id = ?1

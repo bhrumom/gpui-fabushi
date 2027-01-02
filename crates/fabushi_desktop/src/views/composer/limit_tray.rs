@@ -851,16 +851,6 @@ impl UpgradeModalThrottle {
         }
     }
 
-    /// Returns `true` iff at least 24 hours (`UPGRADE_MODAL_THROTTLE_MS`) have elapsed since last display.
-    pub fn should_show(&self, kind: UpgradeModalKind, now_ms: u64) -> bool {
-        match self.last_shown_at_ms(kind) {
-            None => true,
-            Some(prev) => now_ms.saturating_sub(prev) >= UPGRADE_MODAL_THROTTLE_MS,
-        }
-    }
-
-
-
     pub fn dismiss(&mut self) {
         self.active_modal = None;
     }

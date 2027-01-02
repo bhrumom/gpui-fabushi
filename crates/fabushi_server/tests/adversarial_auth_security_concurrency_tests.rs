@@ -28,6 +28,27 @@ use std::sync::Arc;
 use tokio::sync::Barrier;
 use tower::ServiceExt;
 
+async fn send_req(
+    app: &axum::Router,
+    method: &str,
+    uri: impl AsRef<str>,
+    auth_header: Option<&str>,
+    json_body: Option<Body>,
+) -> axum::response::Response {
+    let mut req = Request::builder().method(method).uri(uri.as_ref());
+    if let Some(a) = auth_header {
+        req = req.header(header::AUTHORIZATION, a);
+    }
+    let body = match json_body {
+        Some(b) => {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            b
+        }
+        None => Body::empty(),
+    };
+    app.clone().oneshot(req.body(body).unwrap()).await.unwrap()
+}
+
 // ============================================================================
 // 1. TOKEN SINGLE-READ DESTRUCTION & REPLAY PREVENTION
 // ============================================================================
@@ -38,14 +59,7 @@ async fn test_challenge_token_single_read_destruction_and_replay_prevention() {
     let app = build_router_with_state(state.clone());
 
     // Step 1: Initialize Alipay OAuth attempt
-    let start_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/alipay/start")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"device_name": "Adversarial Client"}"#))
-        .unwrap();
-
-    let start_res = app.clone().oneshot(start_req).await.unwrap();
+    let start_res = send_req(&app, "POST", "/api/v1/auth/alipay/start", None, Some(Body::from(r#"{"device_name": "Adversarial Client"}"#))).await;
     assert_eq!(start_res.status(), StatusCode::OK);
     let start_body = to_bytes(start_res.into_body(), usize::MAX).await.unwrap();
     let start_json: Value = serde_json::from_slice(&start_body).unwrap();
@@ -55,12 +69,7 @@ async fn test_challenge_token_single_read_destruction_and_replay_prevention() {
         .to_string();
 
     // Step 2: Poll while pending - must NOT deliver token
-    let poll_pending_req = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id))
-        .body(Body::empty())
-        .unwrap();
-    let poll_pending_res = app.clone().oneshot(poll_pending_req).await.unwrap();
+    let poll_pending_res = send_req(&app, "GET", format!("/api/v1/auth/alipay/poll/{}", attempt_id), None, None).await;
     assert_eq!(poll_pending_res.status(), StatusCode::OK);
     let pending_body = to_bytes(poll_pending_res.into_body(), usize::MAX).await.unwrap();
     let pending_json: Value = serde_json::from_slice(&pending_body).unwrap();
@@ -68,30 +77,19 @@ async fn test_challenge_token_single_read_destruction_and_replay_prevention() {
     assert!(pending_json.get("session").is_none());
 
     // Step 3: Verify simulate-scan is disabled (404) on production router, then complete via DB state
-    let sim_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/alipay/simulate-scan")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
+    let sim_res = send_req(&app, "POST", "/api/v1/auth/alipay/simulate-scan", None, Some(Body::from(
             json!({
                 "attempt_id": attempt_id,
                 "mock_alipay_user_id": "adversarial_user_001",
                 "mock_nickname": "Adversary"
             })
             .to_string(),
-        ))
-        .unwrap();
-    let sim_res = app.clone().oneshot(sim_req).await.unwrap();
+        ))).await;
     assert_eq!(sim_res.status(), StatusCode::NOT_FOUND);
     complete_alipay_attempt_for_test(&state, &attempt_id, "adversarial_user_001", "Adversary");
 
     // Step 4: First poll - MUST retrieve the token
-    let poll1_req = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id))
-        .body(Body::empty())
-        .unwrap();
-    let poll1_res = app.clone().oneshot(poll1_req).await.unwrap();
+    let poll1_res = send_req(&app, "GET", format!("/api/v1/auth/alipay/poll/{}", attempt_id), None, None).await;
     assert_eq!(poll1_res.status(), StatusCode::OK);
     let poll1_body = to_bytes(poll1_res.into_body(), usize::MAX).await.unwrap();
     let poll1_json: Value = serde_json::from_slice(&poll1_body).unwrap();
@@ -118,12 +116,7 @@ async fn test_challenge_token_single_read_destruction_and_replay_prevention() {
     );
 
     // Step 6: Second poll (replay / interception attempt) - MUST return 410 GONE
-    let poll2_req = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id))
-        .body(Body::empty())
-        .unwrap();
-    let poll2_res = app.clone().oneshot(poll2_req).await.unwrap();
+    let poll2_res = send_req(&app, "GET", format!("/api/v1/auth/alipay/poll/{}", attempt_id), None, None).await;
     assert_eq!(
         poll2_res.status(),
         StatusCode::GONE,
@@ -134,22 +127,11 @@ async fn test_challenge_token_single_read_destruction_and_replay_prevention() {
     assert_eq!(poll2_json["error"], "session_already_delivered");
 
     // Step 7: Third poll - MUST still return 410 GONE
-    let poll3_req = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id))
-        .body(Body::empty())
-        .unwrap();
-    let poll3_res = app.clone().oneshot(poll3_req).await.unwrap();
+    let poll3_res = send_req(&app, "GET", format!("/api/v1/auth/alipay/poll/{}", attempt_id), None, None).await;
     assert_eq!(poll3_res.status(), StatusCode::GONE);
 
     // Step 8: Verify the token harvested on first poll is fully valid
-    let me_req = Request::builder()
-        .method("GET")
-        .uri("/api/v1/auth/me")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .body(Body::empty())
-        .unwrap();
-    let me_res = app.clone().oneshot(me_req).await.unwrap();
+    let me_res = send_req(&app, "GET", "/api/v1/auth/me", Some(&format!("Bearer {}", token)), None).await;
     assert_eq!(me_res.status(), StatusCode::OK);
 }
 
@@ -201,13 +183,7 @@ async fn test_challenge_constant_time_otp_verification() {
     let email = "adversarial_exhaust@example.com";
 
     // Request code
-    let send_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/email/send-code")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "email": email }).to_string()))
-        .unwrap();
-    let send_res = app.clone().oneshot(send_req).await.unwrap();
+    let send_res = send_req(&app, "POST", "/api/v1/auth/email/send-code", None, Some(Body::from(json!({ "email": email }).to_string()))).await;
     assert_eq!(send_res.status(), StatusCode::OK);
     let send_body = to_bytes(send_res.into_body(), usize::MAX).await.unwrap();
     let send_json: Value = serde_json::from_slice(&send_body).unwrap();
@@ -219,11 +195,7 @@ async fn test_challenge_constant_time_otp_verification() {
     // Fire 5 incorrect attempts
     for i in 1..=5 {
         let wrong_code = format!("{:06}", i * 11111);
-        let bad_req = Request::builder()
-            .method("POST")
-            .uri("/api/v1/auth/email/register")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
+        let bad_res = send_req(&app, "POST", "/api/v1/auth/email/register", None, Some(Body::from(
                 json!({
                     "email": email,
                     "code": wrong_code,
@@ -232,9 +204,7 @@ async fn test_challenge_constant_time_otp_verification() {
                     "first_name": "Stress"
                 })
                 .to_string(),
-            ))
-            .unwrap();
-        let bad_res = app.clone().oneshot(bad_req).await.unwrap();
+            ))).await;
         assert_eq!(
             bad_res.status(),
             StatusCode::BAD_REQUEST,
@@ -244,11 +214,7 @@ async fn test_challenge_constant_time_otp_verification() {
     }
 
     // 6th attempt with the CORRECT code - MUST be rejected because attempts are exhausted!
-    let sixth_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/email/register")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
+    let sixth_res = send_req(&app, "POST", "/api/v1/auth/email/register", None, Some(Body::from(
             json!({
                 "email": email,
                 "code": valid_code,
@@ -257,9 +223,7 @@ async fn test_challenge_constant_time_otp_verification() {
                 "first_name": "Stress"
             })
             .to_string(),
-        ))
-        .unwrap();
-    let sixth_res = app.clone().oneshot(sixth_req).await.unwrap();
+        ))).await;
     assert_eq!(
         sixth_res.status(),
         StatusCode::BAD_REQUEST,
@@ -307,20 +271,14 @@ async fn test_challenge_argon2id_enforcement_and_zero_password_hash_leakage() {
     let app = build_router_with_state(state.clone());
 
     // Audit Endpoint 1: POST /api/v1/auth/register
-    let reg_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/register")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
+    let reg_res = send_req(&app, "POST", "/api/v1/auth/register", None, Some(Body::from(
             json!({
                 "username": "audit_user_1",
                 "password": password,
                 "first_name": "Audit1"
             })
             .to_string(),
-        ))
-        .unwrap();
-    let reg_res = app.clone().oneshot(reg_req).await.unwrap();
+        ))).await;
     assert_eq!(reg_res.status(), StatusCode::CREATED);
     let reg_body = to_bytes(reg_res.into_body(), usize::MAX).await.unwrap();
     let reg_json: Value = serde_json::from_slice(&reg_body).unwrap();
@@ -329,32 +287,20 @@ async fn test_challenge_argon2id_enforcement_and_zero_password_hash_leakage() {
     let token = reg_json["token"].as_str().unwrap().to_string();
 
     // Audit Endpoint 2: POST /api/v1/auth/login
-    let login_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
+    let login_res = send_req(&app, "POST", "/api/v1/auth/login", None, Some(Body::from(
             json!({
                 "username": "audit_user_1",
                 "password": password
             })
             .to_string(),
-        ))
-        .unwrap();
-    let login_res = app.clone().oneshot(login_req).await.unwrap();
+        ))).await;
     assert_eq!(login_res.status(), StatusCode::OK);
     let login_body = to_bytes(login_res.into_body(), usize::MAX).await.unwrap();
     let login_json: Value = serde_json::from_slice(&login_body).unwrap();
     assert_no_hash_leakage(&login_json, "POST /api/v1/auth/login");
 
     // Audit Endpoint 3: GET /api/v1/auth/me
-    let me_req = Request::builder()
-        .method("GET")
-        .uri("/api/v1/auth/me")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .body(Body::empty())
-        .unwrap();
-    let me_res = app.clone().oneshot(me_req).await.unwrap();
+    let me_res = send_req(&app, "GET", "/api/v1/auth/me", Some(&format!("Bearer {}", token)), None).await;
     assert_eq!(me_res.status(), StatusCode::OK);
     let me_body = to_bytes(me_res.into_body(), usize::MAX).await.unwrap();
     let me_json: Value = serde_json::from_slice(&me_body).unwrap();
@@ -362,22 +308,12 @@ async fn test_challenge_argon2id_enforcement_and_zero_password_hash_leakage() {
 
     // Audit Endpoint 4: POST /api/v1/auth/email/register
     let email = "audit_email@example.com";
-    let send_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/email/send-code")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({ "email": email }).to_string()))
-        .unwrap();
-    let send_res = app.clone().oneshot(send_req).await.unwrap();
+    let send_res = send_req(&app, "POST", "/api/v1/auth/email/send-code", None, Some(Body::from(json!({ "email": email }).to_string()))).await;
     let send_body = to_bytes(send_res.into_body(), usize::MAX).await.unwrap();
     let send_json: Value = serde_json::from_slice(&send_body).unwrap();
     let debug_code = send_json["debug_code"].as_str().unwrap();
 
-    let email_reg_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/email/register")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
+    let email_reg_res = send_req(&app, "POST", "/api/v1/auth/email/register", None, Some(Body::from(
             json!({
                 "email": email,
                 "code": debug_code,
@@ -386,34 +322,21 @@ async fn test_challenge_argon2id_enforcement_and_zero_password_hash_leakage() {
                 "first_name": "AuditEmail"
             })
             .to_string(),
-        ))
-        .unwrap();
-    let email_reg_res = app.clone().oneshot(email_reg_req).await.unwrap();
+        ))).await;
     assert_eq!(email_reg_res.status(), StatusCode::CREATED);
     let email_reg_body = to_bytes(email_reg_res.into_body(), usize::MAX).await.unwrap();
     let email_reg_json: Value = serde_json::from_slice(&email_reg_body).unwrap();
     assert_no_hash_leakage(&email_reg_json, "POST /api/v1/auth/email/register");
 
     // Audit Endpoint 5: GET /api/v1/auth/alipay/poll/:attempt_id
-    let alipay_start_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/alipay/start")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{}"#))
-        .unwrap();
-    let alipay_start_res = app.clone().oneshot(alipay_start_req).await.unwrap();
+    let alipay_start_res = send_req(&app, "POST", "/api/v1/auth/alipay/start", None, Some(Body::from(r#"{}"#))).await;
     let alipay_start_body = to_bytes(alipay_start_res.into_body(), usize::MAX).await.unwrap();
     let alipay_start_json: Value = serde_json::from_slice(&alipay_start_body).unwrap();
     let attempt_id = alipay_start_json["attempt_id"].as_str().unwrap();
 
     complete_alipay_attempt_for_test(&state, attempt_id, "mock_alipay_user_1001", "支付宝测试用户");
 
-    let poll_req = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id))
-        .body(Body::empty())
-        .unwrap();
-    let poll_res = app.clone().oneshot(poll_req).await.unwrap();
+    let poll_res = send_req(&app, "GET", format!("/api/v1/auth/alipay/poll/{}", attempt_id), None, None).await;
     let poll_body = to_bytes(poll_res.into_body(), usize::MAX).await.unwrap();
     let poll_json: Value = serde_json::from_slice(&poll_body).unwrap();
     assert_no_hash_leakage(&poll_json, "GET /api/v1/auth/alipay/poll/:attempt_id");
@@ -485,13 +408,7 @@ async fn test_challenge_100_concurrent_polls_race_condition() {
     let app = build_router_with_state(state.clone());
 
     // 1. Initiate Alipay OAuth attempt
-    let start_req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/alipay/start")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{}"#))
-        .unwrap();
-    let start_res = app.clone().oneshot(start_req).await.unwrap();
+    let start_res = send_req(&app, "POST", "/api/v1/auth/alipay/start", None, Some(Body::from(r#"{}"#))).await;
     assert_eq!(start_res.status(), StatusCode::OK);
     let start_body = to_bytes(start_res.into_body(), usize::MAX).await.unwrap();
     let start_json: Value = serde_json::from_slice(&start_body).unwrap();
@@ -514,13 +431,7 @@ async fn test_challenge_100_concurrent_polls_race_condition() {
             // Synchronize all tasks to hit at the exact same millisecond
             barrier_clone.wait().await;
 
-            let req = Request::builder()
-                .method("GET")
-                .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id_clone))
-                .body(Body::empty())
-                .unwrap();
-
-            let res = app_clone.oneshot(req).await.unwrap();
+            let res = send_req(&app_clone, "GET", format!("/api/v1/auth/alipay/poll/{}", attempt_id_clone), None, None).await;
             let status = res.status();
             let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
             let json_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -581,22 +492,11 @@ async fn test_challenge_100_concurrent_polls_race_condition() {
     assert!(!winner_token.is_empty());
 
     // Verify token can authenticate
-    let me_req = Request::builder()
-        .method("GET")
-        .uri("/api/v1/auth/me")
-        .header(header::AUTHORIZATION, format!("Bearer {}", winner_token))
-        .body(Body::empty())
-        .unwrap();
-    let me_res = app.clone().oneshot(me_req).await.unwrap();
+    let me_res = send_req(&app, "GET", "/api/v1/auth/me", Some(&format!("Bearer {}", winner_token)), None).await;
     assert_eq!(me_res.status(), StatusCode::OK);
 
     // 6. Verify subsequent 101st request is also 410 GONE
-    let poll_101_req = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id))
-        .body(Body::empty())
-        .unwrap();
-    let poll_101_res = app.clone().oneshot(poll_101_req).await.unwrap();
+    let poll_101_res = send_req(&app, "GET", format!("/api/v1/auth/alipay/poll/{}", attempt_id), None, None).await;
     assert_eq!(poll_101_res.status(), StatusCode::GONE);
 }
 

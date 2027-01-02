@@ -5910,6 +5910,72 @@ impl AppShell {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_checkpoint_activity_topic(
+        &mut self,
+        bot_user_id: i64,
+        topic_id: String,
+        topic_title: String,
+        prompt_preview: String,
+        need_seed: bool,
+        started_ms: i64,
+        ts_ms: i64,
+        is_zh: bool,
+        checkpoint_title: String,
+        detail: String,
+        source_ref: String,
+        cx: &mut Context<Self>,
+    ) {
+        if bot_user_id <= 0 {
+            return;
+        }
+        let store = self.ensure_fabushi_harness().activity_store();
+        let _ = store.upsert_topic(UpsertBotActivityTopicInput {
+            topic_id: topic_id.clone(),
+            bot_id: bot_user_id.to_string(),
+            kind: BotActivityKind::Checkpoint,
+            title: topic_title,
+            summary: detail.clone(),
+            status: BotActivityStatus::Paused,
+            is_scheduled: false,
+            source_ref: Some(topic_id.clone()),
+            created_at_ms: Some(started_ms),
+            updated_at_ms: Some(ts_ms),
+        });
+        if need_seed {
+            let _ = store.record(RecordBotActivityInput {
+                bot_id: bot_user_id.to_string(),
+                kind: BotActivityKind::Chat,
+                title: if is_zh {
+                    "任务已发起".to_string()
+                } else {
+                    "Task initiated".to_string()
+                },
+                detail: prompt_preview,
+                status: BotActivityStatus::Completed,
+                source_ref: Some(topic_id.clone()),
+                topic_id: Some(topic_id.clone()),
+                created_at_ms: Some(started_ms),
+            });
+        }
+        let _ = store.record(RecordBotActivityInput {
+            bot_id: bot_user_id.to_string(),
+            kind: BotActivityKind::Checkpoint,
+            title: checkpoint_title,
+            detail,
+            status: BotActivityStatus::Paused,
+            source_ref: Some(source_ref),
+            topic_id: Some(topic_id),
+            created_at_ms: Some(ts_ms),
+        });
+        if self
+            .active_fabushi_bot_for_fusion(cx)
+            .is_some_and(|fab| fab.bot_user_id == bot_user_id)
+        {
+            self.refresh_active_bot_fusion_snapshot(cx);
+        }
+    }
+
     /// Finalizes `(bot_id, topic_id)` in SQLite `BotActivityStore` if no live local turn and no
     /// live background watch still owns `topic_id`, refreshing the active fusion snapshot on change.
     pub(crate) fn finalize_activity_topic_if_orphaned(
@@ -10313,58 +10379,6 @@ impl AppShell {
         );
     }
 
-    /// Multimodal variant of [`Self::spawn_local_fabushi_turn`] that attaches base64-encoded
-    /// images (from pasted screenshots or uploaded photos) directly to the Hermes LLM turn.
-    pub fn spawn_local_fabushi_turn_with_images(
-        &mut self,
-        chat_id: u64,
-        target: LocalFabushiBotTarget,
-        explicit_session_id: Option<String>,
-        prompt: String,
-        images: Vec<fabushi_agent::hermes::HermesImageAttachment>,
-        cx: &mut Context<Self>,
-    ) {
-        let inferred_thread = explicit_session_id
-            .as_deref()
-            .and_then(extract_thread_id_from_local_session_id);
-        self.spawn_local_fabushi_turn_with_attachments_in_thread(
-            chat_id,
-            inferred_thread,
-            target,
-            explicit_session_id,
-            prompt,
-            images,
-            Vec::new(),
-            cx,
-        );
-    }
-
-    /// Full multimodal + file/voice attachment variant of [`Self::spawn_local_fabushi_turn`].
-    pub fn spawn_local_fabushi_turn_with_attachments(
-        &mut self,
-        chat_id: u64,
-        target: LocalFabushiBotTarget,
-        explicit_session_id: Option<String>,
-        prompt: String,
-        images: Vec<fabushi_agent::hermes::HermesImageAttachment>,
-        attachments: Vec<LocalTurnAttachment>,
-        cx: &mut Context<Self>,
-    ) {
-        let inferred_thread = explicit_session_id
-            .as_deref()
-            .and_then(extract_thread_id_from_local_session_id);
-        self.spawn_local_fabushi_turn_with_attachments_in_thread(
-            chat_id,
-            inferred_thread,
-            target,
-            explicit_session_id,
-            prompt,
-            images,
-            attachments,
-            cx,
-        );
-    }
-
     /// Thread-scoped full multimodal + file/voice attachment local Fabushi Bot turn runner.
     /// Copies every attached file/audio/voice into the target bot's workspace directory so tools
     /// (`read_file`, `search_files`, `terminal`, `execute_code`, `speech_to_text`) can inspect
@@ -11632,6 +11646,25 @@ impl AppShell {
                 }
             };
 
+            let release_turn_slots = || {
+                {
+                    let mut guard = active_turns_arc.lock();
+                    if guard
+                        .get(&turn_key)
+                        .is_some_and(|(seq, _)| *seq == turn_seq)
+                    {
+                        guard.remove(&turn_key);
+                    }
+                }
+                let mut tguard = active_turn_topics_arc.lock();
+                if tguard
+                    .get(&turn_key)
+                    .is_some_and(|(seq, _, _)| *seq == turn_seq)
+                {
+                    tguard.remove(&turn_key);
+                }
+            };
+
             while let Some(item) = ev_rx.recv().await {
                 if !is_current_turn() {
                     break;
@@ -12780,24 +12813,7 @@ impl AppShell {
                         ..
                     }) => {
                         turn_finished = true;
-                        {
-                            let mut guard = active_turns_arc.lock();
-                            if guard
-                                .get(&turn_key)
-                                .is_some_and(|(seq, _)| *seq == turn_seq)
-                            {
-                                guard.remove(&turn_key);
-                            }
-                        }
-                        {
-                            let mut tguard = active_turn_topics_arc.lock();
-                            if tguard
-                                .get(&turn_key)
-                                .is_some_and(|(seq, _, _)| *seq == turn_seq)
-                            {
-                                tguard.remove(&turn_key);
-                            }
-                        }
+                        release_turn_slots();
                         if !is_current_turn() {
                             if activity_topic_created && bot_user_id > 0 {
                                 let orphan_tid = activity_topic_id.clone();
@@ -13368,57 +13384,24 @@ impl AppShell {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
-                            if bot_user_id > 0 {
-                                let store = shell.ensure_fabushi_harness().activity_store();
-                                let _ = store.upsert_topic(UpsertBotActivityTopicInput {
-                                    topic_id: tid.clone(),
-                                    bot_id: bot_user_id.to_string(),
-                                    kind: BotActivityKind::Checkpoint,
-                                    title: ttitle,
-                                    summary: host_summary.clone(),
-                                    status: BotActivityStatus::Paused,
-                                    is_scheduled: false,
-                                    source_ref: Some(tid.clone()),
-                                    created_at_ms: Some(activity_topic_started_ms),
-                                    updated_at_ms: Some(ts_ms),
-                                });
-                                if need_seed {
-                                    let _ = store.record(RecordBotActivityInput {
-                                        bot_id: bot_user_id.to_string(),
-                                        kind: BotActivityKind::Chat,
-                                        title: if is_zh {
-                                            "任务已发起".to_string()
-                                        } else {
-                                            "Task initiated".to_string()
-                                        },
-                                        detail: tprompt,
-                                        status: BotActivityStatus::Completed,
-                                        source_ref: Some(tid.clone()),
-                                        topic_id: Some(tid.clone()),
-                                        created_at_ms: Some(activity_topic_started_ms),
-                                    });
-                                }
-                                let _ = store.record(RecordBotActivityInput {
-                                    bot_id: bot_user_id.to_string(),
-                                    kind: BotActivityKind::Checkpoint,
-                                    title: if is_zh {
-                                        "需要确认浏览器访问权限".to_string()
-                                    } else {
-                                        "Browser domain approval required".to_string()
-                                    },
-                                    detail: host_summary,
-                                    status: BotActivityStatus::Paused,
-                                    source_ref: Some("browser_domain_approval".to_string()),
-                                    topic_id: Some(tid),
-                                    created_at_ms: Some(ts_ms),
-                                });
-                                if shell
-                                    .active_fabushi_bot_for_fusion(cx)
-                                    .is_some_and(|fab| fab.bot_user_id == bot_user_id)
-                                {
-                                    shell.refresh_active_bot_fusion_snapshot(cx);
-                                }
-                            }
+                            shell.record_checkpoint_activity_topic(
+                                bot_user_id,
+                                tid,
+                                ttitle,
+                                tprompt,
+                                need_seed,
+                                activity_topic_started_ms,
+                                ts_ms,
+                                is_zh,
+                                if is_zh {
+                                    "需要确认浏览器访问权限".to_string()
+                                } else {
+                                    "Browser domain approval required".to_string()
+                                },
+                                host_summary,
+                                "browser_domain_approval".to_string(),
+                                cx,
+                            );
                             shell.handle_browser_domain_approval_requested_in_thread(
                                 Some(chat_id),
                                 thread_clone,
@@ -13510,57 +13493,24 @@ impl AppShell {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
-                            if bot_user_id > 0 {
-                                let store = shell.ensure_fabushi_harness().activity_store();
-                                let _ = store.upsert_topic(UpsertBotActivityTopicInput {
-                                    topic_id: tid.clone(),
-                                    bot_id: bot_user_id.to_string(),
-                                    kind: BotActivityKind::Checkpoint,
-                                    title: ttitle,
-                                    summary: reason_summary.clone(),
-                                    status: BotActivityStatus::Paused,
-                                    is_scheduled: false,
-                                    source_ref: Some(tid.clone()),
-                                    created_at_ms: Some(activity_topic_started_ms),
-                                    updated_at_ms: Some(ts_ms),
-                                });
-                                if need_seed {
-                                    let _ = store.record(RecordBotActivityInput {
-                                        bot_id: bot_user_id.to_string(),
-                                        kind: BotActivityKind::Chat,
-                                        title: if is_zh {
-                                            "任务已发起".to_string()
-                                        } else {
-                                            "Task initiated".to_string()
-                                        },
-                                        detail: tprompt,
-                                        status: BotActivityStatus::Completed,
-                                        source_ref: Some(tid.clone()),
-                                        topic_id: Some(tid.clone()),
-                                        created_at_ms: Some(activity_topic_started_ms),
-                                    });
-                                }
-                                let _ = store.record(RecordBotActivityInput {
-                                    bot_id: bot_user_id.to_string(),
-                                    kind: BotActivityKind::Checkpoint,
-                                    title: if is_zh {
-                                        "需要人工接管浏览器".to_string()
-                                    } else {
-                                        "Human browser takeover required".to_string()
-                                    },
-                                    detail: reason_summary,
-                                    status: BotActivityStatus::Paused,
-                                    source_ref: Some("browser_takeover".to_string()),
-                                    topic_id: Some(tid),
-                                    created_at_ms: Some(ts_ms),
-                                });
-                                if shell
-                                    .active_fabushi_bot_for_fusion(cx)
-                                    .is_some_and(|fab| fab.bot_user_id == bot_user_id)
-                                {
-                                    shell.refresh_active_bot_fusion_snapshot(cx);
-                                }
-                            }
+                            shell.record_checkpoint_activity_topic(
+                                bot_user_id,
+                                tid,
+                                ttitle,
+                                tprompt,
+                                need_seed,
+                                activity_topic_started_ms,
+                                ts_ms,
+                                is_zh,
+                                if is_zh {
+                                    "需要人工接管浏览器".to_string()
+                                } else {
+                                    "Human browser takeover required".to_string()
+                                },
+                                reason_summary,
+                                "browser_takeover".to_string(),
+                                cx,
+                            );
                             shell.handle_browser_structured_takeover_requested_in_thread(
                                 Some(chat_id),
                                 thread_clone,
@@ -13601,71 +13551,38 @@ impl AppShell {
                             if !fence.is_valid(shell) || !is_current_turn() {
                                 return;
                             }
-                            if bot_user_id > 0 {
-                                let store = shell.ensure_fabushi_harness().activity_store();
-                                let _ = store.upsert_topic(UpsertBotActivityTopicInput {
-                                    topic_id: tid.clone(),
-                                    bot_id: bot_user_id.to_string(),
-                                    kind: BotActivityKind::Checkpoint,
-                                    title: ttitle,
-                                    summary: approval_detail.clone(),
-                                    status: BotActivityStatus::Paused,
-                                    is_scheduled: false,
-                                    source_ref: Some(tid.clone()),
-                                    created_at_ms: Some(activity_topic_started_ms),
-                                    updated_at_ms: Some(ts_ms),
-                                });
-                                if need_seed {
-                                    let _ = store.record(RecordBotActivityInput {
-                                        bot_id: bot_user_id.to_string(),
-                                        kind: BotActivityKind::Chat,
-                                        title: if is_zh {
-                                            "任务已发起".to_string()
-                                        } else {
-                                            "Task initiated".to_string()
-                                        },
-                                        detail: tprompt,
-                                        status: BotActivityStatus::Completed,
-                                        source_ref: Some(tid.clone()),
-                                        topic_id: Some(tid.clone()),
-                                        created_at_ms: Some(activity_topic_started_ms),
-                                    });
-                                }
-                                let _ = store.record(RecordBotActivityInput {
-                                    bot_id: bot_user_id.to_string(),
-                                    kind: BotActivityKind::Checkpoint,
-                                    title: if is_zh {
-                                        format!(
-                                            "等待审批：{}",
-                                            humanize_tool_activity_title(
-                                                &approval_tool_ref,
-                                                Some(&approval_tool_ref),
-                                                true
-                                            )
+                            shell.record_checkpoint_activity_topic(
+                                bot_user_id,
+                                tid,
+                                ttitle,
+                                tprompt,
+                                need_seed,
+                                activity_topic_started_ms,
+                                ts_ms,
+                                is_zh,
+                                if is_zh {
+                                    format!(
+                                        "等待审批：{}",
+                                        humanize_tool_activity_title(
+                                            &approval_tool_ref,
+                                            Some(&approval_tool_ref),
+                                            true
                                         )
-                                    } else {
-                                        format!(
-                                            "Approval needed: {}",
-                                            humanize_tool_activity_title(
-                                                &approval_tool_ref,
-                                                Some(&approval_tool_ref),
-                                                false
-                                            )
+                                    )
+                                } else {
+                                    format!(
+                                        "Approval needed: {}",
+                                        humanize_tool_activity_title(
+                                            &approval_tool_ref,
+                                            Some(&approval_tool_ref),
+                                            false
                                         )
-                                    },
-                                    detail: approval_detail,
-                                    status: BotActivityStatus::Paused,
-                                    source_ref: Some(approval_tool_ref),
-                                    topic_id: Some(tid),
-                                    created_at_ms: Some(ts_ms),
-                                });
-                                if shell
-                                    .active_fabushi_bot_for_fusion(cx)
-                                    .is_some_and(|fab| fab.bot_user_id == bot_user_id)
-                                {
-                                    shell.refresh_active_bot_fusion_snapshot(cx);
-                                }
-                            }
+                                    )
+                                },
+                                approval_detail,
+                                approval_tool_ref,
+                                cx,
+                            );
                             shell.handle_local_tool_approval_required(
                                 chat_id,
                                 thread_clone,
@@ -13685,24 +13602,7 @@ impl AppShell {
                     }
                     Ok(HermesEvent::Error { message, .. }) | Err(message) => {
                         turn_finished = true;
-                        {
-                            let mut guard = active_turns_arc.lock();
-                            if guard
-                                .get(&turn_key)
-                                .is_some_and(|(seq, _)| *seq == turn_seq)
-                            {
-                                guard.remove(&turn_key);
-                            }
-                        }
-                        {
-                            let mut tguard = active_turn_topics_arc.lock();
-                            if tguard
-                                .get(&turn_key)
-                                .is_some_and(|(seq, _, _)| *seq == turn_seq)
-                            {
-                                tguard.remove(&turn_key);
-                            }
-                        }
+                        release_turn_slots();
                         if !is_current_turn() {
                             if activity_topic_created && bot_user_id > 0 {
                                 let orphan_tid = activity_topic_id.clone();
@@ -13906,24 +13806,7 @@ impl AppShell {
             // Defensive cleanup if the stream dropped without Done or Error.
             // Skip UI resets if a newer turn already superseded this `turn_seq` on `turn_key`.
             if !turn_finished {
-                {
-                    let mut guard = active_turns_arc.lock();
-                    if guard
-                        .get(&turn_key)
-                        .is_some_and(|(seq, _)| *seq == turn_seq)
-                    {
-                        guard.remove(&turn_key);
-                    }
-                }
-                {
-                    let mut tguard = active_turn_topics_arc.lock();
-                    if tguard
-                        .get(&turn_key)
-                        .is_some_and(|(seq, _, _)| *seq == turn_seq)
-                    {
-                        tguard.remove(&turn_key);
-                    }
-                }
+                release_turn_slots();
                 if !is_current_turn() {
                     if activity_topic_created && bot_user_id > 0 {
                         let orphan_tid = activity_topic_id.clone();

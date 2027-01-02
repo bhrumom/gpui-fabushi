@@ -710,6 +710,24 @@ fn row_to_mini_app_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<MiniAppS
 const BOT_COLS: &str = "bot_user_id, owner_user_id, username, display_name, bot_token, description, about, ai_persona, menu_button_text, menu_button_url, is_official, is_inline, allow_attach_menu, attach_peer_types_json, commands_json, created_at, updated_at, agent_id, avatar_shape, avatar_color, preferred_model, thinking_level, approval_mode, toolset_preset, menu_button_type, has_main_app, main_app_short_name, privacy_policy_url, has_settings, can_join_groups, webhook_url, webhook_secret_token, is_standard_bot, coding_agent_json, can_read_all_group_messages, webhook_last_error_date, webhook_last_error_message, webhook_allowed_updates_json, webhook_max_connections";
 const MINIAPP_COLS: &str = "app_id, bot_user_id, bot_username, short_name, title, description, category, icon_emoji, web_url, ui_schema_json, peer_types_json, is_published, is_attach_enabled, install_count, created_by_nl, created_at, updated_at, header_color, background_color, capability_manifest_json, manifest_url, discovered_tools_json, discovered_resources_json, capabilities_updated_at";
 
+fn select_bot_by_id(conn: &rusqlite::Connection, bot_user_id: i64) -> rusqlite::Result<BotRegistryRecord> {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let sql = SQL.get_or_init(|| format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"));
+    conn.prepare_cached(sql)?.query_row(params![bot_user_id], row_to_bot)
+}
+
+fn select_miniapp_by_id(conn: &rusqlite::Connection, app_id: &str) -> rusqlite::Result<MiniAppRecord> {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let sql = SQL.get_or_init(|| format!("SELECT {MINIAPP_COLS} FROM mini_apps WHERE app_id = ?1"));
+    conn.prepare_cached(sql)?.query_row(params![app_id], row_to_mini_app)
+}
+
+fn select_bot_by_token(conn: &rusqlite::Connection, token: &str) -> rusqlite::Result<BotRegistryRecord> {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let sql = SQL.get_or_init(|| format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_token = ?1"));
+    conn.prepare_cached(sql)?.query_row(params![token], row_to_bot)
+}
+
 impl ServerDatabase {
     /// Seeds ONLY official @BotFather (777_001) idempotently and unpublishes any legacy built-in demo Mini Apps.
     pub fn seed_botfather_and_flagship_apps(&self) -> Result<()> {
@@ -929,11 +947,7 @@ impl ServerDatabase {
                 ],
             ).map_db()?;
 
-            tx.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            ).map_db()
+            select_bot_by_id(tx, bot_user_id).map_db()
         })
     }
 
@@ -1041,11 +1055,7 @@ impl ServerDatabase {
             ],
         ).map_db()?;
 
-        tx.query_row(
-            &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-            params![bot_user_id],
-            row_to_bot,
-        )
+        select_bot_by_id(tx, bot_user_id)
         .map_db()
     }
 
@@ -1053,11 +1063,7 @@ impl ServerDatabase {
         tx: &rusqlite::Transaction<'_>,
         bot_user_id: i64,
     ) -> Result<Option<BotRegistryRecord>> {
-        tx.query_row(
-            &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-            params![bot_user_id],
-            row_to_bot,
-        )
+        select_bot_by_id(tx, bot_user_id)
         .optional()
         .map_db()
     }
@@ -1068,11 +1074,7 @@ impl ServerDatabase {
             return Ok(None);
         }
         self.pool.with_reader(|conn| {
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_token = ?1"),
-                params![clean],
-                row_to_bot,
-            )
+            select_bot_by_token(conn, clean)
             .optional()
             .map_db()
         })
@@ -1080,11 +1082,7 @@ impl ServerDatabase {
 
     pub fn get_bot_by_user_id(&self, bot_user_id: i64) -> Result<Option<BotRegistryRecord>> {
         self.pool.with_reader(|conn| {
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            )
+            select_bot_by_id(conn, bot_user_id)
             .optional()
             .map_db()
         })
@@ -1212,11 +1210,7 @@ impl ServerDatabase {
                 params![new_token, now_ms, bot_user_id],
             )
             .map_db()?;
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            )
+            select_bot_by_id(conn, bot_user_id)
             .map_db()
         })
     }
@@ -1269,11 +1263,7 @@ impl ServerDatabase {
                 params![name, now_ms, bot_user_id],
             ).map_db()?;
             Self::sync_bot_display_name_to_chats_and_contacts_in_tx(tx, bot_user_id, name, now_ms)?;
-            tx.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            ).map_db()
+            select_bot_by_id(tx, bot_user_id).map_db()
         })
     }
 
@@ -1295,11 +1285,7 @@ impl ServerDatabase {
                 params![desc, now_ms, bot_user_id],
             )
             .map_db()?;
-            tx.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            )
+            select_bot_by_id(tx, bot_user_id)
             .map_db()
         })
     }
@@ -1313,11 +1299,7 @@ impl ServerDatabase {
                 params![ab, now_ms, bot_user_id],
             )
             .map_db()?;
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            )
+            select_bot_by_id(conn, bot_user_id)
             .map_db()
         })
     }
@@ -1333,11 +1315,7 @@ impl ServerDatabase {
                 "UPDATE bots_registry SET commands_json = ?1, updated_at = ?2 WHERE bot_user_id = ?3",
                 params![commands_json, now_ms, bot_user_id],
             ).map_db()?;
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            ).map_db()
+            select_bot_by_id(conn, bot_user_id).map_db()
         })
     }
 
@@ -1359,11 +1337,7 @@ impl ServerDatabase {
                 "UPDATE bots_registry SET menu_button_type = ?1, menu_button_text = ?2, menu_button_url = ?3, updated_at = ?4 WHERE bot_user_id = ?5",
                 params![norm_type, text.trim(), url.trim(), now_ms, bot_user_id],
             ).map_db()?;
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            ).map_db()
+            select_bot_by_id(conn, bot_user_id).map_db()
         })
     }
 
@@ -1379,11 +1353,7 @@ impl ServerDatabase {
                 "UPDATE bots_registry SET has_main_app = ?1, main_app_short_name = ?2, updated_at = ?3 WHERE bot_user_id = ?4",
                 params![has_main_app as i64, main_app_short_name.trim(), now_ms, bot_user_id],
             ).map_db()?;
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            ).map_db()
+            select_bot_by_id(conn, bot_user_id).map_db()
         })
     }
 
@@ -1398,11 +1368,7 @@ impl ServerDatabase {
                 "UPDATE bots_registry SET privacy_policy_url = ?1, updated_at = ?2 WHERE bot_user_id = ?3",
                 params![privacy_policy_url.trim(), now_ms, bot_user_id],
             ).map_db()?;
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            ).map_db()
+            select_bot_by_id(conn, bot_user_id).map_db()
         })
     }
 
@@ -1418,11 +1384,7 @@ impl ServerDatabase {
                 params![is_inline as i64, now_ms, bot_user_id],
             )
             .map_db()?;
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            )
+            select_bot_by_id(conn, bot_user_id)
             .map_db()
         })
     }
@@ -1591,11 +1553,7 @@ impl ServerDatabase {
                 .map_db()?;
             }
 
-            tx.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            )
+            select_bot_by_id(tx, bot_user_id)
             .map_db()
         })
     }
@@ -1611,11 +1569,7 @@ impl ServerDatabase {
                 "UPDATE bots_registry SET coding_agent_json = ?1, updated_at = ?2 WHERE bot_user_id = ?3",
                 params![json, now_ms, bot_user_id],
             ).map_db()?;
-            tx.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            ).map_db()
+            select_bot_by_id(tx, bot_user_id).map_db()
         })
     }
 
@@ -1641,11 +1595,7 @@ impl ServerDatabase {
             let Some((username_opt, first_name, last_name, bio, is_bot)) = user_row else { return Ok(None); };
             if is_bot == 0 { return Ok(None); }
 
-            let existing: Option<BotRegistryRecord> = tx.query_row(
-                    &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                    params![bot_user_id],
-                    row_to_bot,
-                ).optional().map_db()?;
+            let existing: Option<BotRegistryRecord> = select_bot_by_id(tx, bot_user_id).optional().map_db()?;
 
             if let Some(rec) = existing {
                 if !rec.agent_id.trim().is_empty()
@@ -1670,11 +1620,7 @@ impl ServerDatabase {
                        WHERE bot_user_id = ?4"#,
                     params![derived_id, derived_shape, derived_color, bot_user_id],
                 ).map_db()?;
-                return tx.query_row(
-                        &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                        params![bot_user_id],
-                        row_to_bot,
-                    ).optional().map_db();
+                return select_bot_by_id(tx, bot_user_id).optional().map_db();
             }
 
             let raw_un = username_opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -1725,11 +1671,7 @@ impl ServerDatabase {
                 ],
             ).map_db()?;
 
-            tx.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            ).optional().map_db()
+            select_bot_by_id(tx, bot_user_id).optional().map_db()
         })
     }
 
@@ -1851,7 +1793,7 @@ impl ServerDatabase {
     pub fn list_all_bot_user_ids_from_users(&self) -> Result<Vec<i64>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare("SELECT user_id FROM users WHERE is_bot = 1 ORDER BY user_id ASC")
+                .prepare_cached("SELECT user_id FROM users WHERE is_bot = 1 ORDER BY user_id ASC")
                 .map_db()?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, i64>(0))
@@ -1891,7 +1833,7 @@ impl ServerDatabase {
 
             // Remove 1:1 companion DM chats involving this bot so dead DMs and welcome messages disappear
             let companion_chat_ids: Vec<i64> = {
-                let mut stmt = tx.prepare(
+                let mut stmt = tx.prepare_cached(
                         r#"SELECT DISTINCT c.chat_id
                            FROM chats c
                            LEFT JOIN chat_members cm ON cm.chat_id = c.chat_id
@@ -2183,11 +2125,7 @@ impl ServerDatabase {
                 ).map_db()?;
             }
 
-            tx.query_row(
-                &format!("SELECT {MINIAPP_COLS} FROM mini_apps WHERE app_id = ?1"),
-                params![app_id],
-                row_to_mini_app,
-            ).map_db()
+            select_miniapp_by_id(tx, &app_id).map_db()
         })
     }
 
@@ -2215,11 +2153,7 @@ impl ServerDatabase {
             return Ok(None);
         }
         self.pool.with_reader(|conn| {
-            conn.query_row(
-                &format!("SELECT {MINIAPP_COLS} FROM mini_apps WHERE app_id = ?1"),
-                params![clean],
-                row_to_mini_app,
-            )
+            select_miniapp_by_id(conn, clean)
             .optional()
             .map_db()
         })
@@ -2248,11 +2182,7 @@ impl ServerDatabase {
                 params![capability_manifest_json, manifest_url.trim(), now_ms, app_id],
             )
             .map_db()?;
-            conn.query_row(
-                &format!("SELECT {MINIAPP_COLS} FROM mini_apps WHERE app_id = ?1"),
-                params![app_id],
-                row_to_mini_app,
-            )
+            select_miniapp_by_id(conn, app_id)
             .map_db()
         })
     }
@@ -2290,11 +2220,7 @@ impl ServerDatabase {
                 params![tools_json, resources_json, now_ms, app_id],
             )
             .map_db()?;
-            conn.query_row(
-                &format!("SELECT {MINIAPP_COLS} FROM mini_apps WHERE app_id = ?1"),
-                params![app_id],
-                row_to_mini_app,
-            )
+            select_miniapp_by_id(conn, app_id)
             .map_db()
         })
     }
@@ -2312,7 +2238,7 @@ impl ServerDatabase {
 
     pub fn list_mini_apps_by_owner(&self, owner_user_id: i64) -> Result<Vec<MiniAppRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT m.app_id, m.bot_user_id, m.bot_username, m.short_name, m.title, m.description, m.category, m.icon_emoji, m.web_url, m.ui_schema_json, m.peer_types_json, m.is_published, m.is_attach_enabled, m.install_count, m.created_by_nl, m.created_at, m.updated_at, m.header_color, m.background_color, m.capability_manifest_json, m.manifest_url, m.discovered_tools_json, m.discovered_resources_json, m.capabilities_updated_at
                      FROM mini_apps m
                      JOIN bots_registry b ON b.bot_user_id = m.bot_user_id
@@ -2630,7 +2556,7 @@ impl ServerDatabase {
         user_id: i64,
     ) -> Result<Vec<(MiniAppRecord, UserMiniAppRecord, BotRegistryRecord)>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"SELECT m.app_id, m.bot_user_id, m.bot_username, m.short_name, m.title, m.description, m.category, m.icon_emoji, m.web_url, m.ui_schema_json, m.peer_types_json, m.is_published, m.is_attach_enabled, m.install_count, m.created_by_nl, m.created_at, m.updated_at, m.header_color, m.background_color, m.capability_manifest_json, m.manifest_url, m.discovered_tools_json, m.discovered_resources_json, m.capabilities_updated_at,
                               u.user_id, u.app_id, u.bot_user_id, u.companion_chat_id, u.allow_write_access, u.installed_at, u.last_launched_at,
                               b.bot_user_id, b.owner_user_id, b.username, b.display_name, b.bot_token, b.description, b.about, b.ai_persona, b.menu_button_text, b.menu_button_url, b.is_official, b.is_inline, b.allow_attach_menu, b.attach_peer_types_json, b.commands_json, b.created_at, b.updated_at, b.agent_id, b.avatar_shape, b.avatar_color, b.preferred_model, b.thinking_level, b.approval_mode, b.toolset_preset, b.menu_button_type, b.has_main_app, b.main_app_short_name, b.privacy_policy_url, b.has_settings, b.can_join_groups, b.webhook_url, b.webhook_secret_token, b.is_standard_bot, b.coding_agent_json, b.can_read_all_group_messages, b.webhook_last_error_date, b.webhook_last_error_message, b.webhook_allowed_updates_json, b.webhook_max_connections
@@ -2888,7 +2814,7 @@ impl ServerDatabase {
         bot_user_id: i64,
     ) -> Result<BTreeMap<String, String>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT storage_key, storage_value FROM mini_app_cloud_storage WHERE user_id = ?1 AND bot_user_id = ?2 ORDER BY storage_key ASC",
                 ).map_db()?;
             let rows = stmt.query_map(params![user_id, bot_user_id], |r| {
@@ -2904,7 +2830,7 @@ impl ServerDatabase {
         bot_user_id: i64,
     ) -> Result<Vec<CloudStorageItem>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT storage_key, storage_value, updated_at FROM mini_app_cloud_storage WHERE user_id = ?1 AND bot_user_id = ?2 ORDER BY storage_key ASC",
                 ).map_db()?;
             let rows = stmt.query_map(params![user_id, bot_user_id], |r| {
@@ -2938,7 +2864,7 @@ impl ServerDatabase {
         self.pool.with_transaction(|tx| {
             let mut existing = BTreeMap::new();
             {
-                let mut stmt = tx.prepare(
+                let mut stmt = tx.prepare_cached(
                         "SELECT storage_key, storage_value FROM mini_app_cloud_storage WHERE user_id = ?1 AND bot_user_id = ?2",
                     ).map_db()?;
                 let mut rows = stmt.query(params![user_id, bot_user_id]).map_db()?;
@@ -3155,7 +3081,7 @@ impl ServerDatabase {
     ) -> Result<Vec<(MiniAppRecord, i64)>> {
         let lim = limit.clamp(1, 100) as i64;
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT m.app_id, m.bot_user_id, m.bot_username, m.short_name, m.title, m.description, m.category, m.icon_emoji, m.web_url, m.ui_schema_json, m.peer_types_json, m.is_published, m.is_attach_enabled, m.install_count, m.created_by_nl, m.created_at, m.updated_at, m.header_color, m.background_color, m.capability_manifest_json, m.manifest_url, m.discovered_tools_json, m.discovered_resources_json, m.capabilities_updated_at, e.last_launched_at
                      FROM mini_app_usage_events e
                      JOIN mini_apps m ON m.app_id = e.app_id
@@ -3286,7 +3212,7 @@ impl ServerDatabase {
             }
             let min_id = offset.unwrap_or(0);
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT update_id, bot_user_id, payload_json, created_at_ms
                      FROM bot_api_updates
                      WHERE bot_user_id = ?1 AND update_id >= ?2
@@ -3345,11 +3271,7 @@ impl ServerDatabase {
                 "UPDATE bots_registry SET can_read_all_group_messages = ?1, updated_at = ?2 WHERE bot_user_id = ?3",
                 params![can_read_all_group_messages as i64, now_ms, bot_user_id],
             ).map_db()?;
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            ).map_db()
+            select_bot_by_id(conn, bot_user_id).map_db()
         })
     }
 
@@ -3384,11 +3306,7 @@ impl ServerDatabase {
                 ],
             )
             .map_db()?;
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            )
+            select_bot_by_id(conn, bot_user_id)
             .map_db()
         })
     }
@@ -3430,11 +3348,7 @@ impl ServerDatabase {
                 "UPDATE bots_registry SET owner_user_id = ?1, updated_at = ?2 WHERE bot_user_id = ?3",
                 params![new_owner_user_id, now_ms, bot_user_id],
             ).map_db()?;
-            conn.query_row(
-                &format!("SELECT {BOT_COLS} FROM bots_registry WHERE bot_user_id = ?1"),
-                params![bot_user_id],
-                row_to_bot,
-            ).map_db()
+            select_bot_by_id(conn, bot_user_id).map_db()
         })
     }
 
@@ -3502,7 +3416,7 @@ impl ServerDatabase {
 
     pub fn list_bot_localized_info(&self, bot_user_id: i64) -> Result<Vec<BotLocalizedInfoRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT bot_user_id, language_code, name, description, short_description, updated_at_ms FROM bot_localized_info WHERE bot_user_id = ?1 ORDER BY language_code ASC",
                 ).map_db()?;
             let rows = stmt.query_map(params![bot_user_id], |r| {
@@ -3578,7 +3492,7 @@ impl ServerDatabase {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT preview_id, bot_user_id, language_code, kind, file_id, caption, is_story, sort_order, created_at_ms
                      FROM bot_media_previews
                      WHERE bot_user_id = ?1 AND (?2 IS NULL OR language_code = ?2)
@@ -3634,7 +3548,7 @@ impl ServerDatabase {
             }
             let min_id = offset.unwrap_or(0);
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT update_id, bot_user_id, payload_json, created_at_ms
                      FROM bot_api_updates
                      WHERE bot_user_id = ?1 AND update_id >= ?2

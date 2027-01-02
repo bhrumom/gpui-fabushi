@@ -179,7 +179,7 @@ impl ServerDatabase {
 
     pub fn list_wallet_transactions(&self, user_id: UserId) -> Result<Vec<WalletTransactionDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare("SELECT tx_id, peer_user_id, kind, amount_stars, description, created_at_ms FROM wallet_transactions WHERE user_id = ?1 ORDER BY created_at_ms DESC LIMIT 100").map_db()?;
+            let mut stmt = conn.prepare_cached("SELECT tx_id, peer_user_id, kind, amount_stars, description, created_at_ms FROM wallet_transactions WHERE user_id = ?1 ORDER BY created_at_ms DESC LIMIT 100").map_db()?;
             let rows = stmt.query_map(params![user_id.0 as i64], |r| Ok(WalletTransactionDto {
                 tx_id: r.get(0)?,
                 peer_user_id: r.get::<_, Option<i64>>(1)?.map(|v| v as u64),
@@ -202,11 +202,11 @@ impl ServerDatabase {
             let prev_7d: u64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND deleted_at_ms IS NULL AND date_ms >= ?2 AND date_ms < ?3", params![chat_id.0, fourteen_days_ms, seven_days_ms], |r| r.get::<_, i64>(0)).map_db()? as u64;
             let total_reactions: u64 = conn.query_row("SELECT COUNT(*) FROM message_reactions WHERE chat_id = ?1", params![chat_id.0], |r| r.get::<_, i64>(0)).map_db()? as u64;
             let active_posters_7d: u64 = conn.query_row("SELECT COUNT(DISTINCT sender_id) FROM messages WHERE chat_id = ?1 AND deleted_at_ms IS NULL AND date_ms >= ?2", params![chat_id.0, seven_days_ms], |r| r.get::<_, i64>(0)).map_db()? as u64;
-            let mut st_day = conn.prepare("SELECT date(date_ms / 1000, 'unixepoch') AS d, MIN(date_ms), COUNT(*), COUNT(DISTINCT sender_id) FROM messages WHERE chat_id = ?1 AND deleted_at_ms IS NULL GROUP BY d ORDER BY d ASC LIMIT 30").map_db()?;
+            let mut st_day = conn.prepare_cached("SELECT date(date_ms / 1000, 'unixepoch') AS d, MIN(date_ms), COUNT(*), COUNT(DISTINCT sender_id) FROM messages WHERE chat_id = ?1 AND deleted_at_ms IS NULL GROUP BY d ORDER BY d ASC LIMIT 30").map_db()?;
             let daily_series = st_day.query_map(params![chat_id.0], |r| Ok(DailyStatPoint {
                 day: r.get(0)?, timestamp_ms: r.get(1)?, messages: r.get::<_, i64>(2)? as u64, reactions: 0, active_senders: r.get::<_, i64>(3)? as u64,
             })).map_db()?.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
-            let mut st_em = conn.prepare("SELECT emoji, COUNT(*) AS c FROM message_reactions WHERE chat_id = ?1 GROUP BY emoji ORDER BY c DESC LIMIT 10").map_db()?;
+            let mut st_em = conn.prepare_cached("SELECT emoji, COUNT(*) AS c FROM message_reactions WHERE chat_id = ?1 GROUP BY emoji ORDER BY c DESC LIMIT 10").map_db()?;
             let top_emojis = st_em.query_map(params![chat_id.0], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))
                 .map_db()?.collect::<std::result::Result<Vec<_>, _>>().map_db()?;
             let growth_rate_pct = if prev_7d == 0 { if messages_last_7d > 0 { 100.0 } else { 0.0 } } else { ((messages_last_7d as f64 - prev_7d as f64) / prev_7d as f64) * 100.0 };
@@ -251,7 +251,7 @@ impl ServerDatabase {
     pub fn list_user_member_chat_ids(&self, user_id: UserId) -> Result<Vec<ChatId>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare("SELECT chat_id FROM chat_members WHERE user_id = ?1 AND LOWER(TRIM(role)) NOT IN ('kicked', 'banned', 'left') UNION SELECT chat_id FROM chats WHERE creator_id = ?1")
+                .prepare_cached("SELECT chat_id FROM chat_members WHERE user_id = ?1 AND LOWER(TRIM(role)) NOT IN ('kicked', 'banned', 'left') UNION SELECT chat_id FROM chats WHERE creator_id = ?1")
                 .map_db()?;
             let rows = stmt.query_map(params![user_id.0 as i64], |r| Ok(ChatId(r.get(0)?))).map_db()?;
             rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
@@ -264,7 +264,7 @@ impl ServerDatabase {
     ) -> Result<Vec<(i64, i64, u64, i64, String, Option<String>)>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare("SELECT message_id, chat_id, sender_id, date_ms, content_json, media_type FROM messages WHERE deleted_at_ms IS NULL AND content_json NOT LIKE '%\"type\":\"Encrypted\"%' ORDER BY date_ms DESC LIMIT ?1")
+                .prepare_cached("SELECT message_id, chat_id, sender_id, date_ms, content_json, media_type FROM messages WHERE deleted_at_ms IS NULL AND content_json NOT LIKE '%\"type\":\"Encrypted\"%' ORDER BY date_ms DESC LIMIT ?1")
                 .map_db()?;
             let rows = stmt.query_map(params![limit as i64], |r| {
                     let mid: i64 = r.get(0)?;

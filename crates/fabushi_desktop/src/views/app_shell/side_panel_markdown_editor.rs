@@ -2534,27 +2534,7 @@ impl AppShell {
                 )
                 .into_any_element()
         } else {
-            div()
-                .id("custom-tab-send-to-chat")
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(7.0))
-                .bg(ob.bg_control())
-                .border_1()
-                .border_color(ob.border_hairline())
-                .hover(|s| s.bg(ob.bg_control_hover()))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ob.text_primary())
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.send_active_custom_tab_to_chat(cx);
-                    }),
-                )
-                .child(tr_str(lang, "发送到对话", "Send to Chat"))
+            self.render_custom_tab_send_to_chat_button(&ob, lang, cx)
                 .into_any_element()
         };
 

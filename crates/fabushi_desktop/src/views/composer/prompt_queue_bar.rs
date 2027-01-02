@@ -372,11 +372,6 @@ impl PromptQueueBar {
         self.pending_draft_restore.take()
     }
 
-    /// Consumes a user click on the staged-revert "Redo / Unrevert" CTA.
-    pub fn take_unrevert_request(&mut self) -> bool {
-        std::mem::take(&mut self.pending_unrevert_request)
-    }
-
     /// Applies an interactive [`QueueBarAction`] from the strip UI.
     pub fn handle_action(
         &mut self,

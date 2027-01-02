@@ -743,6 +743,25 @@ impl ScenesWorkspace {
         self.active_was_warm_promoted = false;
     }
 
+    #[cfg(target_os = "macos")]
+    #[inline]
+    fn suspend_and_park_wk_handle(
+        handle: &mut EmbeddedWkWebView,
+        deck_ref: Option<&MacSceneDeck>,
+        stage_bounds: Option<Bounds<Pixels>>,
+    ) {
+        handle.set_host_scroll_swipe_enabled(false);
+        handle.set_allow_first_responder(false);
+        handle.set_media_suspended(true);
+        if let Some(deck) = deck_ref {
+            deck.set_slot_presentation(handle, SceneSlotPresentation::Parked);
+        } else if let Some(bounds) = stage_bounds {
+            handle.sync_scene_bounds(bounds, SceneSlotPresentation::Parked);
+        } else {
+            handle.set_scene_presentation(SceneSlotPresentation::Parked);
+        }
+    }
+
     /// Immediately suspends an outgoing active slot's `rAF`, WebGL draw calls, and WebAudio at
     /// millisecond 0 of a swipe transition (`SCENE_SUSPEND_JS`) BEFORE the spring animation glides
     /// its last rendered `IOSurface` / `CefEngineSurface` frame off-screen, dedicating 100% of GPU
@@ -851,18 +870,7 @@ impl ScenesWorkspace {
             let deck_ref = self.scene_deck.as_ref();
             if let Some(slot) = self.wk_pool.get_mut(&failed_id) {
                 slot.handle.evaluate_js(SCENE_SUSPEND_JS);
-                slot.handle.set_host_scroll_swipe_enabled(false);
-                slot.handle.set_allow_first_responder(false);
-                slot.handle.set_media_suspended(true);
-                if let Some(deck) = deck_ref {
-                    deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
-                } else if let Some(bounds) = stage_bounds {
-                    slot.handle
-                        .sync_scene_bounds(bounds, SceneSlotPresentation::Parked);
-                } else {
-                    slot.handle
-                        .set_scene_presentation(SceneSlotPresentation::Parked);
-                }
+                Self::suspend_and_park_wk_handle(&mut slot.handle, deck_ref, stage_bounds);
             }
             self.mark_native_sync_dirty();
             cx.notify();
@@ -2050,26 +2058,11 @@ impl ScenesWorkspace {
             let deck_ref = self.scene_deck.as_ref();
             for slot in self.wk_pool.iter_mut() {
                 slot.is_prewarming = false;
-                slot.handle.set_host_scroll_swipe_enabled(false);
-                slot.handle.set_allow_first_responder(false);
-                slot.handle.set_media_suspended(true);
-                if let Some(deck) = deck_ref {
-                    deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
-                } else {
-                    slot.handle
-                        .set_scene_presentation(SceneSlotPresentation::Parked);
-                }
+                Self::suspend_and_park_wk_handle(&mut slot.handle, deck_ref, None);
             }
             let deck_ref = self.scene_deck.as_ref();
             self.wk_pool.for_each_recycled_mut(|_, handle| {
-                handle.set_host_scroll_swipe_enabled(false);
-                handle.set_allow_first_responder(false);
-                handle.set_media_suspended(true);
-                if let Some(deck) = deck_ref {
-                    deck.set_slot_presentation(handle, SceneSlotPresentation::Parked);
-                } else {
-                    handle.set_scene_presentation(SceneSlotPresentation::Parked);
-                }
+                Self::suspend_and_park_wk_handle(handle, deck_ref, None);
             });
             self.native_sync_dirty = true;
         }
@@ -2347,14 +2340,7 @@ impl ScenesWorkspace {
             }
             let deck_ref = self.scene_deck.as_ref();
             self.wk_pool.for_each_recycled_mut(|_, handle| {
-                handle.set_host_scroll_swipe_enabled(false);
-                handle.set_allow_first_responder(false);
-                handle.set_media_suspended(true);
-                if let Some(deck) = deck_ref {
-                    deck.set_slot_presentation(handle, SceneSlotPresentation::Parked);
-                } else {
-                    handle.set_scene_presentation(SceneSlotPresentation::Parked);
-                }
+                Self::suspend_and_park_wk_handle(handle, deck_ref, None);
             });
         }
         #[cfg(not(target_os = "macos"))]
@@ -2398,26 +2384,11 @@ impl ScenesWorkspace {
                 slot.handle.evaluate_js(SCENE_SUSPEND_JS);
                 slot.meta.preloaded_paused = true;
                 slot.is_prewarming = false;
-                slot.handle.set_host_scroll_swipe_enabled(false);
-                slot.handle.set_allow_first_responder(false);
-                slot.handle.set_media_suspended(true);
-                if let Some(deck) = deck_ref {
-                    deck.set_slot_presentation(&slot.handle, SceneSlotPresentation::Parked);
-                } else {
-                    slot.handle
-                        .set_scene_presentation(SceneSlotPresentation::Parked);
-                }
+                Self::suspend_and_park_wk_handle(&mut slot.handle, deck_ref, None);
             }
             let deck_ref = self.scene_deck.as_ref();
             self.wk_pool.for_each_recycled_mut(|_, handle| {
-                handle.set_host_scroll_swipe_enabled(false);
-                handle.set_allow_first_responder(false);
-                handle.set_media_suspended(true);
-                if let Some(deck) = deck_ref {
-                    deck.set_slot_presentation(handle, SceneSlotPresentation::Parked);
-                } else {
-                    handle.set_scene_presentation(SceneSlotPresentation::Parked);
-                }
+                Self::suspend_and_park_wk_handle(handle, deck_ref, None);
             });
             self.native_sync_dirty = true;
         }

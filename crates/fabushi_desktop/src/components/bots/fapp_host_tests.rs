@@ -97,6 +97,14 @@ fn make_demo_manifest(
     }
 }
 
+fn register_test_ed25519_key(host: &DesktopFappHost, key_id: &str) -> String {
+    let (sk, vk) = generate_ed25519_keypair().expect("generate ed25519 keypair");
+    let pub_hex = bytes_to_hex(&vk.to_bytes());
+    host.add_trusted_public_key(key_id, &pub_hex)
+        .expect("add trusted public key");
+    bytes_to_hex(&sk.to_bytes())
+}
+
 fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -192,11 +200,7 @@ fn flagship_install_offline_asset_resolution_and_tamper_rejection() {
 fn permission_diff_gate_ab_rollback_and_uninstall_purge_flow() {
     let tmp = TempDir::new().expect("tempdir");
     let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
-    let (sk, vk) = generate_ed25519_keypair().expect("generate ed25519 keypair");
-    let sk_hex = bytes_to_hex(&sk.to_bytes());
-    let pub_hex = bytes_to_hex(&vk.to_bytes());
-    host.add_trusted_public_key("test-key-1", &pub_hex)
-        .expect("register key");
+    let sk_hex = register_test_ed25519_key(&host, "test-key-1");
 
     // 1. Install v1.0.0 cleanly (no prior install -> no permission diff gate).
     let m1 = make_demo_manifest(
@@ -750,11 +754,7 @@ fn regression_42_3_webview_side_effect_gating_and_open_external_ssrf() {
     let host = Arc::new(
         DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open"),
     );
-    let (sk, vk) = generate_ed25519_keypair().expect("generate ed25519 keypair");
-    let sk_hex = bytes_to_hex(&sk.to_bytes());
-    let pub_hex = bytes_to_hex(&vk.to_bytes());
-    host.add_trusted_public_key("test-key-1", &pub_hex)
-        .expect("register key");
+    let sk_hex = register_test_ed25519_key(&host, "test-key-1");
 
     // Install two apps: app A has `ui.toast` + `ui.openExternal`, app B has `ui.toast` only.
     let mut m_a = make_demo_manifest(
@@ -1076,11 +1076,7 @@ fn regression_42_5_tokio_runtime_bridge_dispatch_zero_panic() {
     let host = Arc::new(
         DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open"),
     );
-    let (sk, vk) = generate_ed25519_keypair().expect("generate ed25519 keypair");
-    let sk_hex = bytes_to_hex(&sk.to_bytes());
-    let pub_hex = bytes_to_hex(&vk.to_bytes());
-    host.add_trusted_public_key("test-key-1", &pub_hex)
-        .expect("register key");
+    let sk_hex = register_test_ed25519_key(&host, "test-key-1");
 
     let m = make_demo_manifest(
         "1.0.0",
@@ -1505,11 +1501,7 @@ fn installed_fapp_entries_hydrate_flagship_and_generic_famap_manifests() {
 
     // 2. Generic third-party offline `.fapp` with `contributions.ai_tools` synthesizes a FAMAP
     //    manifest & projects first-class `miniapp__*` tools even before WebView opens.
-    let (sk, vk) = generate_ed25519_keypair().expect("generate ed25519 keypair");
-    let sk_hex = bytes_to_hex(&sk.to_bytes());
-    let pub_hex = bytes_to_hex(&vk.to_bytes());
-    host.add_trusted_public_key("test-key-1", &pub_hex)
-        .expect("register key");
+    let sk_hex = register_test_ed25519_key(&host, "test-key-1");
 
     let mut generic_with_tools = make_demo_manifest(
         "1.0.0",
@@ -2059,11 +2051,7 @@ fn p0_online_webview_rejects_spoofed_fapp_origin_and_3p_fapp_cannot_impersonate_
     //    flagship routing match, or `is_verified_first_party = true`.
     let tmp = TempDir::new().expect("tempdir");
     let host = DesktopFappHost::open_at(tmp.path().join("apps"), "test-desktop").expect("open");
-    let (sk, vk) = generate_ed25519_keypair().expect("generate ed25519 keypair");
-    let sk_hex = bytes_to_hex(&sk.to_bytes());
-    let pub_hex = bytes_to_hex(&vk.to_bytes());
-    host.add_trusted_public_key("test-key-1", &pub_hex)
-        .expect("register key");
+    let sk_hex = register_test_ed25519_key(&host, "test-key-1");
 
     let mut spoofed = make_demo_manifest(
         "1.0.0",

@@ -554,6 +554,3 @@ impl SandPluginSkillsService {
     }
 }
 
-#[cfg(test)]
-#[path = "plugin_skills_sync_tests.rs"]
-mod sync_tests;

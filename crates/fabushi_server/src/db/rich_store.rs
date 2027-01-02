@@ -184,7 +184,7 @@ impl ServerDatabase {
         message_id: MsgId,
         viewer: UserId,
     ) -> Result<Vec<ReactionDetailDto>> {
-        let mut stmt = conn.prepare("SELECT emoji, user_id FROM message_reactions WHERE chat_id = ?1 AND message_id = ?2 ORDER BY created_at_ms ASC")
+        let mut stmt = conn.prepare_cached("SELECT emoji, user_id FROM message_reactions WHERE chat_id = ?1 AND message_id = ?2 ORDER BY created_at_ms ASC")
             .map_err(|e| TelegramError::Database(e.to_string()))?;
         let mut by_emoji: Vec<ReactionDetailDto> = Vec::new();
         let rows = stmt
@@ -232,7 +232,7 @@ impl ServerDatabase {
                 return Err(TelegramError::Validation("Poll does not allow multiple answers".into()));
             }
             let existing_votes: Vec<u8> = {
-                let mut st = tx.prepare("SELECT option_id FROM poll_votes WHERE poll_id = ?1 AND user_id = ?2")
+                let mut st = tx.prepare_cached("SELECT option_id FROM poll_votes WHERE poll_id = ?1 AND user_id = ?2")
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
                 let rs = st.query_map(params![poll_id, user_id.0 as i64], |r| Ok(r.get::<_, i64>(0)? as u8))
                     .map_err(|e| TelegramError::Database(e.to_string()))?;
@@ -317,7 +317,7 @@ impl ServerDatabase {
                 |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)),
             ).optional().map_err(|e| TelegramError::Database(e.to_string()))?.unwrap_or((false, "[]".into()));
         let hide_counts = hide_until_close && !is_closed;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT po.option_id, po.text, po.vote_count, EXISTS(SELECT 1 FROM poll_votes pv WHERE pv.poll_id = po.poll_id AND pv.option_id = po.option_id AND pv.user_id = ?2) FROM poll_options po WHERE po.poll_id = ?1 ORDER BY po.option_id ASC"
         ).map_err(|e| TelegramError::Database(e.to_string()))?;
         let rows = stmt
@@ -402,7 +402,7 @@ impl ServerDatabase {
                 "UPDATE user_chat_settings SET marked_unread = 0, updated_at_ms = ?1 WHERE user_id = ?2 AND chat_id = ?3",
                 params![now_ms, reader_id.0 as i64, chat_id.0],
             );
-            let mut st = tx.prepare("SELECT DISTINCT sender_id FROM messages WHERE chat_id = ?1 AND message_id <= ?2 AND sender_id != ?3")
+            let mut st = tx.prepare_cached("SELECT DISTINCT sender_id FROM messages WHERE chat_id = ?1 AND message_id <= ?2 AND sender_id != ?3")
                 .map_err(|e| TelegramError::Database(e.to_string()))?;
             let senders: Vec<UserId> = st.query_map(params![chat_id.0, inbox_max, reader_id.0 as i64], |r| Ok(UserId(r.get::<_, i64>(0)? as u64)))
                 .map_err(|e| TelegramError::Database(e.to_string()))?

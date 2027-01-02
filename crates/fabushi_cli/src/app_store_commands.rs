@@ -228,10 +228,18 @@ impl AppReviewAiDriver for CliReviewAiDriver {
 
         let timeout = Duration::from_secs(LLM_REQUEST_TIMEOUT_SECS);
         let client = if is_loopback_server_url(&endpoint_url) {
-            reqwest::Client::builder()
-                .no_proxy()
-                .timeout(timeout)
-                .build()
+            static LOOPBACK_CLIENT: std::sync::OnceLock<
+                std::result::Result<reqwest::Client, String>,
+            > = std::sync::OnceLock::new();
+            LOOPBACK_CLIENT
+                .get_or_init(|| {
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(timeout)
+                        .build()
+                        .map_err(|e| e.to_string())
+                })
+                .clone()
                 .map_err(|e| ReviewerError::DriverFailed(format!("init HTTP client: {e}")))?
         } else {
             build_proxy_aware_http_client(Some(Duration::from_secs(15)), Some(timeout))

@@ -242,19 +242,28 @@ impl ServerDatabase {
         &self,
         actor_id: &str,
     ) -> Result<Option<AtprotoActorLinkRow>> {
+        static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let sql = SQL.get_or_init(|| {
+            format!("SELECT {ACTOR_LINK_COLS} FROM atproto_actor_links WHERE actor_id = ?1")
+        });
         self.pool.with_reader(|conn| {
-            let sql =
-                format!("SELECT {ACTOR_LINK_COLS} FROM atproto_actor_links WHERE actor_id = ?1");
-            conn.query_row(&sql, params![actor_id], map_actor_link)
+            conn.prepare_cached(sql)
+                .map_db()?
+                .query_row(params![actor_id], map_actor_link)
                 .optional()
                 .map_db()
         })
     }
 
     pub fn get_atproto_actor_link_by_did(&self, did: &str) -> Result<Option<AtprotoActorLinkRow>> {
+        static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let sql = SQL.get_or_init(|| {
+            format!("SELECT {ACTOR_LINK_COLS} FROM atproto_actor_links WHERE did = ?1")
+        });
         self.pool.with_reader(|conn| {
-            let sql = format!("SELECT {ACTOR_LINK_COLS} FROM atproto_actor_links WHERE did = ?1");
-            conn.query_row(&sql, params![did], map_actor_link)
+            conn.prepare_cached(sql)
+                .map_db()?
+                .query_row(params![did], map_actor_link)
                 .optional()
                 .map_db()
         })
@@ -351,10 +360,14 @@ impl ServerDatabase {
         &self,
         at_uri: &str,
     ) -> Result<Option<AtprotoRecordLinkRow>> {
+        static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let sql = SQL.get_or_init(|| {
+            format!("SELECT {RECORD_LINK_COLS} FROM atproto_record_links WHERE at_uri = ?1")
+        });
         self.pool.with_reader(|conn| {
-            let sql =
-                format!("SELECT {RECORD_LINK_COLS} FROM atproto_record_links WHERE at_uri = ?1");
-            conn.query_row(&sql, params![at_uri], map_record_link)
+            conn.prepare_cached(sql)
+                .map_db()?
+                .query_row(params![at_uri], map_record_link)
                 .optional()
                 .map_db()
         })
@@ -365,12 +378,17 @@ impl ServerDatabase {
         entity_kind: &str,
         entity_id: &str,
     ) -> Result<Option<AtprotoRecordLinkRow>> {
-        self.pool.with_reader(|conn| {
-            let sql = format!(
+        static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let sql = SQL.get_or_init(|| {
+            format!(
                 "SELECT {RECORD_LINK_COLS} FROM atproto_record_links \
                  WHERE entity_kind = ?1 AND entity_id = ?2"
-            );
-            conn.query_row(&sql, params![entity_kind, entity_id], map_record_link)
+            )
+        });
+        self.pool.with_reader(|conn| {
+            conn.prepare_cached(sql)
+                .map_db()?
+                .query_row(params![entity_kind, entity_id], map_record_link)
                 .optional()
                 .map_db()
         })

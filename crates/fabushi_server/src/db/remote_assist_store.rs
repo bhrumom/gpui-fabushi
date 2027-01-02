@@ -964,7 +964,7 @@ impl ServerDatabase {
     ) -> Result<Vec<String>> {
         self.pool.with_transaction(|tx| {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT session_id FROM remote_sessions WHERE owner_user_id = ?1 AND family_id = ?2 AND ended_at_ms IS NULL",
                 )
                 .map_db()?;
@@ -992,7 +992,7 @@ impl ServerDatabase {
     ) -> Result<Vec<String>> {
         self.pool.with_transaction(|tx| {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT session_id FROM remote_sessions WHERE owner_user_id = ?1 AND ended_at_ms IS NULL",
                 )
                 .map_db()?;
@@ -1021,7 +1021,7 @@ impl ServerDatabase {
     ) -> Result<Vec<(u64, String)>> {
         self.pool.with_transaction(|tx| {
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT owner_user_id, session_id FROM remote_sessions WHERE ended_at_ms IS NULL AND last_activity_ms < ?1",
                 )
                 .map_db()?;

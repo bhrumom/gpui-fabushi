@@ -64,9 +64,13 @@ impl StorageAccount {
         let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
         // WAL mode & high performance pragmas
         let _ = conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -32768;
+             PRAGMA mmap_size = 268435456;",
         );
 
         let account = Self {

@@ -1067,6 +1067,15 @@ async fn emit_session_live_frame(
     .await;
 }
 
+#[inline]
+async fn emit_running_live_frame(
+    sess: &Arc<BrowserAutomationSession>,
+    known_url: Option<&str>,
+    known_title: Option<&str>,
+) {
+    emit_session_live_frame_with_title(sess, known_url, known_title, "浏览器运行中", false, None, None).await;
+}
+
 async fn emit_session_live_frame_with_title(
     sess: &Arc<BrowserAutomationSession>,
     known_url: Option<&str>,
@@ -2943,6 +2952,60 @@ async fn post_action_host_enforce_and_record(
     Ok(PostActionHostOutcome::Clean)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn pointer_move_event(x: f64, y: f64) -> PointerInputEvent {
+    PointerInputEvent {
+        kind: PointerEventKind::Move,
+        x,
+        y,
+        button: PointerButton::None,
+        click_count: 0,
+        delta_x: 0.0,
+        delta_y: 0.0,
+        modifiers: 0,
+    }
+}
+
+async fn apply_post_action_host_check(
+    final_output: &mut String,
+    tool_name: &str,
+    action_label: &str,
+    is_navigation: bool,
+    guard_mode: ProtectedPageGuardMode,
+    pre_collected_signals: Option<PageProtectionSignals>,
+    sess: &Arc<BrowserAutomationSession>,
+    ctx: &HermesToolContext,
+    observed_url: Option<&str>,
+    observed_title: Option<&str>,
+) -> Result<(), HermesToolResult> {
+    match post_action_host_enforce_and_record(
+        tool_name,
+        action_label,
+        is_navigation,
+        guard_mode,
+        pre_collected_signals,
+        sess,
+        ctx,
+        observed_url,
+        observed_title,
+    )
+    .await
+    {
+        Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
+            *final_output = resumed_snapshot;
+            Ok(())
+        }
+        Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
+            final_output.push_str("\n\n");
+            final_output.push_str(&note);
+            Ok(())
+        }
+        Ok(PostActionHostOutcome::Clean) => Ok(()),
+        Err(err) => Err(HermesToolResult::err(tool_name, err)),
+    }
+}
+
 async fn tool_browser_navigate(args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let nav_action = args
         .get("action")
@@ -3583,16 +3646,7 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     })
             } else {
                 let _ = backend
-                    .dispatch_pointer_event(PointerInputEvent {
-                        kind: PointerEventKind::Move,
-                        x: px,
-                        y: py,
-                        button: PointerButton::None,
-                        click_count: 0,
-                        delta_x: 0.0,
-                        delta_y: 0.0,
-                        modifiers: 0,
-                    })
+                    .dispatch_pointer_event(pointer_move_event(px, py))
                     .await;
                 match backend
                     .dispatch_pointer_event(PointerInputEvent {
@@ -3747,16 +3801,7 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     opt_loc,
                     page_url.clone(),
                 );
-                emit_session_live_frame_with_title(
-                    sess,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                    "浏览器运行中",
-                    false,
-                    None,
-                    None,
-                )
-                .await;
+                emit_running_live_frame(sess, page_url.as_deref(), fb.title.as_deref()).await;
                 let mut final_output = fb.output;
                 if !opened_popups.is_empty() {
                     final_output.push_str(&format_opened_popups_block(
@@ -3768,28 +3813,7 @@ async fn tool_browser_click(args: Value, ctx: &HermesToolContext) -> HermesToolR
                         final_output.push_str(&snap_txt);
                     }
                 }
-                match post_action_host_enforce_and_record(
-                    "browser_click",
-                    "click",
-                    false,
-                    ProtectedPageGuardMode::EnforceAll,
-                    None,
-                    sess,
-                    ctx,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                )
-                .await
-                {
-                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
-                        final_output = resumed_snapshot;
-                    }
-                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
-                        final_output = format!("{final_output}\n\n{note}");
-                    }
-                    Ok(PostActionHostOutcome::Clean) => {}
-                    Err(err) => return HermesToolResult::err("browser_click", err),
-                }
+                if let Err(err) = apply_post_action_host_check(&mut final_output, "browser_click", "click", false, ProtectedPageGuardMode::EnforceAll, None, sess, ctx, page_url.as_deref(), fb.title.as_deref()).await { return err; }
                 let mut tool_res =
                     HermesToolResult::ok("browser_click", final_output, Some(fb.structured));
                 if let Some(act) = focus_ui_action {
@@ -3882,16 +3906,7 @@ async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolR
             })
         } else if let (Some(px), Some(py)) = (x, y) {
             backend
-                .dispatch_pointer_event(PointerInputEvent {
-                    kind: PointerEventKind::Move,
-                    x: px,
-                    y: py,
-                    button: PointerButton::None,
-                    click_count: 0,
-                    delta_x: 0.0,
-                    delta_y: 0.0,
-                    modifiers: 0,
-                })
+                .dispatch_pointer_event(pointer_move_event(px, py))
                 .await
                 .map(|()| json!({ "ok": true, "operation": "hover_coords", "x": px, "y": py }))
         } else {
@@ -3943,16 +3958,7 @@ async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     opt_loc,
                     page_url.clone(),
                 );
-                emit_session_live_frame_with_title(
-                    sess,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                    "浏览器运行中",
-                    false,
-                    None,
-                    None,
-                )
-                .await;
+                emit_running_live_frame(sess, page_url.as_deref(), fb.title.as_deref()).await;
                 attach_resumed_context(
                     HermesToolResult::ok("browser_hover", fb.output, Some(fb.structured)),
                     &gate_info,
@@ -3982,16 +3988,7 @@ async fn tool_browser_hover(args: Value, ctx: &HermesToolContext) -> HermesToolR
     }
     if let (Some(px), Some(py)) = (x, y) {
         return match backend
-            .dispatch_pointer_event(PointerInputEvent {
-                kind: PointerEventKind::Move,
-                x: px,
-                y: py,
-                button: PointerButton::None,
-                click_count: 0,
-                delta_x: 0.0,
-                delta_y: 0.0,
-                modifiers: 0,
-            })
+            .dispatch_pointer_event(pointer_move_event(px, py))
             .await
         {
             Ok(()) => HermesToolResult::ok(
@@ -4338,39 +4335,9 @@ async fn tool_browser_type(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     opt_loc,
                     page_url.clone(),
                 );
-                emit_session_live_frame_with_title(
-                    sess,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                    "浏览器运行中",
-                    false,
-                    None,
-                    None,
-                )
-                .await;
+                emit_running_live_frame(sess, page_url.as_deref(), fb.title.as_deref()).await;
                 let mut final_output = fb.output;
-                match post_action_host_enforce_and_record(
-                    "browser_type",
-                    "type",
-                    false,
-                    ProtectedPageGuardMode::EnforceAll,
-                    None,
-                    sess,
-                    ctx,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                )
-                .await
-                {
-                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
-                        final_output = resumed_snapshot;
-                    }
-                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
-                        final_output = format!("{final_output}\n\n{note}");
-                    }
-                    Ok(PostActionHostOutcome::Clean) => {}
-                    Err(err) => return HermesToolResult::err("browser_type", err),
-                }
+                if let Err(err) = apply_post_action_host_check(&mut final_output, "browser_type", "type", false, ProtectedPageGuardMode::EnforceAll, None, sess, ctx, page_url.as_deref(), fb.title.as_deref()).await { return err; }
                 attach_resumed_context(
                     HermesToolResult::ok("browser_type", final_output, Some(fb.structured)),
                     &gate_info,
@@ -4831,42 +4798,12 @@ async fn tool_browser_press_key(args: Value, ctx: &HermesToolContext) -> HermesT
                     parsed.locator,
                     page_url.clone(),
                 );
-                emit_session_live_frame_with_title(
-                    sess,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                    "浏览器运行中",
-                    false,
-                    None,
-                    None,
-                )
-                .await;
+                emit_running_live_frame(sess, page_url.as_deref(), fb.title.as_deref()).await;
                 let mut final_output = fb.output;
                 if !opened_popups.is_empty() {
                     final_output.push_str(&format_opened_popups_block(&opened_popups, None));
                 }
-                match post_action_host_enforce_and_record(
-                    "browser_press_key",
-                    "press_key",
-                    false,
-                    ProtectedPageGuardMode::EnforceAll,
-                    None,
-                    sess,
-                    ctx,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                )
-                .await
-                {
-                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
-                        final_output = resumed_snapshot;
-                    }
-                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
-                        final_output = format!("{final_output}\n\n{note}");
-                    }
-                    Ok(PostActionHostOutcome::Clean) => {}
-                    Err(err) => return HermesToolResult::err("browser_press_key", err),
-                }
+                if let Err(err) = apply_post_action_host_check(&mut final_output, "browser_press_key", "press_key", false, ProtectedPageGuardMode::EnforceAll, None, sess, ctx, page_url.as_deref(), fb.title.as_deref()).await { return err; }
                 attach_resumed_context(
                     HermesToolResult::ok("browser_press_key", final_output, Some(fb.structured)),
                     &gate_info,
@@ -4992,28 +4929,7 @@ async fn tool_browser_scroll(args: Value, ctx: &HermesToolContext) -> HermesTool
                     page_url.clone(),
                 );
                 let mut final_output = fb.output;
-                match post_action_host_enforce_and_record(
-                    "browser_scroll",
-                    "scroll",
-                    false,
-                    ProtectedPageGuardMode::ObserveOnly,
-                    None,
-                    sess,
-                    ctx,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                )
-                .await
-                {
-                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
-                        final_output = resumed_snapshot;
-                    }
-                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
-                        final_output = format!("{final_output}\n\n{note}");
-                    }
-                    Ok(PostActionHostOutcome::Clean) => {}
-                    Err(err) => return HermesToolResult::err("browser_scroll", err),
-                }
+                if let Err(err) = apply_post_action_host_check(&mut final_output, "browser_scroll", "scroll", false, ProtectedPageGuardMode::ObserveOnly, None, sess, ctx, page_url.as_deref(), fb.title.as_deref()).await { return err; }
                 attach_resumed_context(
                     HermesToolResult::ok("browser_scroll", final_output, Some(fb.structured)),
                     &gate_info,
@@ -5601,28 +5517,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                                 Some(obs.url.clone()),
                             );
                             let mut final_output = fb.output;
-                            match post_action_host_enforce_and_record(
-                                "browser_wait_for",
-                                "wait_for",
-                                false,
-                                ProtectedPageGuardMode::ObserveOnly,
-                                None,
-                                sess,
-                                ctx,
-                                Some(&obs.url),
-                                fb.title.as_deref(),
-                            )
-                            .await
-                            {
-                                Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
-                                    final_output = resumed_snapshot;
-                                }
-                                Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
-                                    final_output = format!("{final_output}\n\n{note}");
-                                }
-                                Ok(PostActionHostOutcome::Clean) => {}
-                                Err(err) => return HermesToolResult::err("browser_wait_for", err),
-                            }
+                            if let Err(err) = apply_post_action_host_check(&mut final_output, "browser_wait_for", "wait_for", false, ProtectedPageGuardMode::ObserveOnly, None, sess, ctx, Some(&obs.url), fb.title.as_deref()).await { return err; }
                             return attach_resumed_context(
                                 HermesToolResult::ok(
                                     "browser_wait_for",
@@ -5676,28 +5571,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                                 Some(obs.url.clone()),
                             );
                             let mut final_output = fb.output;
-                            match post_action_host_enforce_and_record(
-                                "browser_wait_for",
-                                "wait_for",
-                                false,
-                                ProtectedPageGuardMode::ObserveOnly,
-                                None,
-                                sess,
-                                ctx,
-                                Some(&obs.url),
-                                fb.title.as_deref(),
-                            )
-                            .await
-                            {
-                                Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
-                                    final_output = resumed_snapshot;
-                                }
-                                Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
-                                    final_output = format!("{final_output}\n\n{note}");
-                                }
-                                Ok(PostActionHostOutcome::Clean) => {}
-                                Err(err) => return HermesToolResult::err("browser_wait_for", err),
-                            }
+                            if let Err(err) = apply_post_action_host_check(&mut final_output, "browser_wait_for", "wait_for", false, ProtectedPageGuardMode::ObserveOnly, None, sess, ctx, Some(&obs.url), fb.title.as_deref()).await { return err; }
                             return attach_resumed_context(
                                 HermesToolResult::ok(
                                     "browser_wait_for",
@@ -5821,28 +5695,7 @@ async fn tool_browser_wait_for(args: Value, ctx: &HermesToolContext) -> HermesTo
                     page_url.clone(),
                 );
                 let mut final_output = fb.output;
-                match post_action_host_enforce_and_record(
-                    "browser_wait_for",
-                    "wait_for",
-                    false,
-                    ProtectedPageGuardMode::ObserveOnly,
-                    None,
-                    sess,
-                    ctx,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                )
-                .await
-                {
-                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
-                        final_output = resumed_snapshot;
-                    }
-                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
-                        final_output = format!("{final_output}\n\n{note}");
-                    }
-                    Ok(PostActionHostOutcome::Clean) => {}
-                    Err(err) => return HermesToolResult::err("browser_wait_for", err),
-                }
+                if let Err(err) = apply_post_action_host_check(&mut final_output, "browser_wait_for", "wait_for", false, ProtectedPageGuardMode::ObserveOnly, None, sess, ctx, page_url.as_deref(), fb.title.as_deref()).await { return err; }
                 attach_resumed_context(
                     HermesToolResult::ok("browser_wait_for", final_output, Some(fb.structured)),
                     &gate_info,
@@ -6103,39 +5956,9 @@ async fn tool_browser_select_option(args: Value, ctx: &HermesToolContext) -> Her
                     Some(locator),
                     page_url.clone(),
                 );
-                emit_session_live_frame_with_title(
-                    sess,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                    "浏览器运行中",
-                    false,
-                    None,
-                    None,
-                )
-                .await;
+                emit_running_live_frame(sess, page_url.as_deref(), fb.title.as_deref()).await;
                 let mut final_output = fb.output;
-                match post_action_host_enforce_and_record(
-                    "browser_select_option",
-                    "select_option",
-                    false,
-                    ProtectedPageGuardMode::EnforceAll,
-                    None,
-                    sess,
-                    ctx,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                )
-                .await
-                {
-                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
-                        final_output = resumed_snapshot;
-                    }
-                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
-                        final_output = format!("{final_output}\n\n{note}");
-                    }
-                    Ok(PostActionHostOutcome::Clean) => {}
-                    Err(err) => return HermesToolResult::err("browser_select_option", err),
-                }
+                if let Err(err) = apply_post_action_host_check(&mut final_output, "browser_select_option", "select_option", false, ProtectedPageGuardMode::EnforceAll, None, sess, ctx, page_url.as_deref(), fb.title.as_deref()).await { return err; }
                 attach_resumed_context(
                     HermesToolResult::ok(
                         "browser_select_option",
@@ -6523,16 +6346,7 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
                     step_desc = format!("click ({px:.0},{py:.0})");
                     resolved_xy = Some((px, py));
                     let _ = backend
-                        .dispatch_pointer_event(PointerInputEvent {
-                            kind: PointerEventKind::Move,
-                            x: px,
-                            y: py,
-                            button: PointerButton::None,
-                            click_count: 0,
-                            delta_x: 0.0,
-                            delta_y: 0.0,
-                            modifiers: 0,
-                        })
+                        .dispatch_pointer_event(pointer_move_event(px, py))
                         .await;
                     match backend
                         .dispatch_pointer_event(PointerInputEvent {
@@ -7252,16 +7066,7 @@ async fn tool_browser_batch(args: Value, ctx: &HermesToolContext) -> HermesToolR
             None,
             final_url.clone(),
         );
-        emit_session_live_frame_with_title(
-            sess,
-            final_url.as_deref(),
-            final_title.as_deref(),
-            "浏览器运行中",
-            false,
-            None,
-            None,
-        )
-        .await;
+        emit_running_live_frame(sess, final_url.as_deref(), final_title.as_deref()).await;
     }
 
     let structured = json!({
@@ -9835,16 +9640,7 @@ async fn tool_browser_run(args: Value, ctx: &HermesToolContext) -> HermesToolRes
                     .unwrap_or_else(|| "browser_run failed".to_string()),
             );
         }
-        emit_session_live_frame_with_title(
-            sess,
-            final_url.as_deref(),
-            final_title.as_deref(),
-            "浏览器运行中",
-            false,
-            None,
-            None,
-        )
-        .await;
+        emit_running_live_frame(sess, final_url.as_deref(), final_title.as_deref()).await;
     }
 
     let structured = serde_json::to_value(&result).unwrap_or_else(|_| {
@@ -10219,16 +10015,7 @@ async fn tool_browser_code(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     .unwrap_or_else(|| "browser_code failed".to_string()),
             );
         }
-        emit_session_live_frame_with_title(
-            sess,
-            final_url.as_deref(),
-            final_title.as_deref(),
-            "浏览器运行中",
-            false,
-            None,
-            None,
-        )
-        .await;
+        emit_running_live_frame(sess, final_url.as_deref(), final_title.as_deref()).await;
     }
 
     let structured = serde_json::to_value(&result).unwrap_or_else(|_| {
@@ -10611,38 +10398,8 @@ async fn tool_browser_dialog(args: Value, ctx: &HermesToolContext) -> HermesTool
                     None,
                     page_url.clone(),
                 );
-                emit_session_live_frame_with_title(
-                    sess,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                    "浏览器运行中",
-                    false,
-                    None,
-                    None,
-                )
-                .await;
-                match post_action_host_enforce_and_record(
-                    "browser_dialog",
-                    "dialog",
-                    false,
-                    ProtectedPageGuardMode::ObserveOnly,
-                    None,
-                    sess,
-                    ctx,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                )
-                .await
-                {
-                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
-                        final_output = resumed_snapshot;
-                    }
-                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
-                        final_output = format!("{final_output}\n\n{note}");
-                    }
-                    Ok(PostActionHostOutcome::Clean) => {}
-                    Err(err) => return HermesToolResult::err("browser_dialog", err),
-                }
+                emit_running_live_frame(sess, page_url.as_deref(), fb.title.as_deref()).await;
+                if let Err(err) = apply_post_action_host_check(&mut final_output, "browser_dialog", "dialog", false, ProtectedPageGuardMode::ObserveOnly, None, sess, ctx, page_url.as_deref(), fb.title.as_deref()).await { return err; }
                 return attach_resumed_context(
                     HermesToolResult::ok("browser_dialog", final_output, Some(fb.structured)),
                     gate_info,
@@ -10821,38 +10578,8 @@ async fn tool_browser_drag(args: Value, ctx: &HermesToolContext) -> HermesToolRe
                     use_locators.then_some(target_loc),
                     page_url.clone(),
                 );
-                emit_session_live_frame_with_title(
-                    sess,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                    "浏览器运行中",
-                    false,
-                    None,
-                    None,
-                )
-                .await;
-                match post_action_host_enforce_and_record(
-                    "browser_drag",
-                    "drag",
-                    false,
-                    ProtectedPageGuardMode::EnforceAll,
-                    None,
-                    sess,
-                    ctx,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                )
-                .await
-                {
-                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
-                        final_output = resumed_snapshot;
-                    }
-                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
-                        final_output = format!("{final_output}\n\n{note}");
-                    }
-                    Ok(PostActionHostOutcome::Clean) => {}
-                    Err(err) => return HermesToolResult::err("browser_drag", err),
-                }
+                emit_running_live_frame(sess, page_url.as_deref(), fb.title.as_deref()).await;
+                if let Err(err) = apply_post_action_host_check(&mut final_output, "browser_drag", "drag", false, ProtectedPageGuardMode::EnforceAll, None, sess, ctx, page_url.as_deref(), fb.title.as_deref()).await { return err; }
                 return attach_resumed_context(
                     HermesToolResult::ok("browser_drag", final_output, Some(fb.structured)),
                     gate_info,
@@ -11017,38 +10744,8 @@ async fn tool_browser_paste_rich(args: Value, ctx: &HermesToolContext) -> Hermes
                     (!locator.is_empty()).then_some(locator),
                     page_url.clone(),
                 );
-                emit_session_live_frame_with_title(
-                    sess,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                    "浏览器运行中",
-                    false,
-                    None,
-                    None,
-                )
-                .await;
-                match post_action_host_enforce_and_record(
-                    "browser_paste_rich",
-                    "paste_rich",
-                    false,
-                    ProtectedPageGuardMode::EnforceAll,
-                    None,
-                    sess,
-                    ctx,
-                    page_url.as_deref(),
-                    fb.title.as_deref(),
-                )
-                .await
-                {
-                    Ok(PostActionHostOutcome::TakeoverResumed(resumed_snapshot)) => {
-                        final_output = resumed_snapshot;
-                    }
-                    Ok(PostActionHostOutcome::AdvisoryNotice(note)) => {
-                        final_output = format!("{final_output}\n\n{note}");
-                    }
-                    Ok(PostActionHostOutcome::Clean) => {}
-                    Err(err) => return HermesToolResult::err("browser_paste_rich", err),
-                }
+                emit_running_live_frame(sess, page_url.as_deref(), fb.title.as_deref()).await;
+                if let Err(err) = apply_post_action_host_check(&mut final_output, "browser_paste_rich", "paste_rich", false, ProtectedPageGuardMode::EnforceAll, None, sess, ctx, page_url.as_deref(), fb.title.as_deref()).await { return err; }
                 return attach_resumed_context(
                     HermesToolResult::ok("browser_paste_rich", final_output, Some(fb.structured)),
                     gate_info,
@@ -15962,25 +15659,7 @@ fn find_executable_in_path(name: &str) -> Option<std::path::PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let direct = Path::new(trimmed);
-    if direct.is_absolute() || trimmed.contains(std::path::MAIN_SEPARATOR) {
-        return direct.is_file().then(|| direct.to_path_buf());
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(trimmed);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        {
-            let exe = dir.join(format!("{trimmed}.exe"));
-            if exe.is_file() {
-                return Some(exe);
-            }
-        }
-    }
-    None
+    fabushi_harness::opencode_ops::formatter::find_executable_in_path(trimmed)
 }
 
 async fn try_local_whisper_cli_stt(

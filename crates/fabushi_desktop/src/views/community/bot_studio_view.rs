@@ -33,6 +33,15 @@ use super::state::{
 };
 use super::workspace::{run_on_community_tokio, CommunityWorkspace};
 
+#[inline]
+fn studio_card_shell(pal: TdesktopThemePalette) -> Div {
+    div()
+        .rounded(px(12.0))
+        .bg(pal.card_surface_rgba())
+        .border_1()
+        .border_color(pal.hairline_border_rgba())
+}
+
 /// Top-level panel switcher uniting `AtprotoSettings` and `BotStudio` (`BSKY-F30`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BotStudioPanelTab {
@@ -1892,12 +1901,7 @@ fn render_owned_bots_directory(
     let active_id = ws.state.active_actor_id.clone();
     let sel_id = selected.map(|b| b.actor_id.clone());
 
-    div()
-        .p(px(12.0))
-        .rounded(px(12.0))
-        .bg(pal.card_surface_rgba())
-        .border_1()
-        .border_color(pal.hairline_border_rgba())
+    studio_card_shell(pal).p(px(12.0))
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -2128,12 +2132,7 @@ fn render_selected_bot_analytics_card(
             )
     };
 
-    div()
-        .p(px(13.0))
-        .rounded(px(12.0))
-        .bg(pal.card_surface_rgba())
-        .border_1()
-        .border_color(pal.hairline_border_rgba())
+    studio_card_shell(pal).p(px(13.0))
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -2273,12 +2272,7 @@ fn render_bot_api_token_card(
     );
     let snippet_copy = format_bot_api_snippet(&ws.media_base_url, token_opt.as_deref(), comm_slug);
 
-    div()
-        .p(px(13.0))
-        .rounded(px(12.0))
-        .bg(pal.card_surface_rgba())
-        .border_1()
-        .border_color(pal.hairline_border_rgba())
+    studio_card_shell(pal).p(px(13.0))
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -2456,12 +2450,7 @@ fn render_selected_bot_editor_card(
         BotAutonomyMode::Autonomous,
     ];
 
-    div()
-        .p(px(13.0))
-        .rounded(px(12.0))
-        .bg(pal.card_surface_rgba())
-        .border_1()
-        .border_color(pal.hairline_border_rgba())
+    studio_card_shell(pal).p(px(13.0))
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -2697,12 +2686,7 @@ fn render_bot_live_playground_card(
         .cloned()
         .collect();
 
-    div()
-        .p(px(13.0))
-        .rounded(px(12.0))
-        .bg(pal.card_surface_rgba())
-        .border_1()
-        .border_color(pal.hairline_border_rgba())
+    studio_card_shell(pal).p(px(13.0))
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -2893,12 +2877,7 @@ fn render_register_new_bot_card(
         BotAutonomyMode::Autonomous,
     ];
 
-    div()
-        .p(px(14.0))
-        .rounded(px(12.0))
-        .bg(pal.card_surface_rgba())
-        .border_1()
-        .border_color(pal.hairline_border_rgba())
+    studio_card_shell(pal).p(px(14.0))
         .flex()
         .flex_col()
         .gap(px(9.0))
@@ -3172,12 +3151,7 @@ fn render_community_bots_directory(
     let pal = ws.palette;
     let lang = ws.language_id.as_str();
 
-    div()
-        .p(px(12.0))
-        .rounded(px(12.0))
-        .bg(pal.card_surface_rgba())
-        .border_1()
-        .border_color(pal.hairline_border_rgba())
+    studio_card_shell(pal).p(px(12.0))
         .flex()
         .flex_col()
         .gap(px(8.0))

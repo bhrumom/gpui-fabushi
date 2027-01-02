@@ -111,7 +111,7 @@ pub(crate) fn is_media_referenced_in_moments_conn(
     // 1. Active Moments posts (`media_json` item URLs + `author_avatar_url`).
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT author_avatar_url, media_json
                  FROM fabushi_moments_posts
                  WHERE deleted_at_ms IS NULL
@@ -148,7 +148,7 @@ pub(crate) fn is_media_referenced_in_moments_conn(
     // 2. Moments header profiles (`cover_image_url` + `avatar_url`).
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT cover_image_url, avatar_url
                  FROM fabushi_moments_profiles
                  WHERE INSTR(COALESCE(cover_image_url, ''), ?1) > 0
@@ -176,7 +176,7 @@ pub(crate) fn is_media_referenced_in_moments_conn(
     // 3. Active Moments comments & likes actor avatars on active posts.
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT c.author_avatar_url
                  FROM fabushi_moments_comments c
                  JOIN fabushi_moments_posts p ON p.id = c.post_id
@@ -197,7 +197,7 @@ pub(crate) fn is_media_referenced_in_moments_conn(
     }
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT l.actor_avatar_url
                  FROM fabushi_moments_likes l
                  JOIN fabushi_moments_posts p ON p.id = l.post_id
@@ -1070,7 +1070,7 @@ impl ServerDatabase {
         let cap = i64::try_from(limit.clamp(1, 200)).unwrap_or(80);
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT id, author_id, author_name, author_bot_id, title, body, tags_json, created_at_ms, updated_at_ms
                      FROM fabushi_moments_posts
                      WHERE owner_user_id = ?1
@@ -1406,7 +1406,7 @@ impl ServerDatabase {
                 let mut dup_id: Option<String> = None;
                 {
                     let mut stmt = tx
-                        .prepare(
+                        .prepare_cached(
                             "SELECT id, title, body, tags_json, created_at_ms
                              FROM fabushi_moments_posts
                              WHERE author_id = ?1
@@ -1665,7 +1665,7 @@ impl ServerDatabase {
             }
 
             let mut stmt = tx
-                .prepare(
+                .prepare_cached(
                     "SELECT post_id, actor_id, actor_kind, actor_name,
                             actor_avatar_shape, actor_avatar_color, actor_avatar_url, created_at_ms,
                             owner_user_id

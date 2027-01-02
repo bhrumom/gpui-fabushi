@@ -4586,6 +4586,57 @@ pub async fn marketplace_connector_oauth_start(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_oauth_connected_response(
+    state: &Arc<AppState>,
+    attempt: &PendingConnectorOAuthAttempt,
+    base_app_id: &str,
+    clear_default_target: Option<&str>,
+    server_id: &str,
+    dto: MarketplaceConnectionDto,
+    secret: StoredConnectorSecret,
+    verified_access_token: Option<String>,
+    title: &str,
+    subtitle: &str,
+) -> Response {
+    if let Some(target_app_id) = clear_default_target {
+        clear_sibling_default_flags(&state.db, attempt.user_id, base_app_id, target_app_id);
+    }
+    let install_count = state
+        .db
+        .increment_marketplace_app_installs(base_app_id)
+        .unwrap_or(0);
+    sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, server_id);
+    register_live_connection_in_mcp_registry_with_policy(
+        &state.mcp_registry,
+        Some(Arc::clone(&state.db)),
+        &HydratedMarketplaceConnection {
+            user_id: attempt.user_id.0,
+            dto: dto.clone(),
+            secret,
+        },
+        state.config.ssrf_allow_private_nets,
+    );
+    state
+        .mcp_sessions
+        .notify_tools_list_changed_for_user(attempt.user_id.0);
+    state.marketplace_oauth_broker.mark_connected_with_token(
+        &attempt.attempt_id,
+        dto,
+        install_count,
+        verified_access_token,
+    );
+
+    if let Some(ref ret) = attempt.return_url {
+        return Redirect::temporary(ret).into_response();
+    }
+    (
+        StatusCode::OK,
+        render_oauth_result_html(title, subtitle, true),
+    )
+        .into_response()
+}
+
 /// `GET /api/v1/marketplace/oauth/github/callback` — completes the official GitHub App OAuth 2.0
 /// Web Application Flow code exchange (with PKCE S256), verifies `/user` + paginated installations
 /// & repositories, encrypts tokens at rest (including `refresh_token`), activates live `github_*`
@@ -4799,42 +4850,11 @@ pub async fn marketplace_github_oauth_callback(
                 .into_response();
         }
     };
-    if is_default {
-        clear_sibling_default_flags(&state.db, attempt.user_id, base_app_id, &target_app_id);
-    }
-    let install_count = state
-        .db
-        .increment_marketplace_app_installs(base_app_id)
-        .unwrap_or(0);
-    sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
-    register_live_connection_in_mcp_registry_with_policy(
-        &state.mcp_registry,
-        Some(Arc::clone(&state.db)),
-        &HydratedMarketplaceConnection {
-            user_id: attempt.user_id.0,
-            dto: dto.clone(),
-            secret,
-        },
-        state.config.ssrf_allow_private_nets,
-    );
     let repo_count = verified
         .metadata
         .get("github_repo_count")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    state
-        .mcp_sessions
-        .notify_tools_list_changed_for_user(attempt.user_id.0);
-    state.marketplace_oauth_broker.mark_connected_with_token(
-        &attempt.attempt_id,
-        dto,
-        install_count,
-        Some(token_set.access_token),
-    );
-
-    if let Some(ref ret) = attempt.return_url {
-        return Redirect::temporary(ret).into_response();
-    }
     let subtitle = if repo_count > 0 {
         format!(
             "账号「{}」已绑定到 Fabushi（当前可访问 {} 个仓库）。你可以关闭此页面并返回应用。",
@@ -4846,11 +4866,18 @@ pub async fn marketplace_github_oauth_callback(
             verified.verified_account
         )
     };
-    (
-        StatusCode::OK,
-        render_oauth_result_html("GitHub 已成功连接", &subtitle, true),
+    finalize_oauth_connected_response(
+        &state,
+        &attempt,
+        base_app_id,
+        is_default.then_some(target_app_id.as_str()),
+        &server_id,
+        dto,
+        secret,
+        Some(token_set.access_token),
+        "GitHub 已成功连接",
+        &subtitle,
     )
-        .into_response()
 }
 
 /// `GET /api/v1/marketplace/oauth/slack/callback` — completes the official Slack OAuth v2
@@ -5095,43 +5122,18 @@ pub async fn marketplace_slack_oauth_callback(
                 .into_response();
         }
     };
-    if is_default {
-        clear_sibling_default_flags(&state.db, attempt.user_id, base_app_id, &target_app_id);
-    }
-    let install_count = state
-        .db
-        .increment_marketplace_app_installs(base_app_id)
-        .unwrap_or(0);
-    sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
-    register_live_connection_in_mcp_registry_with_policy(
-        &state.mcp_registry,
-        Some(Arc::clone(&state.db)),
-        &HydratedMarketplaceConnection {
-            user_id: attempt.user_id.0,
-            dto: dto.clone(),
-            secret,
-        },
-        state.config.ssrf_allow_private_nets,
-    );
-    state
-        .mcp_sessions
-        .notify_tools_list_changed_for_user(attempt.user_id.0);
-    state
-        .marketplace_oauth_broker
-        .mark_connected(&attempt.attempt_id, dto, install_count);
-
-    if let Some(ref ret) = attempt.return_url {
-        return Redirect::temporary(ret).into_response();
-    }
-    (
-        StatusCode::OK,
-        render_oauth_result_html(
-            "Slack 已成功连接",
-            &format!("工作区「{verified_account}」已绑定到 Fabushi。你可以关闭此页面并返回应用。"),
-            true,
-        ),
+    finalize_oauth_connected_response(
+        &state,
+        &attempt,
+        base_app_id,
+        is_default.then_some(target_app_id.as_str()),
+        &server_id,
+        dto,
+        secret,
+        None,
+        "Slack 已成功连接",
+        &format!("工作区「{verified_account}」已绑定到 Fabushi。你可以关闭此页面并返回应用。"),
     )
-        .into_response()
 }
 
 /// `GET /api/v1/marketplace/oauth/discord/callback` — completes the official Discord OAuth2 bot
@@ -5397,40 +5399,18 @@ pub async fn marketplace_discord_oauth_callback(
         )
             .into_response();
     }
-    let install_count = state
-        .db
-        .increment_marketplace_app_installs(base_app_id)
-        .unwrap_or(0);
-    sync_mcp_servers_db_row(&state.db, attempt.user_id.0, &dto, &server_id);
-    register_live_connection_in_mcp_registry_with_policy(
-        &state.mcp_registry,
-        Some(Arc::clone(&state.db)),
-        &HydratedMarketplaceConnection {
-            user_id: attempt.user_id.0,
-            dto: dto.clone(),
-            secret,
-        },
-        state.config.ssrf_allow_private_nets,
-    );
-    state
-        .mcp_sessions
-        .notify_tools_list_changed_for_user(attempt.user_id.0);
-    state
-        .marketplace_oauth_broker
-        .mark_connected(&attempt.attempt_id, dto, install_count);
-
-    if let Some(ref ret) = attempt.return_url {
-        return Redirect::temporary(ret).into_response();
-    }
-    (
-        StatusCode::OK,
-        render_oauth_result_html(
-            "Discord 已成功连接",
-            &format!("服务器「{verified_account}」已绑定到 Fabushi。你可以关闭此页面并返回应用。"),
-            true,
-        ),
+    finalize_oauth_connected_response(
+        &state,
+        &attempt,
+        base_app_id,
+        None,
+        &server_id,
+        dto,
+        secret,
+        None,
+        "Discord 已成功连接",
+        &format!("服务器「{verified_account}」已绑定到 Fabushi。你可以关闭此页面并返回应用。"),
     )
-        .into_response()
 }
 
 /// `GET /api/v1/marketplace/oauth/attempts/{attempt_id}` — polls status of a pending browser

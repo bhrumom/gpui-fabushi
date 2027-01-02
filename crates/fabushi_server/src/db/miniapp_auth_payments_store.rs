@@ -978,7 +978,7 @@ impl ServerDatabase {
             let (avail, pending) = bal.unwrap_or((0, 0));
 
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT entry_id, merchant_id, order_id, entry_type, currency,
                             gross_minor, fee_minor, net_minor, balance_after_minor,
                             description, created_at_ms
@@ -1136,7 +1136,7 @@ impl ServerDatabase {
         let mut out = Vec::new();
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT entry_id, gross_minor, currency, description, balance_after_minor, created_at_ms
                      FROM miniapp_merchant_ledger
                      WHERE merchant_id = ?1 AND entry_type = 'payout'
@@ -1325,7 +1325,7 @@ impl ServerDatabase {
         let mut max_updated = 0i64;
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT scope, updated_at_ms FROM miniapp_user_scopes
                      WHERE user_id = ?1 AND app_id = ?2 AND granted = 1",
                 )
@@ -1396,7 +1396,7 @@ impl ServerDatabase {
                     params![now_ms, user_id.0 as i64, app_id],
                 )?;
             }
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT scope FROM miniapp_user_scopes
                  WHERE user_id = ?1 AND app_id = ?2 AND granted = 1",
             )?;
@@ -2468,7 +2468,7 @@ impl ServerDatabase {
         let mut out = Vec::new();
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT delivery_id, order_id, event_id, event_type, target_url,
                             payload_json, attempt_count, last_http_status, last_error,
                             status, next_retry_at_ms, created_at_ms, updated_at_ms

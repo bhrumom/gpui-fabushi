@@ -497,7 +497,7 @@ pub fn list_wiki_revisions_conn(
     let comm = get_community_conn(conn, slug_or_id, None)?
         .ok_or_else(|| TelegramError::NotFound(format!("community '{slug_or_id}' not found")))?;
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT r.version, r.content_markdown, r.editor_actor_id, a.handle, r.summary, r.created_at_ms
              FROM community_wiki_revisions r
              JOIN community_actors a ON a.actor_id = r.editor_actor_id
@@ -619,7 +619,7 @@ pub fn list_mod_queue_conn(
     let mut out = Vec::new();
     if let Some(st) = status {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT item_id, community_id, target_kind, target_id, reporter_actor_id, source, reason, rule_triggered, status, resolved_by_actor_id, resolved_at_ms, created_at_ms
                  FROM community_mod_queue WHERE community_id = ?1 AND status = ?2 ORDER BY created_at_ms DESC LIMIT ?3",
             )
@@ -632,7 +632,7 @@ pub fn list_mod_queue_conn(
         }
     } else {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT item_id, community_id, target_kind, target_id, reporter_actor_id, source, reason, rule_triggered, status, resolved_by_actor_id, resolved_at_ms, created_at_ms
                  FROM community_mod_queue WHERE community_id = ?1 ORDER BY created_at_ms DESC LIMIT ?2",
             )
@@ -1027,7 +1027,7 @@ pub fn list_mod_logs_conn(conn: &Connection, slug_or_id: &str, limit: usize) -> 
     let comm = get_community_conn(conn, slug_or_id, None)?
         .ok_or_else(|| TelegramError::NotFound(format!("community '{slug_or_id}' not found")))?;
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT l.log_id, l.community_id, l.mod_actor_id, a.handle, a.actor_kind, l.action, l.target_kind, l.target_id, l.reason, l.rule_triggered, l.created_at_ms
              FROM community_mod_logs l
              JOIN community_actors a ON a.actor_id = l.mod_actor_id

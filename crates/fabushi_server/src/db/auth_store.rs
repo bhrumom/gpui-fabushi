@@ -328,7 +328,7 @@ impl ServerDatabase {
 
     pub fn list_user_passkeys(&self, user_id: UserId) -> Result<Vec<PasskeyCredentialRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT credential_id, user_id, public_key, sign_count, device_name, created_at_ms, last_used_at_ms FROM passkey_credentials WHERE user_id = ?1 ORDER BY created_at_ms DESC"
             ).map_db()?;
             let rows = stmt.query_map(params![user_id.0 as i64], |r| Ok(PasskeyCredentialRecord {
@@ -463,7 +463,7 @@ impl ServerDatabase {
     ) -> Result<Vec<SessionDto>> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT session_id, device_id, client_type, ip_address, created_at_ms, last_active_ms FROM sessions WHERE user_id = ?1 AND revoked_at_ms IS NULL AND expires_at_ms > ?2 ORDER BY last_active_ms DESC"
             ).map_db()?;
             let rows = stmt.query_map(params![user_id.0 as i64, now_ms], |r| {

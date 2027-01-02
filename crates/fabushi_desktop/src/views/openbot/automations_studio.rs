@@ -13,7 +13,7 @@ use fabushi_harness::scheduler::{MisfirePolicy, ScheduleSpec, validate_schedule_
 use fabushi_harness::workflows::{
     CreateWorkflowInput, DurableWorkflow, FabushiWorkflowService, FlowNodeKind,
     NodeExecutionTrace, QuickScriptWorkflowRequest, RunOp, SelfHealPatchProposal,
-    UpdateWorkflowInput, WorkflowExecutionMode, WorkflowRecord, WorkflowRunReport,
+    UpdateWorkflowInput, WorkflowExecutionMode, WorkflowRecord,
     WorkflowRunState, WorkflowRunStatus,
 };
 use serde_json::{Value, json};
@@ -1112,58 +1112,6 @@ impl AutomationsStudioState {
         };
         self.status_banner = Some((msg.clone(), false));
         Ok(msg)
-    }
-
-    /// Records the completion of an async run/dry-run/resume and re-hydrates from `svc`.
-    pub fn finish_async_run(
-        &mut self,
-        svc: &FabushiWorkflowService,
-        workflow_id: &str,
-        result: Result<WorkflowRunReport, String>,
-        lang: &str,
-    ) -> String {
-        if self.running_workflow_id.as_deref() == Some(workflow_id) {
-            self.running_workflow_id = None;
-        }
-        self.hydrate_from_service(svc, lang);
-        match result {
-            Ok(report) => {
-                let badge = AutomationRunBadge::from_status(Some(report.status));
-                let mode_tag = if report.dry_run { "Dry-Run" } else { "Live" };
-                let tok_tag = if report.llm_tokens_used == 0 {
-                    "0 Token".to_string()
-                } else {
-                    format!("{} Token", report.llm_tokens_used)
-                };
-                if report.dry_run {
-                    if let Some(item) = self.items.iter().find(|it| it.workflow_id == workflow_id) {
-                        let preview = format!(
-                            "{} · {} ({}ms, {})",
-                            build_permission_preview_summary(Some(svc), item, lang),
-                            badge.label(lang),
-                            report.duration_ms,
-                            tok_tag
-                        );
-                        self.dry_run_permission_preview
-                            .insert(workflow_id.to_string(), preview);
-                    }
-                }
-                let is_err = badge == AutomationRunBadge::Failed;
-                let msg = format!(
-                    "[{}] {} · {} · {}ms",
-                    mode_tag,
-                    badge.label(lang),
-                    tok_tag,
-                    report.duration_ms
-                );
-                self.status_banner = Some((msg.clone(), is_err));
-                msg
-            }
-            Err(err) => {
-                self.status_banner = Some((err.clone(), true));
-                err
-            }
-        }
     }
 }
 

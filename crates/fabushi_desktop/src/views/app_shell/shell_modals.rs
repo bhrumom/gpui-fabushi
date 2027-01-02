@@ -2955,85 +2955,52 @@ impl AppShell {
                     ) {
                         return;
                     }
-                    if let Some(fence) = self.capture_client_fence() {
-                        let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
-                        let (content, preview) = if let Some(period) = live_period_seconds {
-                            let exp =
-                                chrono::Utc::now().timestamp_millis() + i64::from(period) * 1000;
-                            (
-                                fabushi_proto::message::MessageContent::LiveLocation(
-                                    fabushi_proto::message::LiveLocationItem {
-                                        latitude,
-                                        longitude,
-                                        horizontal_accuracy: None,
-                                        live_period_seconds: period,
-                                        heading: None,
-                                        proximity_alert_radius: None,
-                                        expires_at_ms: Some(exp),
-                                    },
-                                ),
-                                "📍 Live Location".to_string(),
-                            )
-                        } else if let Some(title) = venue_title {
-                            let addr = venue_address.unwrap_or_default();
-                            let p = format!("📍 {title}");
-                            (
-                                fabushi_proto::message::MessageContent::Venue(
-                                    fabushi_proto::message::VenueItem {
-                                        latitude,
-                                        longitude,
-                                        title,
-                                        address: addr,
-                                        foursquare_id: None,
-                                        foursquare_type: None,
-                                    },
-                                ),
-                                p,
-                            )
-                        } else {
-                            (
-                                fabushi_proto::message::MessageContent::Location(
-                                    fabushi_proto::message::LocationItem {
-                                        latitude,
-                                        longitude,
-                                        horizontal_accuracy: None,
-                                    },
-                                ),
-                                format!("📍 {:.4}, {:.4}", latitude, longitude),
-                            )
-                        };
-                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                            if !fence.preflight_ui(&weak, app).await {
-                                return;
-                            }
-                            let c = fence.client.clone();
-                            let tok = fence.token.clone();
-                            let ep = fence.client_epoch;
-                            let _ = fence
-                                .client
-                                .runtime()
-                                .spawn(async move {
-                                    let req = RichSendMessageRequest {
-                                        chat_id: cid as i64,
-                                        text: Some(preview),
-                                        content: Some(content),
-                                        client_nonce: Some(c.next_client_nonce()),
-                                        skip_server_bot_reply,
-                                        ..Default::default()
-                                    };
-                                    let _ = c.send_message_durable_with_token(&tok, ep, req).await;
-                                })
-                                .await;
-                            let _ = weak.update(app, |s, cx| {
-                                if fence.is_valid(s)
-                                    && s.stage.read(cx).active_chat_id == Some(cid)
-                                {
-                                    s.load_historical_messages(cid, cx);
-                                }
-                            });
-                        })
-                        .detach();
-                    }
+                    let (content, preview) = if let Some(period) = live_period_seconds {
+                        let exp =
+                            chrono::Utc::now().timestamp_millis() + i64::from(period) * 1000;
+                        (
+                            fabushi_proto::message::MessageContent::LiveLocation(
+                                fabushi_proto::message::LiveLocationItem {
+                                    latitude,
+                                    longitude,
+                                    horizontal_accuracy: None,
+                                    live_period_seconds: period,
+                                    heading: None,
+                                    proximity_alert_radius: None,
+                                    expires_at_ms: Some(exp),
+                                },
+                            ),
+                            "📍 Live Location".to_string(),
+                        )
+                    } else if let Some(title) = venue_title {
+                        let addr = venue_address.unwrap_or_default();
+                        let p = format!("📍 {title}");
+                        (
+                            fabushi_proto::message::MessageContent::Venue(
+                                fabushi_proto::message::VenueItem {
+                                    latitude,
+                                    longitude,
+                                    title,
+                                    address: addr,
+                                    foursquare_id: None,
+                                    foursquare_type: None,
+                                },
+                            ),
+                            p,
+                        )
+                    } else {
+                        (
+                            fabushi_proto::message::MessageContent::Location(
+                                fabushi_proto::message::LocationItem {
+                                    latitude,
+                                    longitude,
+                                    horizontal_accuracy: None,
+                                },
+                            ),
+                            format!("📍 {:.4}, {:.4}", latitude, longitude),
+                        )
+                    };
+                    self.spawn_durable_rich_message_send(cid, preview, content, cx);
                 }
             }
             ModalActionOutcome::ShareContactSubmitted {
@@ -3051,50 +3018,17 @@ impl AppShell {
                     ) {
                         return;
                     }
-                    if let Some(fence) = self.capture_client_fence() {
-                        let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
-                        let preview = format!("👤 {first_name}");
-                        let content = fabushi_proto::message::MessageContent::Contact(
-                            fabushi_proto::message::ContactItem {
-                                phone_number,
-                                first_name,
-                                last_name,
-                                user_id,
-                                vcard: None,
-                            },
-                        );
-                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                            if !fence.preflight_ui(&weak, app).await {
-                                return;
-                            }
-                            let c = fence.client.clone();
-                            let tok = fence.token.clone();
-                            let ep = fence.client_epoch;
-                            let _ = fence
-                                .client
-                                .runtime()
-                                .spawn(async move {
-                                    let req = RichSendMessageRequest {
-                                        chat_id: cid as i64,
-                                        text: Some(preview),
-                                        content: Some(content),
-                                        client_nonce: Some(c.next_client_nonce()),
-                                        skip_server_bot_reply,
-                                        ..Default::default()
-                                    };
-                                    let _ = c.send_message_durable_with_token(&tok, ep, req).await;
-                                })
-                                .await;
-                            let _ = weak.update(app, |s, cx| {
-                                if fence.is_valid(s)
-                                    && s.stage.read(cx).active_chat_id == Some(cid)
-                                {
-                                    s.load_historical_messages(cid, cx);
-                                }
-                            });
-                        })
-                        .detach();
-                    }
+                    let preview = format!("👤 {first_name}");
+                    let content = fabushi_proto::message::MessageContent::Contact(
+                        fabushi_proto::message::ContactItem {
+                            phone_number,
+                            first_name,
+                            last_name,
+                            user_id,
+                            vcard: None,
+                        },
+                    );
+                    self.spawn_durable_rich_message_send(cid, preview, content, cx);
                 }
             }
             ModalActionOutcome::CreateTodoSubmitted { title, items } => {
@@ -3107,60 +3041,25 @@ impl AppShell {
                     ) {
                         return;
                     }
-                    if let Some(fence) = self.capture_client_fence() {
-                        let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
-                        let todo_items: Vec<fabushi_proto::cards::TodoItem> = items
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, t)| {
-                                fabushi_proto::cards::TodoItem::new(
-                                    format!("item_{}", i + 1),
-                                    t,
-                                )
-                            })
-                            .collect();
-                        let todo = fabushi_proto::cards::TodoCard::new(
-                            format!("todo_{}", self.client.next_client_nonce()),
-                            title.clone(),
-                            todo_items,
-                        );
-                        let preview = format!("☑️ {title}");
-                        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                            if !fence.preflight_ui(&weak, app).await {
-                                return;
-                            }
-                            let c = fence.client.clone();
-                            let tok = fence.token.clone();
-                            let ep = fence.client_epoch;
-                            let _ = fence
-                                .client
-                                .runtime()
-                                .spawn(async move {
-                                    let req = RichSendMessageRequest {
-                                        chat_id: cid as i64,
-                                        text: Some(preview),
-                                        content: Some(
-                                            fabushi_proto::message::MessageContent::Todo(
-                                                todo,
-                                            ),
-                                        ),
-                                        client_nonce: Some(c.next_client_nonce()),
-                                        skip_server_bot_reply,
-                                        ..Default::default()
-                                    };
-                                    let _ = c.send_message_durable_with_token(&tok, ep, req).await;
-                                })
-                                .await;
-                            let _ = weak.update(app, |s, cx| {
-                                if fence.is_valid(s)
-                                    && s.stage.read(cx).active_chat_id == Some(cid)
-                                {
-                                    s.load_historical_messages(cid, cx);
-                                }
-                            });
+                    let todo_items: Vec<fabushi_proto::cards::TodoItem> = items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            fabushi_proto::cards::TodoItem::new(format!("item_{}", i + 1), t)
                         })
-                        .detach();
-                    }
+                        .collect();
+                    let todo = fabushi_proto::cards::TodoCard::new(
+                        format!("todo_{}", self.client.next_client_nonce()),
+                        title.clone(),
+                        todo_items,
+                    );
+                    let preview = format!("☑️ {title}");
+                    self.spawn_durable_rich_message_send(
+                        cid,
+                        preview,
+                        fabushi_proto::message::MessageContent::Todo(todo),
+                        cx,
+                    );
                 }
             }
             ModalActionOutcome::AppendTodoItemSubmitted {

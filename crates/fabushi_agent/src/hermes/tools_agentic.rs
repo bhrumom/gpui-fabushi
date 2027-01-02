@@ -4368,6 +4368,16 @@ async fn tool_computer_windows(raw_args: Value, ctx: &HermesToolContext) -> Herm
     HermesToolResult::ok("computer_windows", payload.to_string(), Some(payload))
 }
 
+fn parse_required_pid(tool_name: &str, args: &Value) -> Result<u32, HermesToolResult> {
+    args.get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&p| p > 0)
+        .ok_or_else(|| {
+            HermesToolResult::err(tool_name, "Missing required positive integer 'pid' parameter")
+        })
+}
+
 async fn tool_computer_window_state(raw_args: Value, ctx: &HermesToolContext) -> HermesToolResult {
     let args = sanitize_cua_tool_args(&raw_args);
     let (provider, user_id, bot_id) =
@@ -4375,17 +4385,7 @@ async fn tool_computer_window_state(raw_args: Value, ctx: &HermesToolContext) ->
             Ok(v) => v,
             Err(err_res) => return err_res,
         };
-    let Some(pid) = args
-        .get("pid")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|&p| p > 0)
-    else {
-        return HermesToolResult::err(
-            "computer_window_state",
-            "Missing required positive integer 'pid' parameter",
-        );
-    };
+    let pid = match parse_required_pid("computer_window_state", &args) { Ok(v) => v, Err(err_res) => return err_res };
     let window_id = args.get("window_id").and_then(Value::as_u64);
     let max_depth = args
         .get("max_depth")
@@ -4489,17 +4489,7 @@ async fn tool_computer_verify_state(raw_args: Value, ctx: &HermesToolContext) ->
             Ok(v) => v,
             Err(err_res) => return err_res,
         };
-    let Some(pid) = args
-        .get("pid")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|&p| p > 0)
-    else {
-        return HermesToolResult::err(
-            "computer_verify_state",
-            "Missing required positive integer 'pid' parameter",
-        );
-    };
+    let pid = match parse_required_pid("computer_verify_state", &args) { Ok(v) => v, Err(err_res) => return err_res };
     let Some(window_id) = args.get("window_id").and_then(Value::as_u64) else {
         return HermesToolResult::err(
             "computer_verify_state",
@@ -4681,17 +4671,7 @@ async fn tool_computer_window_manage(raw_args: Value, ctx: &HermesToolContext) -
             Ok(v) => v,
             Err(err_res) => return err_res,
         };
-    let Some(pid) = args
-        .get("pid")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|&p| p > 0)
-    else {
-        return HermesToolResult::err(
-            "computer_window_manage",
-            "Missing required positive integer 'pid' parameter",
-        );
-    };
+    let pid = match parse_required_pid("computer_window_manage", &args) { Ok(v) => v, Err(err_res) => return err_res };
     let Some(window_id) = args.get("window_id").and_then(Value::as_u64) else {
         return HermesToolResult::err(
             "computer_window_manage",
@@ -4897,17 +4877,7 @@ async fn tool_computer_invoke_menu(raw_args: Value, ctx: &HermesToolContext) -> 
             Ok(v) => v,
             Err(err_res) => return err_res,
         };
-    let Some(pid) = args
-        .get("pid")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|&p| p > 0)
-    else {
-        return HermesToolResult::err(
-            "computer_invoke_menu",
-            "Missing required positive integer 'pid' parameter",
-        );
-    };
+    let pid = match parse_required_pid("computer_invoke_menu", &args) { Ok(v) => v, Err(err_res) => return err_res };
     let window_id = args.get("window_id").and_then(Value::as_u64);
     let path: Vec<String> = args
         .get("path")

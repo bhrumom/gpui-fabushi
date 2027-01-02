@@ -2752,36 +2752,16 @@ impl AppShell {
         .detach();
     }
 
-    fn poll_remote_clipboard_once(
-        &mut self,
-        node_id: String,
-        since_seq: u64,
+    fn spawn_overlay_remote_op(
+        &self,
+        fence: ComputerAuthFence,
         overlay: Entity<ComputerWorkbench>,
+        req: RemoteComputerCommandRequest,
         cx: &mut Context<Self>,
+        on_ok: impl FnOnce(String, &Entity<ComputerWorkbench>, &mut Context<Self>) + 'static,
     ) {
-        let Some(fence) = self.computer_fence() else {
-            return;
-        };
         let relay_token = overlay.read(cx).assist_relay_token.clone();
-        let caller_label = self
-            .session_sync
-            .username
-            .clone()
-            .unwrap_or_else(|| "Desktop".to_string());
         let c = fence.client().clone();
-        let device_id = c.device_id();
-        let req = RemoteComputerCommandRequest {
-            node_id,
-            caller_device_id: Some(device_id.clone()),
-            caller_bot_id: None,
-            caller_label,
-            operation: RemoteComputerOp::SyncClipboard {
-                op: "get".to_string(),
-                text: None,
-                seq: Some(since_seq),
-                origin: Some(device_id),
-            },
-        };
         cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
             let tok = fence.token().to_string();
             let epoch = fence.client_epoch();
@@ -2798,33 +2778,66 @@ impl AppShell {
                 }
                 if let Ok(out) = res {
                     if out.ok {
-                        let (txt_opt, seq_opt) = parse_clipboard_sync_response(&out.stdout);
-                        if let Some(txt) = txt_opt {
-                            let should_apply = overlay.update(cx, |wb, _| {
-                                if !wb.is_clipboard_synced {
-                                    return false;
-                                }
-                                if wb.last_synced_clipboard_text.as_deref() == Some(txt.as_str()) {
-                                    return false;
-                                }
-                                if let Some(s) = seq_opt {
-                                    if s <= wb.last_remote_clipboard_seq {
-                                        return false;
-                                    }
-                                    wb.last_remote_clipboard_seq = s;
-                                }
-                                wb.last_synced_clipboard_text = Some(txt.clone());
-                                true
-                            });
-                            if should_apply {
-                                cx.write_to_clipboard(ClipboardItem::new_string(txt));
-                            }
-                        }
+                        on_ok(out.stdout, &overlay, cx);
                     }
                 }
             });
         })
         .detach();
+    }
+
+    fn poll_remote_clipboard_once(
+        &mut self,
+        node_id: String,
+        since_seq: u64,
+        overlay: Entity<ComputerWorkbench>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.computer_fence() else {
+            return;
+        };
+        let caller_label = self
+            .session_sync
+            .username
+            .clone()
+            .unwrap_or_else(|| "Desktop".to_string());
+        let device_id = fence.client().device_id();
+        let req = RemoteComputerCommandRequest {
+            node_id,
+            caller_device_id: Some(device_id.clone()),
+            caller_bot_id: None,
+            caller_label,
+            operation: RemoteComputerOp::SyncClipboard {
+                op: "get".to_string(),
+                text: None,
+                seq: Some(since_seq),
+                origin: Some(device_id),
+            },
+        };
+        self.spawn_overlay_remote_op(fence, overlay, req, cx, |stdout, overlay, cx| {
+            let (txt_opt, seq_opt) = parse_clipboard_sync_response(&stdout);
+            if let Some(txt) = txt_opt {
+                let should_apply = overlay.update(cx, |wb, _| {
+                    if !wb.is_clipboard_synced {
+                        return false;
+                    }
+                    if wb.last_synced_clipboard_text.as_deref() == Some(txt.as_str()) {
+                        return false;
+                    }
+                    if let Some(s) = seq_opt {
+                        if s <= wb.last_remote_clipboard_seq {
+                            return false;
+                        }
+                        wb.last_remote_clipboard_seq = s;
+                    }
+                    wb.last_synced_clipboard_text = Some(txt.clone());
+                    true
+                });
+                if should_apply {
+                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                }
+            }
+        });
     }
 
     fn fetch_remote_host_capabilities(
@@ -2839,48 +2852,27 @@ impl AppShell {
         let Some(fence) = self.computer_fence() else {
             return;
         };
-        let relay_token = overlay.read(cx).assist_relay_token.clone();
         let caller_label = self
             .session_sync
             .username
             .clone()
             .unwrap_or_else(|| "Desktop".to_string());
-        let c = fence.client().clone();
         let req = RemoteComputerCommandRequest {
             node_id,
-            caller_device_id: Some(c.device_id()),
+            caller_device_id: Some(fence.client().device_id()),
             caller_bot_id: None,
             caller_label,
             operation: RemoteComputerOp::GetCapabilities,
         };
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let tok = fence.token().to_string();
-            let epoch = fence.client_epoch();
-            let res = run_on_tokio(&c.clone(), async move {
-                execute_remote_op_any_token(&c, &tok, epoch, relay_token.as_deref(), &req).await
-            })
-            .await
-            .and_then(|inner| inner);
-            let _ = weak.update(app, |shell, cx| {
-                if !shell.computer_fence_matches(&fence)
-                    || shell.overlays.computer_overlay.as_ref() != Some(&overlay)
-                {
-                    return;
-                }
-                if let Ok(out) = res {
-                    if out.ok {
-                        if let Ok(caps) = serde_json::from_str::<HostCapabilitiesDto>(&out.stdout) {
-                            overlay.update(cx, |wb, wcx| {
-                                if wb.set_host_capabilities(Some(caps)) {
-                                    wcx.notify();
-                                }
-                            });
-                        }
+        self.spawn_overlay_remote_op(fence, overlay, req, cx, |stdout, overlay, cx| {
+            if let Ok(caps) = serde_json::from_str::<HostCapabilitiesDto>(&stdout) {
+                overlay.update(cx, |wb, wcx| {
+                    if wb.set_host_capabilities(Some(caps)) {
+                        wcx.notify();
                     }
-                }
-            });
-        })
-        .detach();
+                });
+            }
+        });
     }
 
     fn poll_remote_presence_once(
@@ -2892,50 +2884,29 @@ impl AppShell {
         let Some(fence) = self.computer_fence() else {
             return;
         };
-        let relay_token = overlay.read(cx).assist_relay_token.clone();
         let caller_label = self
             .session_sync
             .username
             .clone()
             .unwrap_or_else(|| "Desktop".to_string());
-        let c = fence.client().clone();
         let req = RemoteComputerCommandRequest {
             node_id,
-            caller_device_id: Some(c.device_id()),
+            caller_device_id: Some(fence.client().device_id()),
             caller_bot_id: None,
             caller_label,
             operation: RemoteComputerOp::ListPresence,
         };
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let tok = fence.token().to_string();
-            let epoch = fence.client_epoch();
-            let res = run_on_tokio(&c.clone(), async move {
-                execute_remote_op_any_token(&c, &tok, epoch, relay_token.as_deref(), &req).await
-            })
-            .await
-            .and_then(|inner| inner);
-            let _ = weak.update(app, |shell, cx| {
-                if !shell.computer_fence_matches(&fence)
-                    || shell.overlays.computer_overlay.as_ref() != Some(&overlay)
-                {
-                    return;
-                }
-                if let Ok(out) = res {
-                    if out.ok {
-                        if let Ok(cursors) =
-                            serde_json::from_str::<Vec<AgentCursorPresenceDto>>(&out.stdout)
-                        {
-                            overlay.update(cx, |wb, wcx| {
-                                if wb.set_agent_cursors(cursors) {
-                                    wcx.notify();
-                                }
-                            });
-                        }
+        self.spawn_overlay_remote_op(fence, overlay, req, cx, |stdout, overlay, cx| {
+            if let Ok(cursors) =
+                serde_json::from_str::<Vec<AgentCursorPresenceDto>>(&stdout)
+            {
+                overlay.update(cx, |wb, wcx| {
+                    if wb.set_agent_cursors(cursors) {
+                        wcx.notify();
                     }
-                }
-            });
-        })
-        .detach();
+                });
+            }
+        });
     }
 
     fn capture_and_save_remote_screenshot(
@@ -4818,23 +4789,7 @@ impl AppShell {
             self.overlays.computer_overlay = None;
         }
         self.main_menu_drawer.update(cx, |d, _| d.close());
-        self.sidebar.update(cx, |sb, sb_cx| {
-            sb.cancel_compose_mode();
-            sb.is_account_popover_open = false;
-            sb_cx.notify();
-        });
-        if self.composer.read(cx).is_compose_isolated
-            && !self.is_compose_or_creation_modal_active(cx)
-        {
-            self.exit_compose_or_modal_isolation(true, cx);
-        } else {
-            self.sync_compose_state_to_composer(true, cx);
-        }
-        self.stage.update(cx, |st, st_cx| {
-            st.more_menu_open = false;
-            st.ttl_submenu_open = false;
-            st_cx.notify();
-        });
+        self.dismiss_compose_and_menus_for_panel_switch(cx);
         if cfg!(target_os = "macos") {
             request_permissions_refresh(true);
         }
@@ -4868,23 +4823,7 @@ impl AppShell {
         create_cloud_for_bot: Option<Option<u64>>,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar.update(cx, |sb, sb_cx| {
-            sb.cancel_compose_mode();
-            sb.is_account_popover_open = false;
-            sb_cx.notify();
-        });
-        if self.composer.read(cx).is_compose_isolated
-            && !self.is_compose_or_creation_modal_active(cx)
-        {
-            self.exit_compose_or_modal_isolation(true, cx);
-        } else {
-            self.sync_compose_state_to_composer(true, cx);
-        }
-        self.stage.update(cx, |st, st_cx| {
-            st.more_menu_open = false;
-            st.ttl_submenu_open = false;
-            st_cx.notify();
-        });
+        self.dismiss_compose_and_menus_for_panel_switch(cx);
         self.settings_router.update(cx, |sr, scx| {
             sr.standalone_computers_mode = false;
             sr.navigate_to(SettingsSectionType::Computers, true, scx);

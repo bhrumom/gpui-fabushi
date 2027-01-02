@@ -583,7 +583,7 @@ fn read_installed_state_conn(
         .optional()?;
     let (rev, updated_ms) = meta.unwrap_or((0, 0));
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT app_id, pinned_version, enabled, pinned_nav_rail, granted_capabilities_json,
                 trust_tier, updated_at_ms, deleted
          FROM fapp_user_installed
@@ -636,7 +636,7 @@ fn read_sync_deltas_conn(
         .unwrap_or(0)
         .max(0) as u64;
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT key, value, deleted, revision, updated_at_ms, device_id
          FROM fapp_user_sync_kv
          WHERE user_id = ?1 AND app_id = ?2 AND revision > ?3
@@ -2119,7 +2119,7 @@ impl ServerDatabase {
             .pool
             .with_reader(|conn| {
                 let mut stmt = conn
-                    .prepare("SELECT app_id, COUNT(*) FROM fapp_abuse_reports GROUP BY app_id")
+                    .prepare_cached("SELECT app_id, COUNT(*) FROM fapp_abuse_reports GROUP BY app_id")
                     .map_err(|e| fabushi_core::error::TelegramError::Database(e.to_string()))?;
                 let pairs = stmt
                     .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u32)))

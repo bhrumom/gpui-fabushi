@@ -4542,18 +4542,28 @@ pub fn validate_loopback_guestd_url(raw_url: &str) -> Result<reqwest::Url, Strin
 }
 
 fn build_loopback_guestd_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("failed to build loopback HTTP client: {e}"))
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| format!("failed to build loopback HTTP client: {e}"))
+        })
+        .clone()
 }
 
 async fn read_bounded_http_body(resp: reqwest::Response) -> Result<Vec<u8>, String> {
     use futures::StreamExt as _;
+    let initial_cap = resp
+        .content_length()
+        .map(|n| n.min(MAX_GUESTD_HTTP_BODY_BYTES as u64) as usize)
+        .unwrap_or(0);
     let mut stream = resp.bytes_stream();
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(initial_cap);
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("failed reading guestd response body: {e}"))?;
         if buf.len().saturating_add(bytes.len()) > MAX_GUESTD_HTTP_BODY_BYTES {

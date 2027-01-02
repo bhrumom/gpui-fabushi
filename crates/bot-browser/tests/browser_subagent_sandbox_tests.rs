@@ -43,6 +43,68 @@ use bot_browser::{
     validate_resolved_ips,
 };
 
+
+fn mock_engine_ready(pid: u32, profile_dir: Option<String>, temporary_profile: bool) -> EngineMsg {
+    EngineMsg::Ready {
+        chromium_major: 156,
+        pid,
+        downloads: true,
+        policy: true,
+        prompts: true,
+        popups: true,
+        find: true,
+        context_menu: true,
+        partitions: true,
+        remote_proxy: false,
+        agent_tools: true,
+        preview: false,
+        permission_sync: false,
+        preview_credit: false,
+        frame_authority: true,
+        extensions: false,
+        cookies: true,
+        agent_files: true,
+        passkeys: false,
+        trace_isolation: false,
+        menu_extras: false,
+        tab_lifecycle: true,
+        tab_hibernation: false,
+        host_clipboard: false,
+        x11_clipboard: false,
+        fingerprint_profiles: true,
+        host_file_dialogs: true,
+        profile_dir,
+        temporary_profile,
+        profile_fallback_reason: None,
+    }
+}
+
+fn mock_tab_snapshot(
+    tab_id: u64,
+    url: String,
+    title: &str,
+    can_go_back: bool,
+    document: u64,
+) -> bot_browser::engine::protocol::TabSnapshot {
+    use bot_browser::engine::protocol::{ContextKind, CursorKind, TabSnapshot};
+    TabSnapshot {
+        tab_id,
+        url,
+        title: title.to_string(),
+        loading: false,
+        audible: false,
+        can_go_back,
+        can_go_forward: false,
+        zoom: 1.0,
+        cursor: CursorKind::Default,
+        load_error: None,
+        favicon: None,
+        context: ContextKind::Default,
+        preview: None,
+        agent_driven: true,
+        document,
+    }
+}
 // ---------------------------------------------------------------------------
 // 1. TakeoverReason & Protected Page Classification
 // ---------------------------------------------------------------------------
@@ -1008,38 +1070,7 @@ async fn cef_engine_sandbox_isolates_downloads_blocks_executables_and_routes_upl
             if let Ok(host_msg) = serde_json::from_str::<HostMsg>(line.trim()) {
                 match host_msg {
                     HostMsg::Hello { .. } => {
-                        send_engine(EngineMsg::Ready {
-                            chromium_major: 156,
-                            pid: 88888,
-                            downloads: true,
-                            policy: true,
-                            prompts: true,
-                            popups: true,
-                            find: true,
-                            context_menu: true,
-                            partitions: true,
-                            remote_proxy: false,
-                            agent_tools: true,
-                            preview: false,
-                            permission_sync: false,
-                            preview_credit: false,
-                            frame_authority: true,
-                            extensions: false,
-                            cookies: true,
-                            agent_files: true,
-                            passkeys: false,
-                            trace_isolation: false,
-                            menu_extras: false,
-                            tab_lifecycle: true,
-                            tab_hibernation: false,
-                            host_clipboard: false,
-                            x11_clipboard: false,
-                            fingerprint_profiles: true,
-                            host_file_dialogs: true,
-                            profile_dir: None,
-                            temporary_profile: false,
-                            profile_fallback_reason: None,
-                        });
+                        send_engine(mock_engine_ready(88888, None, false));
                     }
                     HostMsg::OpenTab {
                         tab_id,
@@ -2093,7 +2124,6 @@ async fn m2_chrome_cdp_auto_download_isolation_dangerous_purge_and_host_facts() 
 #[cfg(unix)]
 #[tokio::test]
 async fn m2_m3_cef_late_bind_user_save_stale_doc_race_and_atomic_staging_rollback() {
-    use bot_browser::engine::protocol::{ContextKind, CursorKind, TabSnapshot};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -2124,125 +2154,30 @@ async fn m2_m3_cef_late_bind_user_save_stale_doc_race_and_atomic_staging_rollbac
             if let Ok(host_msg) = serde_json::from_str::<HostMsg>(line.trim()) {
                 match host_msg {
                     HostMsg::Hello { .. } => {
-                        send_engine(EngineMsg::Ready {
-                            chromium_major: 156,
-                            pid: 77777,
-                            downloads: true,
-                            policy: true,
-                            prompts: true,
-                            popups: true,
-                            find: true,
-                            context_menu: true,
-                            partitions: true,
-                            remote_proxy: false,
-                            agent_tools: true,
-                            preview: false,
-                            permission_sync: false,
-                            preview_credit: false,
-                            frame_authority: true,
-                            extensions: false,
-                            cookies: true,
-                            agent_files: true,
-                            passkeys: false,
-                            trace_isolation: false,
-                            menu_extras: false,
-                            tab_lifecycle: true,
-                            tab_hibernation: false,
-                            host_clipboard: false,
-                            x11_clipboard: false,
-                            fingerprint_profiles: true,
-                            host_file_dialogs: true,
-                            profile_dir: None,
-                            temporary_profile: false,
-                            profile_fallback_reason: None,
-                        });
+                        send_engine(mock_engine_ready(77777, None, false));
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {
                         send_engine(EngineMsg::TabUpdate {
-                            tab: TabSnapshot {
-                                tab_id,
-                                url,
-                                title: "Init".to_string(),
-                                loading: false,
-                                audible: false,
-                                can_go_back: false,
-                                can_go_forward: false,
-                                zoom: 1.0,
-                                cursor: CursorKind::Default,
-                                load_error: None,
-                                favicon: None,
-                                context: ContextKind::Default,
-                                preview: None,
-                                agent_driven: true,
-                                document: 1,
-                            },
+                            tab: mock_tab_snapshot(tab_id, url, "Init", false, 1),
                         });
                     }
                     HostMsg::Navigate { tab_id, url } => {
                         if url == "https://allowed.example.com/stale-race" {
                             // 1) Emit STALE in-flight TabUpdate for OLD document=1 (must be ignored!)
                             send_engine(EngineMsg::TabUpdate {
-                                tab: TabSnapshot {
-                                    tab_id,
-                                    url: "https://allowed.example.com/initial".to_string(),
-                                    title: "Stale Old Page".to_string(),
-                                    loading: false,
-                                    audible: false,
-                                    can_go_back: false,
-                                    can_go_forward: false,
-                                    zoom: 1.0,
-                                    cursor: CursorKind::Default,
-                                    load_error: None,
-                                    favicon: None,
-                                    context: ContextKind::Default,
-                                    preview: None,
-                                    agent_driven: true,
-                                    document: 1,
-                                },
+                                tab: mock_tab_snapshot(tab_id, "https://allowed.example.com/initial".to_string(), "Stale Old Page", false, 1),
                             });
                             std::thread::sleep(Duration::from_millis(30));
                             // 2) Emit REAL committed document=2 redirecting to IMDS!
                             send_engine(EngineMsg::TabUpdate {
-                                tab: TabSnapshot {
-                                    tab_id,
-                                    url: "http://169.254.169.254/latest/meta-data/".to_string(),
-                                    title: "IMDS".to_string(),
-                                    loading: false,
-                                    audible: false,
-                                    can_go_back: true,
-                                    can_go_forward: false,
-                                    zoom: 1.0,
-                                    cursor: CursorKind::Default,
-                                    load_error: None,
-                                    favicon: None,
-                                    context: ContextKind::Default,
-                                    preview: None,
-                                    agent_driven: true,
-                                    document: 2,
-                                },
+                                tab: mock_tab_snapshot(tab_id, "http://169.254.169.254/latest/meta-data/".to_string(), "IMDS", true, 2),
                             });
                         } else if url == "https://allowed.example.com/trigger-user-save-dl" {
                             // Simulate DownloadSaveRequest completion (`user_save: true`) on sandboxed tab
                             let dl_path = engine_dl_srv.join("invoice.csv");
                             std::fs::write(&dl_path, b"total,99\n").unwrap();
                             send_engine(EngineMsg::TabUpdate {
-                                tab: TabSnapshot {
-                                    tab_id,
-                                    url: "https://site-b.example.com/switched".to_string(),
-                                    title: "Switched".to_string(),
-                                    loading: false,
-                                    audible: false,
-                                    can_go_back: true,
-                                    can_go_forward: false,
-                                    zoom: 1.0,
-                                    cursor: CursorKind::Default,
-                                    load_error: None,
-                                    favicon: None,
-                                    context: ContextKind::Default,
-                                    preview: None,
-                                    agent_driven: true,
-                                    document: 4,
-                                },
+                                tab: mock_tab_snapshot(tab_id, "https://site-b.example.com/switched".to_string(), "Switched", true, 4),
                             });
                             send_engine(EngineMsg::Download {
                                 tab_id,
@@ -2262,23 +2197,7 @@ async fn m2_m3_cef_late_bind_user_save_stale_doc_race_and_atomic_staging_rollbac
                             });
                         } else {
                             send_engine(EngineMsg::TabUpdate {
-                                tab: TabSnapshot {
-                                    tab_id,
-                                    url,
-                                    title: "OK".to_string(),
-                                    loading: false,
-                                    audible: false,
-                                    can_go_back: true,
-                                    can_go_forward: false,
-                                    zoom: 1.0,
-                                    cursor: CursorKind::Default,
-                                    load_error: None,
-                                    favicon: None,
-                                    context: ContextKind::Default,
-                                    preview: None,
-                                    agent_driven: true,
-                                    document: 3,
-                                },
+                                tab: mock_tab_snapshot(tab_id, url, "OK", true, 3),
                             });
                         }
                     }
@@ -3872,7 +3791,7 @@ async fn sec05_click_assist_blocks_toctou_origin_drift_rechecks_post_click_and_p
 #[tokio::test]
 async fn cef_upload_retains_staged_file_preserves_filename_allows_large_disk_video_and_wipes_on_origin_change() {
     use bot_browser::engine::host::CefEngineHost;
-    use bot_browser::engine::protocol::{ContextKind, CursorKind, EngineMsg, HostMsg, TabSnapshot};
+    use bot_browser::engine::protocol::{EngineMsg, HostMsg};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
@@ -3913,80 +3832,17 @@ async fn cef_upload_retains_staged_file_preserves_filename_allows_large_disk_vid
             if let Ok(host_msg) = serde_json::from_str::<HostMsg>(line.trim()) {
                 match host_msg {
                     HostMsg::Hello { .. } => {
-                        send_engine(EngineMsg::Ready {
-                            chromium_major: 156,
-                            pid: 88888,
-                            downloads: true,
-                            policy: true,
-                            prompts: true,
-                            popups: true,
-                            find: true,
-                            context_menu: true,
-                            partitions: true,
-                            remote_proxy: false,
-                            agent_tools: true,
-                            preview: false,
-                            permission_sync: false,
-                            preview_credit: false,
-                            frame_authority: true,
-                            extensions: false,
-                            cookies: true,
-                            agent_files: true,
-                            passkeys: false,
-                            trace_isolation: false,
-                            menu_extras: false,
-                            tab_lifecycle: true,
-                            tab_hibernation: false,
-                            host_clipboard: false,
-                            x11_clipboard: false,
-                            fingerprint_profiles: true,
-                            host_file_dialogs: true,
-                            profile_dir: None,
-                            temporary_profile: false,
-                            profile_fallback_reason: None,
-                        });
+                        send_engine(mock_engine_ready(88888, None, false));
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {
                         send_engine(EngineMsg::TabUpdate {
-                            tab: TabSnapshot {
-                                tab_id,
-                                url,
-                                title: "WeChat MP".to_string(),
-                                loading: false,
-                                audible: false,
-                                can_go_back: false,
-                                can_go_forward: false,
-                                zoom: 1.0,
-                                cursor: CursorKind::Default,
-                                load_error: None,
-                                favicon: None,
-                                context: ContextKind::Default,
-                                preview: None,
-                                agent_driven: true,
-                                document: doc_seq,
-                            },
+                            tab: mock_tab_snapshot(tab_id, url, "WeChat MP", false, doc_seq),
                         });
                     }
                     HostMsg::Navigate { tab_id, url } => {
                         doc_seq += 1;
                         send_engine(EngineMsg::TabUpdate {
-                            tab: TabSnapshot {
-                                tab_id,
-                                url,
-                                title: "Navigated".to_string(),
-                                loading: false,
-                                audible: false,
-                                can_go_back: true,
-                                can_go_forward: false,
-                                zoom: 1.0,
-                                cursor: CursorKind::Default,
-                                load_error: None,
-                                favicon: None,
-                                context: ContextKind::Default,
-                                preview: None,
-                                agent_driven: true,
-                                document: doc_seq,
-                            },
+                            tab: mock_tab_snapshot(tab_id, url, "Navigated", true, doc_seq),
                         });
                     }
                     HostMsg::UploadFiles {
@@ -4147,7 +4003,7 @@ async fn cef_upload_retains_staged_file_preserves_filename_allows_large_disk_vid
 #[tokio::test]
 async fn cef_upload_succeeds_across_throwaway_profiles_legacy_engines_and_marker_self_heal() {
     use bot_browser::engine::{
-        CefEngineHost, CursorKind, EngineMsg, HostMsg, OpenTabOptions, TabSnapshot,
+        CefEngineHost, EngineMsg, HostMsg, OpenTabOptions,
     };
     use parking_lot::Mutex as SyncMutex;
     use std::io::{BufRead, BufReader, Write};
@@ -4225,58 +4081,11 @@ async fn cef_upload_succeeds_across_throwaway_profiles_legacy_engines_and_marker
                 };
                 match msg {
                     HostMsg::Hello { .. } => {
-                        send_engine(EngineMsg::Ready {
-                            chromium_major: 156,
-                            pid: throwaway_pid,
-                            downloads: true,
-                            policy: true,
-                            prompts: true,
-                            popups: true,
-                            find: true,
-                            context_menu: true,
-                            partitions: true,
-                            remote_proxy: false,
-                            agent_tools: true,
-                            preview: false,
-                            permission_sync: false,
-                            preview_credit: false,
-                            frame_authority: true,
-                            extensions: false,
-                            cookies: true,
-                            agent_files: true,
-                            passkeys: false,
-                            trace_isolation: false,
-                            menu_extras: false,
-                            tab_lifecycle: true,
-                            tab_hibernation: false,
-                            host_clipboard: false,
-                            x11_clipboard: false,
-                            fingerprint_profiles: true,
-                            host_file_dialogs: true,
-                            profile_dir: Some(engine_profile.to_string_lossy().into_owned()),
-                            temporary_profile: true,
-                            profile_fallback_reason: None,
-                        });
+                        send_engine(mock_engine_ready(throwaway_pid, Some(engine_profile.to_string_lossy().into_owned()), true));
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {
                         send_engine(EngineMsg::TabUpdate {
-                            tab: TabSnapshot {
-                                tab_id,
-                                url,
-                                title: "WeChat MP".into(),
-                                loading: false,
-                                can_go_back: false,
-                                can_go_forward: false,
-                                zoom: 1.0,
-                                cursor: CursorKind::Default,
-                                load_error: None,
-                                favicon: None,
-                                context: Default::default(),
-                                preview: None,
-                                agent_driven: true,
-                                document: 1,
-                                audible: false,
-                            },
+                            tab: mock_tab_snapshot(tab_id, url, "WeChat MP", false, 1),
                         });
                     }
                     HostMsg::UploadFiles {
@@ -4463,58 +4272,11 @@ async fn cef_upload_succeeds_across_throwaway_profiles_legacy_engines_and_marker
                 match msg {
                     HostMsg::Hello { .. } => {
                         // Legacy rev <= 19 Ready message: `profile_dir: None`, `temporary_profile: false`.
-                        send_engine(EngineMsg::Ready {
-                            chromium_major: 156,
-                            pid: legacy_pid,
-                            downloads: true,
-                            policy: true,
-                            prompts: true,
-                            popups: true,
-                            find: true,
-                            context_menu: true,
-                            partitions: true,
-                            remote_proxy: false,
-                            agent_tools: true,
-                            preview: false,
-                            permission_sync: false,
-                            preview_credit: false,
-                            frame_authority: true,
-                            extensions: false,
-                            cookies: true,
-                            agent_files: true,
-                            passkeys: false,
-                            trace_isolation: false,
-                            menu_extras: false,
-                            tab_lifecycle: true,
-                            tab_hibernation: false,
-                            host_clipboard: false,
-                            x11_clipboard: false,
-                            fingerprint_profiles: true,
-                            host_file_dialogs: true,
-                            profile_dir: None,
-                            temporary_profile: false,
-                            profile_fallback_reason: None,
-                        });
+                        send_engine(mock_engine_ready(legacy_pid, None, false));
                     }
                     HostMsg::OpenTab { tab_id, url, .. } => {
                         send_engine(EngineMsg::TabUpdate {
-                            tab: TabSnapshot {
-                                tab_id,
-                                url,
-                                title: "WeChat MP".into(),
-                                loading: false,
-                                can_go_back: false,
-                                can_go_forward: false,
-                                zoom: 1.0,
-                                cursor: CursorKind::Default,
-                                load_error: None,
-                                favicon: None,
-                                context: Default::default(),
-                                preview: None,
-                                agent_driven: true,
-                                document: 1,
-                                audible: false,
-                            },
+                            tab: mock_tab_snapshot(tab_id, url, "WeChat MP", false, 1),
                         });
                     }
                     HostMsg::UploadFiles {

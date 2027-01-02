@@ -280,6 +280,7 @@ pub async fn contacts_list_all(auth: AuthBearer, State(state): State<Arc<AppStat
             let target_uid = UserId(c.user_id);
             seen.insert(target_uid);
             if !c.is_bot
+                && c.phone.is_some()
                 && !crate::routes::privacy::evaluate_privacy_rule(
                     &state.db,
                     target_uid,
@@ -299,25 +300,39 @@ pub async fn contacts_list_all(auth: AuthBearer, State(state): State<Arc<AppStat
                     for m in members {
                         if m != auth.user_id && seen.insert(m) {
                             if let Ok(Some(u)) = state.db.get_user(m) {
-                                let phone_visible = u.is_bot
+                                let phone = if u.phone.is_none() {
+                                    None
+                                } else if u.is_bot
                                     || crate::routes::privacy::evaluate_privacy_rule(
                                         &state.db,
                                         u.user_id,
                                         auth.user_id,
                                         crate::routes::privacy::PrivacyCategory::Phone,
-                                    );
-                                let bio_visible = u.is_bot
+                                    )
+                                {
+                                    u.phone
+                                } else {
+                                    None
+                                };
+                                let bio = if u.bio.is_none() {
+                                    None
+                                } else if u.is_bot
                                     || crate::routes::privacy::evaluate_privacy_rule(
                                         &state.db,
                                         u.user_id,
                                         auth.user_id,
                                         crate::routes::privacy::PrivacyCategory::Bio,
-                                    );
+                                    )
+                                {
+                                    u.bio
+                                } else {
+                                    None
+                                };
                                 contacts.push(json!({
                                     "user_id": u.user_id.0, "chat_id": ch.chat_id.0, "first_name": u.first_name,
                                     "last_name": u.last_name, "username": u.username,
-                                    "phone": if phone_visible { u.phone } else { None },
-                                    "bio": if bio_visible { u.bio } else { None },
+                                    "phone": phone,
+                                    "bio": bio,
                                     "is_bot": u.is_bot, "is_mutual": false,
                                 }));
                             }

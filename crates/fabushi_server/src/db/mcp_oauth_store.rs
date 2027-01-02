@@ -876,7 +876,7 @@ impl ServerDatabase {
     pub fn list_mcp_oauth_grants(&self, user_id: u64, now_ms: i64) -> Result<Vec<McpGrantRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT t.family_id, t.client_id, COALESCE(c.client_name, t.client_id),
                            t.scopes_json, t.allowed_node_ids_json, t.allowed_connector_ids_json,
@@ -1006,7 +1006,7 @@ impl ServerDatabase {
         let lim = limit.clamp(1, 500) as i64;
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT audit_id, user_id, client_id, family_id, session_id, tool_name,
                            target_node_id, args_summary, ok, error_code, duration_ms, created_at_ms

@@ -499,7 +499,7 @@ fn list_published_versions_desc_conn(
     conn: &Connection,
     app_id: &str,
 ) -> Result<Vec<String>, FappStoreError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT version, published_at_ms FROM fapp_packages
          WHERE app_id = ?1 AND status = 'published'",
     )?;
@@ -523,7 +523,7 @@ fn resolve_effective_channel_versions_conn(
     let published = list_published_versions_desc_conn(conn, app_id)?;
     let mut stable_ptr: Option<String> = None;
     let mut beta_ptr: Option<String> = None;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT channel, version FROM miniapp_channel_pointers WHERE app_id = ?1",
     )?;
     let ptrs = stmt
@@ -873,7 +873,7 @@ impl ServerDatabase {
         let db_res = self.pool.with_reader(|conn| {
             let mut map: BTreeMap<String, AppRepoCatalogMetadata> = BTreeMap::new();
             let repo_res = (|| -> Result<(), FappStoreError> {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT app_id, head_rev_id, repository_url, allow_remix, forked_from_json
                      FROM miniapp_repos",
                 )?;
@@ -897,7 +897,7 @@ impl ServerDatabase {
                     entry.forked_from = parse_forked_from_json(forked_json);
                 }
 
-                let mut ch_stmt = conn.prepare(
+                let mut ch_stmt = conn.prepare_cached(
                     "SELECT app_id, channel, version FROM miniapp_channel_pointers",
                 )?;
                 let ch_rows = ch_stmt
@@ -945,7 +945,7 @@ impl ServerDatabase {
                     meta.allow_remix = repo.allow_remix;
                     meta.forked_from = repo.forked_from;
                 }
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT channel, version FROM miniapp_channel_pointers WHERE app_id = ?1",
                 )?;
                 let rows = stmt
@@ -981,7 +981,7 @@ impl ServerDatabase {
             Err(FappStoreError::Database("query did not run".into()));
         let db_res = self.pool.with_reader(|conn| {
             let res = (|| -> Result<Vec<OwnedDraftRepoSummary>, FappStoreError> {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT r.app_id, r.slug, r.head_rev_id, r.repository_url, r.allow_remix,
                             r.created_at_ms, r.updated_at_ms
                      FROM miniapp_repos r
@@ -1127,7 +1127,7 @@ impl ServerDatabase {
         let db_res = self.pool.with_reader(|conn| {
             let res = (|| -> Result<MiniAppRevisionsResponse, FappStoreError> {
                 let revisions = if let Some(ref br) = branch_filter {
-                    let mut stmt = conn.prepare(
+                    let mut stmt = conn.prepare_cached(
                         "SELECT rev_id, app_id, parent_rev_id, branch, message, author_kind,
                                 tree_json, tree_sha256, file_count, release_version, release_channel, created_at_ms
                          FROM miniapp_revisions
@@ -1140,7 +1140,7 @@ impl ServerDatabase {
                         .collect::<Result<Vec<_>, _>>()?;
                     rows.into_iter().map(|r| r.to_dto()).collect()
                 } else {
-                    let mut stmt = conn.prepare(
+                    let mut stmt = conn.prepare_cached(
                         "SELECT rev_id, app_id, parent_rev_id, branch, message, author_kind,
                                 tree_json, tree_sha256, file_count, release_version, release_channel, created_at_ms
                          FROM miniapp_revisions
@@ -1910,7 +1910,7 @@ impl ServerDatabase {
 
                 let (active_stable_version, active_beta_version) =
                     resolve_effective_channel_versions_conn(conn, app_id)?;
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT channel, version, updated_by_user_id, reason, updated_at_ms
                      FROM miniapp_channel_pointers
                      WHERE app_id = ?1

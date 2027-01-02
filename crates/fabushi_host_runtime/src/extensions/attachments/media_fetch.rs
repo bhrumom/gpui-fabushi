@@ -226,7 +226,8 @@ pub struct SaveResponseMediaOptions {
 
 /// Redact sensitive tokens (Fabushi bot tokens, passwords, bearer secrets) from text and URLs.
 pub fn redact_sensitive_text(text: &str) -> String {
-    let re = Regex::new(r"bot(\d{6,}:[A-Za-z0-9_-]{10,})").unwrap();
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"bot(\d{6,}:[A-Za-z0-9_-]{10,})").unwrap());
     re.replace_all(text, |caps: &regex::Captures| {
         let token = &caps[1];
         if token.chars().count() >= 18 {

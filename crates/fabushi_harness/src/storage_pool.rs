@@ -164,7 +164,9 @@ pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StorageError
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5_000i64)?;
-    conn.pragma_update(None, "cache_size", -8_000i64)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "cache_size", -32_768i64)?;
+    conn.pragma_update(None, "mmap_size", 268_435_456i64)?;
     Ok(())
 }
 

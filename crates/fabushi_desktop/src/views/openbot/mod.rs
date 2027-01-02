@@ -2,7 +2,6 @@
 
 pub mod agent_studio;
 pub mod automations_studio;
-pub mod automations_studio_view;
 pub mod channel_editor;
 pub mod channel_view;
 pub mod command_palette;
@@ -37,7 +36,6 @@ pub use automations_studio::{
     extract_full_run_output, extract_vault_secret_keys, format_human_schedule,
     parse_pep723_header_preview,
 };
-pub use automations_studio_view::render_automations_studio;
 pub use channel_editor::{
     CHANNEL_ICON_CATALOG, CHANNEL_ICON_HUES, CHANNEL_INSTRUCTIONS_MAX_LEN, CHANNEL_NAME_MAX_LEN,
     ChannelCreateDialogModal, ChannelCreateMemberCandidate, ChannelCreateSubmission,

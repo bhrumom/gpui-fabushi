@@ -486,6 +486,8 @@ impl CredentialVault {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16384;
              CREATE TABLE IF NOT EXISTS vault_credentials (
                  credential_id TEXT PRIMARY KEY NOT NULL,
                  origin TEXT NOT NULL,
@@ -656,7 +658,7 @@ impl CredentialVault {
         let origin = NormalizedOrigin::parse(origin_raw)?;
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT credential_id, origin, account_hint, has_totp, reuse_policy, created_at_ms, last_used_at_ms
                  FROM vault_credentials
                  WHERE origin = ?1
@@ -878,7 +880,7 @@ impl CredentialVault {
         let rows: Vec<(String, String, String, String, Vec<u8>, Vec<u8>, i64, Option<i64>)> = {
             let conn = self.conn.lock();
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT credential_id, origin, account_hint, reuse_policy, nonce, ciphertext, created_at_ms, last_used_at_ms
                      FROM vault_credentials
                      ORDER BY created_at_ms ASC, credential_id ASC",
@@ -1242,7 +1244,7 @@ impl CredentialVault {
     pub fn list_profile_keys(&self) -> Result<Vec<String>, BotBrowserError> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT profile_key FROM vault_browser_profiles ORDER BY updated_at_ms DESC, profile_key ASC",
             )
             .map_err(|e| {

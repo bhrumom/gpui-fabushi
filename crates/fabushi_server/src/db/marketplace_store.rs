@@ -851,7 +851,7 @@ impl ServerDatabase {
 
     pub fn list_marketplace_agents(&self) -> Result<Vec<MarketplaceAgentListingDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT slug, name, title, description, category, creator_name, avatar_hue, skills_json, verified, featured, version, install_count FROM marketplace_agents ORDER BY rowid ASC",
                 ).map_db()?;
             let rows = stmt.query_map([], |r| {
@@ -892,7 +892,7 @@ impl ServerDatabase {
 
     pub fn list_marketplace_skills(&self) -> Result<Vec<MarketplaceSkillListingDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT slug, name, description, category, creator_name, source, verified, featured, version, install_count, skill_md FROM marketplace_skills ORDER BY rowid ASC",
                 ).map_db()?;
             let rows = stmt.query_map([], |r| {
@@ -1019,7 +1019,7 @@ impl ServerDatabase {
         user_id: UserId,
     ) -> Result<Vec<MarketplaceConnectionDto>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT app_id, kind, name, status, account_label, endpoint, transport, mcp_server_id, metadata_json, discovered_tools_json, last_error, connected_at_ms, verified_at_ms FROM marketplace_user_connections WHERE user_id = ?1 ORDER BY updated_at_ms DESC",
                 ).map_db()?;
             let rows = stmt.query_map(params![user_id.0 as i64], row_to_connection_dto).map_db()?;
@@ -1128,7 +1128,7 @@ impl ServerDatabase {
         &self,
     ) -> Result<Vec<HydratedMarketplaceConnection>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT app_id, kind, name, status, account_label, endpoint, transport, mcp_server_id, metadata_json, discovered_tools_json, last_error, connected_at_ms, verified_at_ms, credentials_enc_b64, credentials_nonce_b64, user_id FROM marketplace_user_connections ORDER BY updated_at_ms ASC",
                 ).map_db()?;
             let rows = stmt.query_map([], |r| {

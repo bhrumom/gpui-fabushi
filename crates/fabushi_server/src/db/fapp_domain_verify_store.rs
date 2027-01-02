@@ -697,7 +697,7 @@ impl ServerDatabase {
         self.pool
             .with_reader(|conn| {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT normalized_host, owner_user_id, challenge_id, method,
                                 proof_snapshot_json, verified_at, reverify_due_at, status, updated_at
                          FROM fapp_verified_domains
@@ -740,7 +740,7 @@ impl ServerDatabase {
         self.pool
             .with_reader(|conn| {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT id, app_id, version, actor_user_id, actor_role, action,
                                 from_status, to_status, reason_codes_json, notes,
                                 details_json, created_at
@@ -792,7 +792,7 @@ impl ServerDatabase {
         }
         let _ = self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare("SELECT username, first_name, last_name FROM users WHERE user_id = ?1")
+                .prepare_cached("SELECT username, first_name, last_name FROM users WHERE user_id = ?1")
                 .map_err(|e| fabushi_core::error::TelegramError::Database(e.to_string()))?;
             for uid in unique {
                 if let Ok(Some((un_opt, first_opt, last_opt))) = stmt
@@ -1010,7 +1010,7 @@ impl ServerDatabase {
         self.pool
             .with_reader(|conn| {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT shortcut_id, title, url, canonical_origin, description,
                                 icon_url, icon_emoji, category, pinned, created_at_ms, updated_at_ms
                          FROM user_personal_web_shortcuts

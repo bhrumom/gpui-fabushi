@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "atproto_pds"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "argon2",
  "atproto_core",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "atproto_relay"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -698,7 +698,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
- "axum-macros",
  "base64 0.22.1",
  "bytes",
  "form_urlencoded",
@@ -712,14 +711,13 @@ dependencies = [
  "matchit",
  "memchr",
  "mime",
- "multer",
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
- "sha1 0.10.7",
+ "sha1",
  "sync_wrapper",
  "tokio",
  "tokio-tungstenite 0.29.0",
@@ -746,17 +744,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "axum-macros"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7aa268c23bfbbd2c4363b9cd302a4f504fb2a9dfe7e3451d66f35dd392e20aca"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -1012,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "bot-browser"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1043,7 +1030,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha1 0.10.7",
+ "sha1",
  "sha2 0.10.9",
  "tar",
  "tempfile",
@@ -1055,7 +1042,7 @@ dependencies = [
  "uds_windows",
  "url",
  "uuid",
- "webpki-roots 1.0.11",
+ "webpki-roots",
  "x25519-dalek",
  "zeroize",
  "zip",
@@ -1074,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_appview"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1098,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_feedgen"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -1118,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "bsky_ozone"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "atproto_core",
  "atproto_pds",
@@ -2223,7 +2210,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e_suite"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "anyhow",
  "axum",
@@ -2524,15 +2511,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 1.0.69",
- "tungstenite 0.30.0",
+ "thiserror 2.0.21",
+ "tungstenite 0.24.0",
  "x25519-dalek",
  "zeroize",
 ]
 
 [[package]]
 name = "fabushi_agent"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2566,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_app"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "fabushi_cli",
  "fabushi_desktop",
@@ -2578,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_cli"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -2605,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_cli_shim"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 
 [[package]]
 name = "fabushi_client"
@@ -2644,7 +2631,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha1 0.10.7",
+ "sha1",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
@@ -2676,7 +2663,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_core"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "aes",
  "cbc",
@@ -2686,7 +2673,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha1 0.10.7",
+ "sha1",
  "sha2 0.10.9",
  "tokio",
  "uuid",
@@ -2694,21 +2681,16 @@ dependencies = [
 
 [[package]]
 name = "fabushi_desktop"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "argon2",
- "async-compression",
  "async-trait",
  "atproto_core",
  "base64 0.22.1",
  "bot-browser",
  "browser-policy",
- "bytemuck",
  "cc",
  "chrono",
- "core-graphics-types 0.2.0",
- "deranged",
- "either",
  "fabushi-messaging-core",
  "fabushi_agent",
  "fabushi_client",
@@ -2723,60 +2705,31 @@ dependencies = [
  "fabushi_ui_specs",
  "fabushi_webrtc",
  "futures",
- "futures-io",
  "getrandom 0.2.17",
  "gpui",
- "half",
- "hashbrown 0.15.5",
- "hashbrown 0.16.1",
- "hashbrown 0.17.1",
  "image",
- "indexmap",
- "log",
  "mahayana-host-runtime",
  "mahayana-node-agent-coordinator",
- "mime_guess",
- "nix 0.31.3",
  "objc",
- "objc2-metal",
- "objc2-quartz-core",
  "opencode_core",
  "p256",
  "parking_lot",
- "prettyplease",
  "qrcode",
- "rand 0.8.8",
- "rand 0.9.5",
- "rand_core 0.10.1",
- "rand_core 0.9.5",
  "raw-window-handle",
- "regex-automata",
  "reqwest",
- "rgb",
- "rustix 1.1.6",
- "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "smallvec",
- "stable_deref_trait",
- "syn 2.0.119",
  "tempfile",
- "time",
  "tiny-skia",
  "tokio",
- "tower",
- "tower-http",
- "tungstenite 0.24.0",
  "uuid",
- "zerocopy",
  "zeroize",
- "zstd",
 ]
 
 [[package]]
 name = "fabushi_harness"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -2873,7 +2826,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_remote_daemon"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2902,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "fabushi_remote_engine"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -2934,10 +2887,9 @@ dependencies = [
 
 [[package]]
 name = "fabushi_server"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "argon2",
- "async-compression",
  "async-trait",
  "atproto_core",
  "atproto_pds",
@@ -2948,14 +2900,10 @@ dependencies = [
  "bsky_appview",
  "bsky_feedgen",
  "bsky_ozone",
- "bytemuck",
  "chacha20poly1305",
  "chrono",
- "core-graphics-types 0.2.0",
  "crossbeam-queue",
- "deranged",
  "ed25519-dalek",
- "either",
  "fabushi-messaging-core",
  "fabushi_agent",
  "fabushi_client",
@@ -2969,49 +2917,24 @@ dependencies = [
  "fabushi_webrtc",
  "flate2",
  "futures",
- "futures-io",
  "getrandom 0.2.17",
- "half",
- "hashbrown 0.15.5",
- "hashbrown 0.16.1",
- "hashbrown 0.17.1",
  "hkdf",
  "hmac",
- "image",
- "indexmap",
- "log",
  "mahayana-host-runtime",
  "mahayana-node-agent-coordinator",
- "mime_guess",
- "nix 0.31.3",
- "objc2-metal",
- "objc2-quartz-core",
  "p256",
  "parking_lot",
- "prettyplease",
- "rand 0.8.8",
- "rand 0.9.5",
- "rand_core 0.10.1",
- "rand_core 0.9.5",
- "regex-automata",
  "reqwest",
- "rgb",
  "rusqlite",
- "rustix 1.1.6",
- "schemars",
  "serde",
  "serde_json",
- "sha1 0.10.7",
+ "sha1",
  "sha2 0.10.9",
- "smallvec",
- "stable_deref_trait",
  "subtle",
- "syn 2.0.119",
  "tantivy",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
- "time",
  "tokio",
  "tokio-tungstenite 0.24.0",
  "tokio-util",
@@ -3019,13 +2942,10 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
- "tungstenite 0.24.0",
  "url",
  "uuid",
- "zerocopy",
  "zeroize",
  "zip",
- "zstd",
 ]
 
 [[package]]
@@ -3168,12 +3088,6 @@ name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
-
-[[package]]
-name = "fixedbitset"
-version = "0.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "flate2"
@@ -3998,8 +3912,6 @@ version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash 0.2.0",
 ]
 
@@ -4008,11 +3920,6 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
-dependencies = [
- "allocator-api2",
- "equivalent",
- "foldhash 0.2.0",
-]
 
 [[package]]
 name = "hashlink"
@@ -4131,12 +4038,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "http-range-header"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
-
-[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4193,7 +4094,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.11",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4946,7 +4847,7 @@ checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
 
 [[package]]
 name = "mahayana-host-protocol"
-version = "3.0.0-beta.7"
+version = "3.0.0-beta.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -4968,7 +4869,6 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "notify",
- "pbjson-types",
  "percent-encoding",
  "prost",
  "prost-types",
@@ -4980,7 +4880,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "sha1 0.10.7",
+ "sha1",
  "sha2 0.10.9",
  "subtle",
  "tar",
@@ -5005,7 +4905,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "uuid",
- "webpki-roots 0.26.11",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -5179,29 +5079,6 @@ dependencies = [
  "num-traits",
  "pxfm",
 ]
-
-[[package]]
-name = "multer"
-version = "3.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
-dependencies = [
- "bytes",
- "encoding_rs",
- "futures-util",
- "http",
- "httparse",
- "memchr",
- "mime",
- "spin",
- "version_check",
-]
-
-[[package]]
-name = "multimap"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "multiversion_no_op"
@@ -5771,9 +5648,7 @@ checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags 2.13.2",
  "block2",
- "dispatch2",
  "objc2",
- "objc2-core-foundation",
  "objc2-foundation",
 ]
 
@@ -5784,12 +5659,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96c1358452b371bf9f104e21ec536d37a650eb10f7ee379fff67d2e08d537f1f"
 dependencies = [
  "bitflags 2.13.2",
- "block2",
- "libc",
  "objc2",
  "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-video",
  "objc2-foundation",
  "objc2-metal",
 ]
@@ -6046,43 +5917,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pbjson"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e6349fa080353f4a597daffd05cb81572a9c031a6d4fff7e504947496fcc68"
-dependencies = [
- "base64 0.21.7",
- "serde",
-]
-
-[[package]]
-name = "pbjson-build"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6eea3058763d6e656105d1403cb04e0a41b7bbac6362d413e7c33be0c32279c9"
-dependencies = [
- "heck 0.5.0",
- "itertools 0.13.0",
- "prost",
- "prost-types",
-]
-
-[[package]]
-name = "pbjson-types"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e54e5e7bfb1652f95bc361d76f3c780d8e526b134b85417e774166ee941f0887"
-dependencies = [
- "bytes",
- "chrono",
- "pbjson",
- "pbjson-build",
- "prost",
- "prost-build",
- "serde",
-]
-
-[[package]]
 name = "pbkdf2"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6116,16 +5950,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "petgraph"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3672b37090dbd86368a4145bc067582552b29c27377cad4e0a306c97f9bd7772"
-dependencies = [
- "fixedbitset",
- "indexmap",
-]
 
 [[package]]
 name = "phf"
@@ -6437,26 +6261,6 @@ checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
 dependencies = [
  "bytes",
  "prost-derive",
-]
-
-[[package]]
-name = "prost-build"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
-dependencies = [
- "heck 0.5.0",
- "itertools 0.14.0",
- "log",
- "multimap",
- "once_cell",
- "petgraph",
- "prettyplease",
- "prost",
- "prost-types",
- "regex",
- "syn 2.0.119",
- "tempfile",
 ]
 
 [[package]]
@@ -6976,7 +6780,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
- "webpki-roots 1.0.11",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -7604,17 +7408,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
-]
-
-[[package]]
-name = "sha1"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.1",
- "digest 0.11.3",
 ]
 
 [[package]]
@@ -8820,11 +8613,6 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "http-range-header",
- "httpdate",
- "mime",
- "mime_guess",
- "percent-encoding",
  "pin-project-lite",
  "tokio",
  "tokio-util",
@@ -8964,7 +8752,7 @@ dependencies = [
  "rand 0.8.8",
  "rustls",
  "rustls-pki-types",
- "sha1 0.10.7",
+ "sha1",
  "thiserror 1.0.69",
  "utf-8",
 ]
@@ -8981,23 +8769,7 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
- "sha1 0.10.7",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "tungstenite"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
-dependencies = [
- "bytes",
- "data-encoding",
- "http",
- "httparse",
- "log",
- "rand 0.10.3",
- "sha1 0.11.0",
+ "sha1",
  "thiserror 2.0.21",
 ]
 
@@ -9658,15 +9430,6 @@ dependencies = [
 
 [[package]]
 name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.11",
-]
-
-[[package]]
-name = "webpki-roots"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5f280bbb2b287bc8e7de7e3852945a0ff50d1bbcb5ed42b6c7a568c546df171"
@@ -9760,7 +9523,7 @@ dependencies = [
  "rustls",
  "sec1",
  "serde",
- "sha1 0.10.7",
+ "sha1",
  "sha2 0.10.9",
  "subtle",
  "thiserror 1.0.69",
@@ -9855,7 +9618,7 @@ dependencies = [
  "log",
  "rtcp",
  "rtp",
- "sha1 0.10.7",
+ "sha1",
  "subtle",
  "thiserror 1.0.69",
  "tokio",
@@ -10811,7 +10574,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_repr",
- "sha1 0.10.7",
+ "sha1",
  "static_assertions",
  "tracing",
  "uds_windows",

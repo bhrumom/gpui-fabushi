@@ -338,22 +338,6 @@ fn parse_meta_name_and_content(attrs: &str) -> (Option<String>, Option<String>) 
     (found_name, found_content)
 }
 
-fn with_leading_meta(page: &str, tag: &str) -> String {
-    let trimmed = page.trim_start();
-    let ws_len = page.len() - trimmed.len();
-    if trimmed
-        .as_bytes()
-        .get(..9)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"<!doctype"))
-    {
-        if let Some(rel_gt) = trimmed.find('>') {
-            let end = ws_len + rel_gt + 1;
-            return format!("{}{}{}", &page[..end], tag, &page[end..]);
-        }
-    }
-    format!("{tag}{page}")
-}
-
 /// Parses `<meta name="openbot-bubbles" content="yours=#rrggbb; agents=#rrggbb">` from HTML.
 pub fn parse_chat_backdrop_bubbles(html: &str) -> Option<ChatBackdropBubbles> {
     let (_, _, content_opt) = find_meta_tag_by_name(html, "openbot-bubbles")?;

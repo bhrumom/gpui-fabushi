@@ -388,6 +388,24 @@ fn map_scheduled_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledMessage
 
 const SCHED_COLS: &str = "scheduled_id, chat_id, sender_id, topic_id, content_json, entities_json, reply_to_msg_id, reply_to_chat_id, quote_text, quote_entities_json, silent, reply_markup_json, inline_keyboard_json, grouped_id, media_spoiler, invert_caption, ttl_seconds, scheduled_at_ms, send_when_online, schedule_repeat_period, status, delivered_message_id, created_at_ms, updated_at_ms";
 
+fn select_scheduled_by_id(conn: &rusqlite::Connection, scheduled_id: i64) -> rusqlite::Result<ScheduledMessageRecord> {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let sql = SQL.get_or_init(|| format!("SELECT {SCHED_COLS} FROM scheduled_messages WHERE scheduled_id = ?1"));
+    conn.prepare_cached(sql)?.query_row(params![scheduled_id], map_scheduled_row)
+}
+
+fn select_scheduled_in_chat(conn: &rusqlite::Connection, chat_id: i64, scheduled_id: i64) -> rusqlite::Result<ScheduledMessageRecord> {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let sql = SQL.get_or_init(|| format!("SELECT {SCHED_COLS} FROM scheduled_messages WHERE chat_id = ?1 AND scheduled_id = ?2"));
+    conn.prepare_cached(sql)?.query_row(params![chat_id, scheduled_id], map_scheduled_row)
+}
+
+fn select_secret_chat_by_id(conn: &rusqlite::Connection, chat_id: i64) -> rusqlite::Result<SecretChatRecord> {
+    static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let sql = SQL.get_or_init(|| format!("SELECT {SECRET_CHAT_COLS} FROM secret_chats WHERE chat_id = ?1"));
+    conn.prepare_cached(sql)?.query_row(params![chat_id], map_secret_chat_row)
+}
+
 impl ServerDatabase {
     // --- Area 1: Scheduled Messages ---
 
@@ -426,8 +444,7 @@ impl ServerDatabase {
                 ],
             ).map_db()?;
             let sid = conn.last_insert_rowid();
-            let q = format!("SELECT {SCHED_COLS} FROM scheduled_messages WHERE scheduled_id = ?1");
-            conn.query_row(&q, params![sid], map_scheduled_row).map_db()
+            select_scheduled_by_id(conn, sid).map_db()
         })
     }
 
@@ -453,8 +470,7 @@ impl ServerDatabase {
         scheduled_id: i64,
     ) -> Result<Option<ScheduledMessageRecord>> {
         self.pool.with_reader(|conn| {
-            let q = format!("SELECT {SCHED_COLS} FROM scheduled_messages WHERE chat_id = ?1 AND scheduled_id = ?2");
-            conn.query_row(&q, params![chat_id.0, scheduled_id], map_scheduled_row).optional().map_db()
+            select_scheduled_in_chat(conn, chat_id.0, scheduled_id).optional().map_db()
         })
     }
 
@@ -507,8 +523,7 @@ impl ServerDatabase {
             );
             let n = tx.execute(&sql, rusqlite::params_from_iter(vals)).map_db()?;
             if n == 0 { return Ok(None); }
-            let q = format!("SELECT {SCHED_COLS} FROM scheduled_messages WHERE chat_id = ?1 AND scheduled_id = ?2");
-            tx.query_row(&q, params![chat_id.0, scheduled_id], map_scheduled_row).optional().map_db()
+            select_scheduled_in_chat(tx, chat_id.0, scheduled_id).optional().map_db()
         })
     }
 
@@ -558,8 +573,7 @@ impl ServerDatabase {
                     params![now_ms, chat_id.0, scheduled_id],
                 ).map_db()?;
             if n == 0 { return Ok(None); }
-            let q = format!("SELECT {SCHED_COLS} FROM scheduled_messages WHERE scheduled_id = ?1");
-            tx.query_row(&q, params![scheduled_id], map_scheduled_row).optional().map_db()
+            select_scheduled_by_id(tx, scheduled_id).optional().map_db()
         })
     }
 
@@ -689,7 +703,7 @@ impl ServerDatabase {
         self.pool.with_reader(|conn| {
             let status_clean = status_filter.map(|s| s.trim().to_ascii_lowercase());
             let use_filter = status_clean.as_deref().filter(|s| !s.is_empty() && *s != "all");
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"SELECT jr.request_id, jr.chat_id, jr.user_id, u.username, COALESCE(u.first_name, 'User'),
                               u.last_name, COALESCE(jr.bio, u.bio), jr.invite_id, jr.status, jr.decided_by,
                               jr.created_at_ms, jr.decided_at_ms
@@ -1085,7 +1099,7 @@ impl ServerDatabase {
 
     pub fn list_chat_admin_user_ids(&self, chat_id: ChatId) -> Result<Vec<UserId>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT user_id FROM chat_members WHERE chat_id = ?1 AND LOWER(TRIM(role)) IN ('owner', 'creator', 'admin', 'administrator')
                      UNION SELECT creator_id FROM chats WHERE chat_id = ?1",
                 ).map_db()?;
@@ -1238,7 +1252,7 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<Vec<ChatBoostRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     "SELECT boost_id, chat_id, user_id, slot_id, multiplier, created_at_ms, expires_at_ms
                      FROM chat_boosts WHERE chat_id = ?1 AND expires_at_ms > ?2 ORDER BY created_at_ms DESC",
                 ).map_db()?;
@@ -1522,7 +1536,7 @@ impl ServerDatabase {
                     params![poll_id, option_id.map(|v| v as i64)],
                     |r| r.get(0),
                 ).map_db()?;
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"SELECT pv.option_id, pv.user_id, u.username, COALESCE(u.first_name, 'User'), u.last_name, pv.voted_at_ms
                        FROM poll_votes pv
                        LEFT JOIN users u ON u.user_id = pv.user_id
@@ -1550,7 +1564,7 @@ impl ServerDatabase {
     ) -> Result<Vec<(ChatId, MsgId, u64, PollCard)>> {
         self.pool.with_transaction(|tx| {
             let due: Vec<(i64, i64, i64, i64, String, i64, i64, i64, Option<i64>, Option<String>, Option<i64>, Option<i64>)> = {
-                let mut stmt = tx.prepare(
+                let mut stmt = tx.prepare_cached(
                         "SELECT poll_id, chat_id, message_id, creator_id, question, is_anonymous, multiple_choice, is_quiz, correct_option_id, solution, close_period, close_date
                          FROM polls WHERE is_closed = 0 AND close_date_ms IS NOT NULL AND close_date_ms <= ?1 LIMIT 50",
                     ).map_db()?;
@@ -1643,7 +1657,7 @@ impl ServerDatabase {
     ) -> Result<Vec<SavedTagSummary>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT tag, title, message_id FROM saved_message_tags
                      WHERE user_id = ?1 AND (?2 IS NULL OR tag = ?2)
                      ORDER BY created_at_ms DESC, message_id DESC",
@@ -2060,7 +2074,7 @@ impl ServerDatabase {
         }
         let like = format!("%{clean}%");
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"SELECT user_id, username, phone, first_name, last_name, bio,
                               password_hash, is_bot, is_verified, is_support, is_scam, is_fake,
                               profile_photo_file_id, account_generation, created_at_ms, updated_at_ms
@@ -2364,15 +2378,13 @@ impl ServerDatabase {
                     now_ms,
                 ],
             ).map_db()?;
-            let sql = format!("SELECT {SECRET_CHAT_COLS} FROM secret_chats WHERE chat_id = ?1");
-            conn.query_row(&sql, params![chat_id.0], map_secret_chat_row).map_db()
+            select_secret_chat_by_id(conn, chat_id.0).map_db()
         })
     }
 
     pub fn get_secret_chat(&self, chat_id: ChatId) -> Result<Option<SecretChatRecord>> {
         self.pool.with_reader(|conn| {
-            let sql = format!("SELECT {SECRET_CHAT_COLS} FROM secret_chats WHERE chat_id = ?1");
-            conn.query_row(&sql, params![chat_id.0], map_secret_chat_row)
+            select_secret_chat_by_id(conn, chat_id.0)
                 .optional()
                 .map_db()
         })
@@ -2391,8 +2403,7 @@ impl ServerDatabase {
                 "UPDATE secret_chats SET state = 'ready', recipient_device_id = COALESCE(?1, recipient_device_id), recipient_public_key_b64 = ?2, key_fingerprint = ?3, updated_at_ms = ?4 WHERE chat_id = ?5",
                 params![recipient_device_id, recipient_public_key_b64, key_fingerprint, now_ms, chat_id.0],
             ).map_db()?;
-            let sql = format!("SELECT {SECRET_CHAT_COLS} FROM secret_chats WHERE chat_id = ?1");
-            conn.query_row(&sql, params![chat_id.0], map_secret_chat_row).map_db()
+            select_secret_chat_by_id(conn, chat_id.0).map_db()
         })
     }
 
@@ -2436,8 +2447,7 @@ impl ServerDatabase {
                 "UPDATE secret_chats SET state = 'destroyed', destroyed_at_ms = ?1, updated_at_ms = ?1 WHERE chat_id = ?2",
                 params![now_ms, chat_id.0],
             ).map_db()?;
-            let sql = format!("SELECT {SECRET_CHAT_COLS} FROM secret_chats WHERE chat_id = ?1");
-            tx.query_row(&sql, params![chat_id.0], map_secret_chat_row).map_db()
+            select_secret_chat_by_id(tx, chat_id.0).map_db()
         })
     }
 }

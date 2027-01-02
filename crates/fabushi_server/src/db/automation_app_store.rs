@@ -355,7 +355,7 @@ impl ServerDatabase {
         let dom_filter = domain.and_then(normalize_domain_host);
 
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"
                     SELECT a.app_id, a.slug, a.author_user_id, u.username, a.name, a.description,
                            a.category, a.target_domains_json, a.latest_version, a.manifest_json,
@@ -406,7 +406,7 @@ impl ServerDatabase {
     ) -> Result<Vec<AutomationAppVersionRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT app_id, version, manifest_json, content_sha256, created_at_ms
                     FROM automation_app_versions
@@ -436,7 +436,7 @@ impl ServerDatabase {
     ) -> Result<HashMap<String, UserAutomationAppRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT user_id, app_id, installed_version, installed_at_ms, last_run_at_ms
                     FROM user_automation_apps
@@ -467,7 +467,7 @@ impl ServerDatabase {
     pub fn get_user_local_run_counts(&self, user_id: i64) -> Result<HashMap<String, u64>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT app_id, COUNT(*)
                     FROM automation_app_runs
@@ -496,7 +496,7 @@ impl ServerDatabase {
     ) -> Result<Vec<(AutomationAppRecord, UserAutomationAppRecord, String, u64)>> {
         let run_counts = self.get_user_local_run_counts(user_id)?;
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"
                     SELECT a.app_id, a.slug, a.author_user_id, usr.username, a.name, a.description,
                            a.category, a.target_domains_json, a.latest_version,

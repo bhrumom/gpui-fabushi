@@ -256,7 +256,7 @@ impl ServerDatabase {
     pub fn get_user(&self, user_id: UserId) -> Result<Option<UserRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT user_id, username, phone, first_name, last_name, bio,
                            password_hash, is_bot, is_verified, is_support, is_scam, is_fake,
@@ -296,7 +296,7 @@ impl ServerDatabase {
     pub fn get_user_by_username(&self, username: &str) -> Result<Option<UserRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT user_id, username, phone, first_name, last_name, bio,
                            password_hash, is_bot, is_verified, is_support, is_scam, is_fake,
@@ -347,7 +347,7 @@ impl ServerDatabase {
     pub fn get_user_by_email(&self, email: &str) -> Result<Option<UserRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT user_id, username, phone, first_name, last_name, bio,
                            password_hash, is_bot, is_verified, is_support, is_scam, is_fake,
@@ -413,7 +413,7 @@ impl ServerDatabase {
     pub fn get_user_by_alipay_id(&self, alipay_user_id: &str) -> Result<Option<UserRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT user_id, username, phone, first_name, last_name, bio,
                            password_hash, is_bot, is_verified, is_support, is_scam,
@@ -481,7 +481,7 @@ impl ServerDatabase {
     pub fn get_latest_email_challenge(&self, email: &str) -> Result<Option<EmailChallengeRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT challenge_id, email, code_hash, attempts_left,
                            cooldown_until_ms, expires_at_ms, created_at_ms
@@ -568,7 +568,7 @@ impl ServerDatabase {
     pub fn get_oauth_attempt(&self, attempt_id: &str) -> Result<Option<OAuthAttemptRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT attempt_id, provider, state, status,
                            session_json, delivered_at_ms, expires_at_ms, created_at_ms
@@ -598,7 +598,7 @@ impl ServerDatabase {
     pub fn get_oauth_attempt_by_state(&self, state: &str) -> Result<Option<OAuthAttemptRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT attempt_id, provider, state, status,
                            session_json, delivered_at_ms, expires_at_ms, created_at_ms
@@ -769,7 +769,7 @@ impl ServerDatabase {
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT session_id, user_id, device_id, client_type, app_version,
                            ip_address, location_desc, account_generation, token_hash,
@@ -883,7 +883,7 @@ impl ServerDatabase {
         now_ms: i64,
     ) -> Result<()> {
         let mut st_mem = tx
-            .prepare("SELECT user_id FROM chat_members WHERE chat_id = ?1 AND user_id != ?2 AND LOWER(TRIM(role)) NOT IN ('kicked', 'banned', 'left')")
+            .prepare_cached("SELECT user_id FROM chat_members WHERE chat_id = ?1 AND user_id != ?2 AND LOWER(TRIM(role)) NOT IN ('kicked', 'banned', 'left')")
             .map_db()?;
         let peers: Vec<i64> = st_mem
             .query_map(params![chat_id.0, sender_id.0 as i64], |r| r.get(0))
@@ -931,7 +931,7 @@ impl ServerDatabase {
     pub fn get_chat(&self, chat_id: ChatId) -> Result<Option<ChatRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT chat_id, chat_type, peer_type, title, username, about,
                            creator_id, is_forum, flags, photo_file_id, slowmode_seconds,
@@ -955,7 +955,7 @@ impl ServerDatabase {
     pub fn get_chat_by_username(&self, username: &str) -> Result<Option<ChatRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT chat_id, chat_type, peer_type, title, username, about,
                            creator_id, is_forum, flags, photo_file_id, slowmode_seconds,
@@ -1040,7 +1040,7 @@ impl ServerDatabase {
     ) -> Result<Option<ChatMemberRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT chat_id, user_id, role, permissions_bitmask, admin_title,
                            admin_rights, banned_rights, until_date_ms, joined_at_ms,
@@ -1119,7 +1119,7 @@ impl ServerDatabase {
     pub fn list_forum_topics(&self, chat_id: ChatId) -> Result<Vec<ForumTopicRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT chat_id, topic_id, title, icon_color, icon_emoji_id,
                            creator_id, is_pinned, is_closed, is_hidden,
@@ -1273,7 +1273,7 @@ impl ServerDatabase {
         topic_id: TopicId,
     ) -> Result<Option<ReadStateRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"
                     SELECT chat_id, user_id, topic_id, inbox_max_id, outbox_max_id, unread_count, updated_at_ms
                     FROM read_states WHERE chat_id = ?1 AND user_id = ?2 AND topic_id = ?3
@@ -1453,7 +1453,7 @@ impl ServerDatabase {
     /// Retrieves all user IDs belonging to a chat, ordered by join time.
     pub fn get_chat_members(&self, chat_id: ChatId) -> Result<Vec<UserId>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"
                     SELECT DISTINCT user_id FROM (
                         SELECT user_id, joined_at_ms FROM chat_members WHERE chat_id = ?1 AND LOWER(TRIM(role)) NOT IN ('kicked', 'banned', 'left')
@@ -1476,7 +1476,7 @@ impl ServerDatabase {
     /// Lists dialog records for all chats where `user_id` is a member or creator.
     pub fn list_user_chats(&self, user_id: UserId) -> Result<Vec<ChatRecord>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"
                     SELECT c.chat_id, c.chat_type, c.peer_type, c.title, c.username, c.about,
                            c.creator_id, c.is_forum, c.flags, c.photo_file_id, c.slowmode_seconds,
@@ -1608,7 +1608,7 @@ impl ServerDatabase {
     pub fn get_order(&self, order_id: &str) -> Result<Option<OrderRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT order_id, user_id, username, plan, amount, original_amount,
                            is_admin_order, status, platform, created_at_ms, updated_at_ms
@@ -1656,7 +1656,7 @@ impl ServerDatabase {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT user_id, is_active, membership_type, expires_at_ms, updated_at_ms
                     FROM user_memberships WHERE user_id = ?1
@@ -1895,7 +1895,7 @@ impl ServerDatabase {
 
     pub fn get_chat_member_details(&self, chat_id: ChatId) -> Result<Vec<ChatMemberDetail>> {
         self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                     r#"
                     SELECT m.chat_id, m.user_id, u.username, u.first_name, u.last_name, u.profile_photo_file_id,
                            m.role, m.permissions_bitmask, m.admin_title, m.admin_rights, m.banned_rights, m.joined_at_ms,
@@ -2035,7 +2035,7 @@ impl ServerDatabase {
     ) -> Result<Option<ForumTopicRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT chat_id, topic_id, title, icon_color, icon_emoji_id,
                            creator_id, is_pinned, is_closed, is_hidden, last_message_id,

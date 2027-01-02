@@ -401,14 +401,22 @@ async fn stream_turn_from_gateway(
     tx: Option<&mpsc::Sender<AgentTurnOutput>>,
 ) -> std::result::Result<String, StreamError> {
     let start = Instant::now();
-    let client = reqwest::Client::builder()
-        .connect_timeout(first_token_timeout)
-        .user_agent("gpui_telegram/1.0.0")
-        .build()
-        .map_err(|e| StreamError {
-            code: "GATEWAY_CLIENT_ERROR".into(),
-            message: format!("Failed to build HTTP client for AI Gateway: {e}"),
-        })?;
+    static GATEWAY_CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    let client = match GATEWAY_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("gpui_telegram/1.0.0")
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(StreamError {
+                code: "GATEWAY_CLIENT_ERROR".into(),
+                message: format!("Failed to build HTTP client for AI Gateway: {e}"),
+            });
+        }
+    };
 
     let bearer_token = env_non_empty("AI_GATEWAY_BEARER_TOKEN")
         .unwrap_or_else(|| format!("gpui-turn-{}", uuid::Uuid::new_v4().simple()));

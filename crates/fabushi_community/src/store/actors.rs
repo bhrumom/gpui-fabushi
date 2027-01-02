@@ -110,7 +110,7 @@ pub(crate) fn hydrate_actor_viewer_flags(
     actor.is_following = following > 0;
 
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT action FROM community_mutes_blocks
              WHERE owner_actor_id = ?1 AND target_kind = 'actor' AND target_value = ?2",
         )
@@ -778,7 +778,7 @@ pub fn list_mutes_blocks_conn(
     owner_actor_id: &str,
 ) -> Result<Vec<CommunityMuteBlockDto>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT id, owner_actor_id, target_kind, target_value, action, reason, created_at_ms
              FROM community_mutes_blocks WHERE owner_actor_id = ?1 ORDER BY created_at_ms DESC",
         )

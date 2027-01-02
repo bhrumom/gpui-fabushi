@@ -834,7 +834,7 @@ impl ServerDatabase {
                 )
                 .db_err("count scene comments")?;
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT id, scene_id, author_name, author_handle, author_actor_id, body, created_at_ms \
                      FROM fabushi_code_scene_comments \
                      WHERE scene_id = ?1 AND deleted_at_ms IS NULL \

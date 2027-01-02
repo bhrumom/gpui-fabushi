@@ -182,6 +182,35 @@ pub struct TargetedActionResult {
     pub post_capture_id: Option<String>,
 }
 
+fn rich_action_result(
+    delivered_mode: InputDeliveryMode,
+    action: String,
+    override_epoch: u64,
+    pid: Option<u32>,
+    window_id: Option<u64>,
+    out: cua_rich_actions::RichActionOutcome,
+    include_hints: bool,
+) -> TargetedActionResult {
+    let (hint, next_call) = if include_hints {
+        (out.hint, out.next_call)
+    } else {
+        (None, None)
+    };
+    TargetedActionResult {
+        delivered_mode,
+        action,
+        override_epoch,
+        pid,
+        window_id,
+        delivery_route: Some(out.route),
+        detail: out.detail,
+        committed: out.committed,
+        hint,
+        next_call,
+        ..TargetedActionResult::default()
+    }
+}
+
 impl Default for TargetedActionResult {
     fn default() -> Self {
         Self {
@@ -1571,17 +1600,7 @@ impl FabushiCuaRuntime {
         match action_low.as_str() {
             "clipboard_read" | "clipboard_get" => {
                 let out = cua_rich_actions::execute_clipboard_read(&self.clipboard, true)?;
-                return Ok(TargetedActionResult {
-                    delivered_mode: InputDeliveryMode::Background,
-                    action,
-                    override_epoch,
-                    delivery_route: Some(out.route),
-                    detail: out.detail,
-                    committed: out.committed,
-                    hint: out.hint,
-                    next_call: out.next_call,
-                    ..TargetedActionResult::default()
-                });
+                return Ok(rich_action_result(InputDeliveryMode::Background, action, override_epoch, None, None, out, true));
             }
             "clipboard_write" | "clipboard_set" => {
                 let out = cua_rich_actions::execute_clipboard_write(
@@ -1590,30 +1609,12 @@ impl FabushiCuaRuntime {
                     None,
                     None,
                 )?;
-                return Ok(TargetedActionResult {
-                    delivered_mode: InputDeliveryMode::Background,
-                    action,
-                    override_epoch,
-                    delivery_route: Some(out.route),
-                    detail: out.detail,
-                    committed: out.committed,
-                    hint: out.hint,
-                    next_call: out.next_call,
-                    ..TargetedActionResult::default()
-                });
+                return Ok(rich_action_result(InputDeliveryMode::Background, action, override_epoch, None, None, out, true));
             }
             "launch_app" | "open_app" => {
                 let target = req.text.as_deref().unwrap_or("");
                 let out = cua_rich_actions::execute_launch_app(target, &[], &[])?;
-                return Ok(TargetedActionResult {
-                    delivered_mode: InputDeliveryMode::Foreground,
-                    action,
-                    override_epoch,
-                    delivery_route: Some(out.route),
-                    detail: out.detail,
-                    committed: out.committed,
-                    ..TargetedActionResult::default()
-                });
+                return Ok(rich_action_result(InputDeliveryMode::Foreground, action, override_epoch, None, None, out, false));
             }
             "kill_app" => {
                 let pid = match &req.target {
@@ -1621,16 +1622,7 @@ impl FabushiCuaRuntime {
                     _ => None,
                 };
                 let out = cua_rich_actions::execute_kill_app(pid, req.text.as_deref())?;
-                return Ok(TargetedActionResult {
-                    delivered_mode: InputDeliveryMode::Background,
-                    action,
-                    override_epoch,
-                    pid,
-                    delivery_route: Some(out.route),
-                    detail: out.detail,
-                    committed: out.committed,
-                    ..TargetedActionResult::default()
-                });
+                return Ok(rich_action_result(InputDeliveryMode::Background, action, override_epoch, pid, None, out, false));
             }
             "invoke_menu" => {
                 let (pid, wid) = match &req.target {
@@ -1650,17 +1642,7 @@ impl FabushiCuaRuntime {
                     .filter(|s| !s.is_empty())
                     .collect();
                 let out = cua_rich_actions::execute_invoke_menu(pid, wid, &path)?;
-                return Ok(TargetedActionResult {
-                    delivered_mode: InputDeliveryMode::Background,
-                    action,
-                    override_epoch,
-                    pid: Some(pid),
-                    window_id: wid,
-                    delivery_route: Some(out.route),
-                    detail: out.detail,
-                    committed: out.committed,
-                    ..TargetedActionResult::default()
-                });
+                return Ok(rich_action_result(InputDeliveryMode::Background, action, override_epoch, Some(pid), wid, out, false));
             }
             "focus_and_type" => {
                 let (Some(x), Some(y)) = (req.x, req.y) else {
@@ -2412,19 +2394,7 @@ impl FabushiCuaRuntime {
                     )
                 })?;
                 let out = cua_rich_actions::execute_invoke_menu(pid, target_wid, &path)?;
-                Ok(TargetedActionResult {
-                    delivered_mode: InputDeliveryMode::Background,
-                    action: "invoke_menu".to_string(),
-                    override_epoch,
-                    pid: Some(pid),
-                    window_id: target_wid,
-                    delivery_route: Some(out.route),
-                    detail: out.detail,
-                    committed: out.committed,
-                    hint: out.hint,
-                    next_call: out.next_call,
-                    ..TargetedActionResult::default()
-                })
+                Ok(rich_action_result(InputDeliveryMode::Background, "invoke_menu".to_string(), override_epoch, Some(pid), target_wid, out, true))
             }
             RichCuaAction::WindowManage {
                 op,
@@ -2440,57 +2410,20 @@ impl FabushiCuaRuntime {
                 };
                 let out =
                     cua_rich_actions::execute_window_manage(pid, wid, &op, x, y, width, height)?;
-                Ok(TargetedActionResult {
-                    delivered_mode: InputDeliveryMode::Background,
-                    action: format!("window_manage:{op}"),
-                    override_epoch,
-                    pid: Some(pid),
-                    window_id: Some(wid),
-                    delivery_route: Some(out.route),
-                    detail: out.detail,
-                    committed: out.committed,
-                    hint: out.hint,
-                    next_call: out.next_call,
-                    ..TargetedActionResult::default()
-                })
+                Ok(rich_action_result(InputDeliveryMode::Background, format!("window_manage:{op}"), override_epoch, Some(pid), Some(wid), out, true))
             }
             RichCuaAction::LaunchApp { target, args, urls } => {
                 let out = cua_rich_actions::execute_launch_app(&target, &args, &urls)?;
-                Ok(TargetedActionResult {
-                    delivered_mode: InputDeliveryMode::Foreground,
-                    action: "launch_app".to_string(),
-                    override_epoch,
-                    delivery_route: Some(out.route),
-                    detail: out.detail,
-                    committed: out.committed,
-                    ..TargetedActionResult::default()
-                })
+                Ok(rich_action_result(InputDeliveryMode::Foreground, "launch_app".to_string(), override_epoch, None, None, out, false))
             }
             RichCuaAction::KillApp { pid, bundle_id } => {
                 let eff_pid = pid.or(target_pid);
                 let out = cua_rich_actions::execute_kill_app(eff_pid, bundle_id.as_deref())?;
-                Ok(TargetedActionResult {
-                    delivered_mode: InputDeliveryMode::Background,
-                    action: "kill_app".to_string(),
-                    override_epoch,
-                    pid: eff_pid,
-                    delivery_route: Some(out.route),
-                    detail: out.detail,
-                    committed: out.committed,
-                    ..TargetedActionResult::default()
-                })
+                Ok(rich_action_result(InputDeliveryMode::Background, "kill_app".to_string(), override_epoch, eff_pid, None, out, false))
             }
             RichCuaAction::ClipboardRead { include_text } => {
                 let out = cua_rich_actions::execute_clipboard_read(&self.clipboard, include_text)?;
-                Ok(TargetedActionResult {
-                    delivered_mode: InputDeliveryMode::Background,
-                    action: "clipboard_read".to_string(),
-                    override_epoch,
-                    delivery_route: Some(out.route),
-                    detail: out.detail,
-                    committed: out.committed,
-                    ..TargetedActionResult::default()
-                })
+                Ok(rich_action_result(InputDeliveryMode::Background, "clipboard_read".to_string(), override_epoch, None, None, out, false))
             }
             RichCuaAction::ClipboardWrite {
                 text,
@@ -2503,15 +2436,7 @@ impl FabushiCuaRuntime {
                     image_path.as_deref(),
                     file_path.as_deref(),
                 )?;
-                Ok(TargetedActionResult {
-                    delivered_mode: InputDeliveryMode::Background,
-                    action: "clipboard_write".to_string(),
-                    override_epoch,
-                    delivery_route: Some(out.route),
-                    detail: out.detail,
-                    committed: out.committed,
-                    ..TargetedActionResult::default()
-                })
+                Ok(rich_action_result(InputDeliveryMode::Background, "clipboard_write".to_string(), override_epoch, None, None, out, false))
             }
             RichCuaAction::MouseDown { x, y, button } => {
                 let mut sub = req.clone();

@@ -6646,31 +6646,9 @@ impl ProviderRouter {
         while read_next_sse_chunk(&mut resp, &mut raw_bytes, stream_tx, "Vertex AI SSE error")
             .await?
         {
-            while let Some(pos) = raw_bytes.iter().position(|&b| b == b'\n') {
-                let line = String::from_utf8_lossy(&raw_bytes[..pos])
-                    .trim_end_matches('\r')
-                    .to_string();
-                raw_bytes.drain(..=pos);
-                process_gemini_sse_line(
-                    &line,
-                    &mut saw_sse_data,
-                    &mut non_sse_lines,
-                    &mut acc_content,
-                    &mut acc_reasoning,
-                    &mut tool_calls,
-                    &mut finish_reason,
-                    &mut usage,
-                    stream_tx,
-                )
-                .await?;
-            }
-        }
-        if !raw_bytes.is_empty() {
-            let line = String::from_utf8_lossy(&raw_bytes)
-                .trim_end_matches('\r')
-                .to_string();
-            process_gemini_sse_line(
-                &line,
+            drain_gemini_sse_lines(
+                &mut raw_bytes,
+                false,
                 &mut saw_sse_data,
                 &mut non_sse_lines,
                 &mut acc_content,
@@ -6682,6 +6660,19 @@ impl ProviderRouter {
             )
             .await?;
         }
+        drain_gemini_sse_lines(
+            &mut raw_bytes,
+            true,
+            &mut saw_sse_data,
+            &mut non_sse_lines,
+            &mut acc_content,
+            &mut acc_reasoning,
+            &mut tool_calls,
+            &mut finish_reason,
+            &mut usage,
+            stream_tx,
+        )
+        .await?;
 
         if !saw_sse_data
             && acc_content.is_empty()
@@ -9672,27 +9663,28 @@ async fn execute_chat_completions(
     let mut saw_sse_data = false;
 
     while read_next_sse_chunk(&mut resp, &mut raw_bytes, stream_tx, "SSE chunk error").await? {
-        while let Some(pos) = raw_bytes.iter().position(|&b| b == b'\n') {
-            let line = String::from_utf8_lossy(&raw_bytes[..pos])
-                .trim_end_matches('\r')
-                .to_string();
-            raw_bytes.drain(..=pos);
-            if line.starts_with("data:") {
-                saw_sse_data = true;
-            } else if !saw_sse_data && !line.trim().is_empty() && !line.starts_with(':') {
-                non_sse_lines.push(line.clone());
+        if let Some(last_nl) = raw_bytes.iter().rposition(|&b| b == b'\n') {
+            let batch: Vec<u8> = raw_bytes.drain(..=last_nl).collect();
+            for raw_line in batch[..last_nl].split(|&b| b == b'\n') {
+                let line_cow = String::from_utf8_lossy(raw_line);
+                let line = line_cow.trim_end_matches('\r');
+                if line.starts_with("data:") {
+                    saw_sse_data = true;
+                } else if !saw_sse_data && !line.trim().is_empty() && !line.starts_with(':') {
+                    non_sse_lines.push(line.to_string());
+                }
+                process_chat_completions_sse_line(
+                    line,
+                    &mut think_scrubber,
+                    &mut acc_content,
+                    &mut acc_reasoning,
+                    &mut tool_calls_map,
+                    &mut finish_reason,
+                    &mut usage,
+                    stream_tx,
+                )
+                .await?;
             }
-            process_chat_completions_sse_line(
-                &line,
-                &mut think_scrubber,
-                &mut acc_content,
-                &mut acc_reasoning,
-                &mut tool_calls_map,
-                &mut finish_reason,
-                &mut usage,
-                stream_tx,
-            )
-            .await?;
         }
     }
     if !raw_bytes.is_empty() {
@@ -10394,22 +10386,23 @@ async fn execute_codex_responses(
     )
     .await?
     {
-        while let Some(pos) = raw_bytes.iter().position(|&b| b == b'\n') {
-            let line = String::from_utf8_lossy(&raw_bytes[..pos])
-                .trim_end_matches('\r')
-                .to_string();
-            raw_bytes.drain(..=pos);
-            if !state.saw_sse_data
-                && !line.starts_with("data:")
-                && !line.starts_with("event:")
-                && !line.trim().is_empty()
-                && !line.starts_with(':')
-            {
-                non_sse_lines.push(line.clone());
-            }
-            let events = process_codex_responses_sse_line(&line, &mut state)?;
-            for ev in events {
-                send_stream_event(stream_tx, ev).await?;
+        if let Some(last_nl) = raw_bytes.iter().rposition(|&b| b == b'\n') {
+            let batch: Vec<u8> = raw_bytes.drain(..=last_nl).collect();
+            for raw_line in batch[..last_nl].split(|&b| b == b'\n') {
+                let line_cow = String::from_utf8_lossy(raw_line);
+                let line = line_cow.trim_end_matches('\r');
+                if !state.saw_sse_data
+                    && !line.starts_with("data:")
+                    && !line.starts_with("event:")
+                    && !line.trim().is_empty()
+                    && !line.starts_with(':')
+                {
+                    non_sse_lines.push(line.to_string());
+                }
+                let events = process_codex_responses_sse_line(line, &mut state)?;
+                for ev in events {
+                    send_stream_event(stream_tx, ev).await?;
+                }
             }
         }
     }
@@ -11365,23 +11358,24 @@ async fn execute_anthropic_messages(
     let mut raw_bytes = Vec::<u8>::new();
 
     while read_next_sse_chunk(&mut resp, &mut raw_bytes, stream_tx, "Anthropic SSE error").await? {
-        while let Some(pos) = raw_bytes.iter().position(|&b| b == b'\n') {
-            let line = String::from_utf8_lossy(&raw_bytes[..pos])
-                .trim_end_matches('\r')
-                .to_string();
-            raw_bytes.drain(..=pos);
-            process_anthropic_sse_line(
-                &line,
-                &mut current_event,
-                &mut acc_content,
-                &mut acc_reasoning,
-                &mut active_blocks,
-                &mut tool_calls,
-                &mut stop_reason,
-                &mut usage,
-                stream_tx,
-            )
-            .await?;
+        if let Some(last_nl) = raw_bytes.iter().rposition(|&b| b == b'\n') {
+            let batch: Vec<u8> = raw_bytes.drain(..=last_nl).collect();
+            for raw_line in batch[..last_nl].split(|&b| b == b'\n') {
+                let line_cow = String::from_utf8_lossy(raw_line);
+                let line = line_cow.trim_end_matches('\r');
+                process_anthropic_sse_line(
+                    line,
+                    &mut current_event,
+                    &mut acc_content,
+                    &mut acc_reasoning,
+                    &mut active_blocks,
+                    &mut tool_calls,
+                    &mut stop_reason,
+                    &mut usage,
+                    stream_tx,
+                )
+                .await?;
+            }
         }
     }
     if !raw_bytes.is_empty() {
@@ -11822,6 +11816,60 @@ fn unified_to_provider_response(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn drain_gemini_sse_lines(
+    raw_bytes: &mut Vec<u8>,
+    flush_tail: bool,
+    saw_sse_data: &mut bool,
+    non_sse_lines: &mut Vec<String>,
+    acc_content: &mut String,
+    acc_reasoning: &mut String,
+    tool_calls: &mut Vec<ProviderToolCall>,
+    finish_reason: &mut String,
+    usage: &mut TokenUsage,
+    stream_tx: Option<&mpsc::Sender<ProviderStreamEvent>>,
+) -> Result<(), ProviderError> {
+    let mut start = 0usize;
+    while let Some(rel) = raw_bytes[start..].iter().position(|&b| b == b'\n') {
+        let end = start + rel;
+        let line = String::from_utf8_lossy(&raw_bytes[start..end]);
+        let line = line.trim_end_matches('\r');
+        start = end + 1;
+        process_gemini_sse_line(
+            line,
+            saw_sse_data,
+            non_sse_lines,
+            acc_content,
+            acc_reasoning,
+            tool_calls,
+            finish_reason,
+            usage,
+            stream_tx,
+        )
+        .await?;
+    }
+    if start > 0 {
+        raw_bytes.drain(..start);
+    }
+    if flush_tail && !raw_bytes.is_empty() {
+        let line = String::from_utf8_lossy(raw_bytes);
+        process_gemini_sse_line(
+            line.trim_end_matches('\r'),
+            saw_sse_data,
+            non_sse_lines,
+            acc_content,
+            acc_reasoning,
+            tool_calls,
+            finish_reason,
+            usage,
+            stream_tx,
+        )
+        .await?;
+        raw_bytes.clear();
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn process_gemini_sse_line(
     line: &str,
     saw_sse_data: &mut bool,
@@ -12050,31 +12098,9 @@ async fn execute_gemini_generate_content(
     let mut saw_sse_data = false;
 
     while read_next_sse_chunk(&mut resp, &mut raw_bytes, stream_tx, "Gemini SSE error").await? {
-        while let Some(pos) = raw_bytes.iter().position(|&b| b == b'\n') {
-            let line = String::from_utf8_lossy(&raw_bytes[..pos])
-                .trim_end_matches('\r')
-                .to_string();
-            raw_bytes.drain(..=pos);
-            process_gemini_sse_line(
-                &line,
-                &mut saw_sse_data,
-                &mut non_sse_lines,
-                &mut acc_content,
-                &mut acc_reasoning,
-                &mut tool_calls,
-                &mut finish_reason,
-                &mut usage,
-                stream_tx,
-            )
-            .await?;
-        }
-    }
-    if !raw_bytes.is_empty() {
-        let line = String::from_utf8_lossy(&raw_bytes)
-            .trim_end_matches('\r')
-            .to_string();
-        process_gemini_sse_line(
-            &line,
+        drain_gemini_sse_lines(
+            &mut raw_bytes,
+            false,
             &mut saw_sse_data,
             &mut non_sse_lines,
             &mut acc_content,
@@ -12086,6 +12112,19 @@ async fn execute_gemini_generate_content(
         )
         .await?;
     }
+    drain_gemini_sse_lines(
+        &mut raw_bytes,
+        true,
+        &mut saw_sse_data,
+        &mut non_sse_lines,
+        &mut acc_content,
+        &mut acc_reasoning,
+        &mut tool_calls,
+        &mut finish_reason,
+        &mut usage,
+        stream_tx,
+    )
+    .await?;
 
     if !saw_sse_data
         && acc_content.is_empty()
@@ -13249,6 +13288,12 @@ impl MoaCoordinator {
 mod tests {
     use super::*;
 
+    fn strict_router() -> ProviderRouter {
+        let router = ProviderRouter::new();
+        router.set_allow_local_fallback(false);
+        router
+    }
+
     #[test]
     fn sync_from_router_clone_of_same_router_does_not_deadlock() {
         let router = ProviderRouter::new();
@@ -13497,8 +13542,7 @@ mod tests {
         })
         .await;
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
         let mut cfg = ProviderConfig::google_vertex(
             "google_vertex:bhrum21@gmail.com",
             "Google Vertex AI",
@@ -13546,8 +13590,7 @@ mod tests {
         })
         .await;
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
         let mut cfg = ProviderConfig::google_vertex(
             "google_vertex:bhrum21@gmail.com",
             "Google Vertex AI",
@@ -13604,8 +13647,7 @@ mod tests {
         })
         .await;
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
         let mut cfg = ProviderConfig::google_vertex(
             "google_vertex:bhrum21@gmail.com",
             "Google Vertex AI",
@@ -13671,8 +13713,7 @@ mod tests {
         })
         .await;
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
         let mut v_cfg = ProviderConfig::google_vertex(
             "google_vertex:bhrum21@gmail.com",
             "Google Vertex AI",
@@ -13802,8 +13843,7 @@ mod tests {
             }
         });
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
         let mut primary = ProviderConfig::codex_responses(
             "codex:primary@example.com",
             "Codex Primary",
@@ -13935,8 +13975,7 @@ mod tests {
             }
         });
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
         let mut cfg = ProviderConfig::codex_responses(
             "codex:streamdrop@example.com",
             "Codex StreamDrop",
@@ -13973,8 +14012,7 @@ mod tests {
         let dead2 = l2.local_addr().unwrap();
         drop(l2);
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
         let mut p1 = ProviderConfig::codex_responses(
             "codex:primary@example.com",
             "Codex Primary",
@@ -14042,8 +14080,7 @@ mod tests {
         })
         .await;
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
         let mut cfg = ProviderConfig::google_vertex(
             "google_vertex:test@gmail.com",
             "Google Vertex AI",
@@ -14099,8 +14136,7 @@ mod tests {
         })
         .await;
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
         let mut cfg = ProviderConfig::google_vertex(
             "google_vertex:test@gmail.com",
             "Google Vertex AI",
@@ -14165,8 +14201,7 @@ mod tests {
         })
         .await;
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
         let mut cfg = ProviderConfig::openai_compatible(
             "custom_test_provider",
             "Custom Test",
@@ -14238,8 +14273,7 @@ mod tests {
         })
         .await;
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
 
         let mut primary = ProviderConfig::openai_compatible(
             "codex:alice@example.com",
@@ -14319,8 +14353,7 @@ mod tests {
         })
         .await;
 
-        let router = ProviderRouter::new();
-        router.set_allow_local_fallback(false);
+        let router = strict_router();
         let mut cfg = ProviderConfig::google_vertex(
             "google_vertex:bhrum21@gmail.com",
             "Google Vertex AI",

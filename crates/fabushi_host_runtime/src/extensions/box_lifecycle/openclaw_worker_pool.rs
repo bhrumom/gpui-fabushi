@@ -12,12 +12,6 @@
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WorkerTaskKind {
-    CpuBound,
-    IoBound,
-    Interactive,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerPoolConfig {
@@ -61,26 +55,7 @@ impl WorkerTaskPool {
         }
     }
 
-    pub fn register_worker(&mut self, worker_id: impl Into<String>, now_ms: u64) {
-        let wid = worker_id.into();
-        self.workers.insert(
-            wid.clone(),
-            WorkerInstance {
-                worker_id: wid,
-                active_tasks_count: 0,
-                memory_used_bytes: 0,
-                last_task_completed_ms: now_ms,
-                is_idle: true,
-            },
-        );
-    }
 
-    pub fn assign_task(&mut self, worker_id: &str) -> Result<(), &'static str> {
-        let worker = self.workers.get_mut(worker_id).ok_or("Worker not found")?;
-        worker.active_tasks_count += 1;
-        worker.is_idle = false;
-        Ok(())
-    }
 
     pub fn complete_task(&mut self, worker_id: &str, now_ms: u64) -> Result<(), &'static str> {
         let worker = self.workers.get_mut(worker_id).ok_or("Worker not found")?;
@@ -92,13 +67,4 @@ impl WorkerTaskPool {
         Ok(())
     }
 
-    pub fn sweep_idle_workers(&mut self, now_ms: u64) -> Vec<String> {
-        let mut to_gc = Vec::new();
-        for worker in self.workers.values() {
-            if worker.is_idle && now_ms.saturating_sub(worker.last_task_completed_ms) > self.config.idle_timeout_ms {
-                to_gc.push(worker.worker_id.clone());
-            }
-        }
-        to_gc
-    }
 }

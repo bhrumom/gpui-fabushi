@@ -24,7 +24,6 @@ use super::session_paths::get_agent_db_path;
 use super::session_recovery::{ensure_profile_file, ensure_settings_file};
 
 pub const MAX_AGENTS_PER_USER: usize = 50;
-pub const DEFAULT_AGENT_AUTOMATIONS: &[serde_json::Value] = &[];
 
 #[derive(Default)]
 pub struct SessionMintQueue {

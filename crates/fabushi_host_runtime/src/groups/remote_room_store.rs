@@ -154,9 +154,6 @@ pub fn write_sand_remote_room_config(
     write_pretty_json(&path, &Value::Object(object))
 }
 
-pub fn is_sand_remote_room_dir(agent_dir: impl AsRef<Path>) -> bool {
-    read_sand_remote_room_config(agent_dir).is_some()
-}
 
 fn json_number(value: f64) -> Value {
     if value.is_finite()

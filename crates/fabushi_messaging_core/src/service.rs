@@ -303,21 +303,6 @@ impl<S: MessagingStateStore> MessagingService<S> {
         Ok(vec![response])
     }
 
-    pub fn apply_signed_settlement(
-        &mut self,
-        verifier: &SettlementVerifier,
-        signed: &SignedSettlement,
-        server_time_ms: i64,
-    ) -> Result<LedgerEntry, MessagingServiceError> {
-        let event = verifier.verify(signed, server_time_ms)?;
-        self.credit_wallet_from_settlement(
-            event.idempotency_key(),
-            event.actor_id,
-            event.amount,
-            Some(event.provider_reference),
-            server_time_ms,
-        )
-    }
 
     pub fn credit_wallet_from_settlement(
         &mut self,

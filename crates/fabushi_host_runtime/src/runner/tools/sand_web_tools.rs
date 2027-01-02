@@ -141,60 +141,7 @@ fn web_tool_definitions() -> Vec<RoutedToolDefinition> {
     ]
 }
 
-pub fn render_web_search_result(answer: Option<&str>, documents: &[(&str, &str, &str)]) -> Value {
-    let mut references = Vec::new();
-    if let Some(answer) = answer.filter(|value| !value.is_empty()) {
-        references.push(json!({
-            "title": "Web search results",
-            "url": "",
-            "chunk": answer
-        }));
-    }
-    for (title, url, text) in documents {
-        if answer.is_some_and(|value| !value.is_empty()) {
-            continue;
-        }
-        let chunk = text.chars().take(WEB_SEARCH_MAX_INLINE_CHARS).collect::<String>();
-        references.push(json!({
-            "title": title,
-            "url": url,
-            "chunk": chunk
-        }));
-    }
-    json!({
-        "success": {
-            "references": references
-        }
-    })
-}
 
-pub fn render_web_fetch_result(
-    url: &str,
-    content: Option<&str>,
-    error: Option<&str>,
-    is_timeout: Option<bool>,
-) -> Value {
-    if let Some(error) = error {
-        return json!({
-            "error": {
-                "url": url,
-                "error": error,
-                "isTimeout": is_timeout.unwrap_or(false)
-            }
-        });
-    }
-    let markdown = content
-        .unwrap_or_default()
-        .chars()
-        .take(WEB_FETCH_MAX_CONTENT_CHARS)
-        .collect::<String>();
-    json!({
-        "success": {
-            "url": url,
-            "markdown": markdown
-        }
-    })
-}
 
 fn required_string_alias<'a>(
     args: &'a Value,

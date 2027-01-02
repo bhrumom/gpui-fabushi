@@ -47,23 +47,8 @@ impl DialogsMainList {
         self.all.is_empty()
     }
 
-    pub fn set_loaded(&mut self, loaded: bool) {
-        if self.loaded != loaded {
-            self.loaded = loaded;
-            self.recompute_full_list_size();
-        }
-    }
 
-    pub fn set_all_are_muted(&mut self, all_muted: bool) {
-        self.all_are_muted = all_muted;
-    }
 
-    pub fn set_cloud_list_size(&mut self, size: usize) {
-        if self.cloud_list_size != size {
-            self.cloud_list_size = size;
-            self.recompute_full_list_size();
-        }
-    }
 
     pub fn clear(&mut self) {
         self.pinned.clear();
@@ -101,16 +86,6 @@ impl DialogsMainList {
         self.full_list_size = self.all.size().max(if self.loaded { 0 } else { self.cloud_list_size });
     }
 
-    /// Track unread state change delta for an existing entry.
-    /// Upstream: `dialogs_main_list.cpp:L115-137`
-    pub fn unread_state_changed(&mut self, was: &UnreadState, now: &UnreadState) {
-        let update_cloud = self.cloud_unread_state.known && was.known && now.known;
-        self.unread_state += *now - *was;
-        if update_cloud {
-            self.cloud_unread_state += *now - *was;
-            self.finalize_cloud_unread();
-        }
-    }
 
     /// Track addition or removal of an unread entry.
     /// Upstream: `dialogs_main_list.cpp:L139-169`
@@ -139,20 +114,6 @@ impl DialogsMainList {
         }
     }
 
-    /// Update cloud unread counters from folder metadata.
-    /// Upstream: `dialogs_main_list.cpp:L171-181`
-    pub fn update_cloud_unread(
-        &mut self,
-        unread_muted_messages: i32,
-        unread_unmuted_messages: i32,
-        unread_muted_peers: i32,
-        unread_unmuted_peers: i32,
-    ) {
-        self.cloud_unread_state.messages = unread_muted_messages + unread_unmuted_messages;
-        self.cloud_unread_state.chats = unread_muted_peers + unread_unmuted_peers;
-        self.finalize_cloud_unread();
-        self.cloud_unread_state.known = true;
-    }
 
     /// Cloud unread state for archive counts all as muted, zero marks.
     /// Upstream: `dialogs_main_list.cpp:L187-194`

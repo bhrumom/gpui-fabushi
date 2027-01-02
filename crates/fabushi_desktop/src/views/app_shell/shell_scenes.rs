@@ -1792,10 +1792,6 @@ impl AppShell {
         }
     }
 
-    /// Convenience alias used by Moments `代码场景` tab refresh actions.
-    pub fn refresh_scenes_from_server(&mut self, cx: &mut Context<Self>) {
-        self.refresh_scenes_feed_from_server(CodeSceneFeedTab::ForYou, cx);
-    }
 
     fn handle_scenes_workspace_event(
         &mut self,

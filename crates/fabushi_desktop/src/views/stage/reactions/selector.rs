@@ -8,7 +8,6 @@ use super::button::ReactionKey;
 
 pub const K_EXPAND_DURATION_MS: u64 = 300;
 pub const K_SCALE_DURATION_MS: u64 = 120;
-pub const K_FULL_DURATION_MS: u64 = K_EXPAND_DURATION_MS + K_SCALE_DURATION_MS;
 pub const K_EXPAND_DELAY_MS: u64 = 40;
 pub const K_ACCEPT_CLICKS_AFTER_MS: u64 = 300;
 pub const K_DEFAULT_COLUMNS: usize = 8;

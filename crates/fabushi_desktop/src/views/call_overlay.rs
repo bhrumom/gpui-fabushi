@@ -220,12 +220,6 @@ impl CallOverlay {
     pub fn set_signal_bars(&mut self, bars: u8) {
         self.signal_bars = bars.min(4);
     }
-    pub fn set_latency(&mut self, ms: u32) {
-        self.latency_ms = ms;
-    }
-    pub fn set_duration(&mut self, secs: u64) {
-        self.duration_secs = secs;
-    }
     pub fn tick_duration(&mut self) {
         if self.is_connected && !self.show_rate_call && !self.is_incoming_ringing {
             self.duration_secs = self.duration_secs.saturating_add(1);

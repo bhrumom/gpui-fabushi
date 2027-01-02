@@ -141,7 +141,6 @@ pub const EXIT_SPREAD: f64 = 0.8;
 pub const EXIT_AFTER: f64 = 0.7;
 pub const FILM_FRAME: f64 = 1.0 / 60.0;
 pub const FILM_LIMIT: f64 = 30.0;
-pub const INTRO_HOLD_S: f64 = 3600.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

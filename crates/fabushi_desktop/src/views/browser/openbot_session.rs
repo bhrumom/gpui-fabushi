@@ -1080,13 +1080,6 @@ impl OpenBotBrowserSession {
         count
     }
 
-    pub fn close_left(&mut self, tab_id: &str) -> usize {
-        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
-            return 0;
-        };
-        let ids: Vec<String> = self.tabs[..idx].iter().map(|t| t.id.clone()).collect();
-        self.close_tabs(&ids)
-    }
 
     pub fn close_right(&mut self, tab_id: &str) -> usize {
         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
@@ -1096,18 +1089,6 @@ impl OpenBotBrowserSession {
         self.close_tabs(&ids)
     }
 
-    pub fn close_others(&mut self, tab_id: &str) -> usize {
-        if !self.tabs.iter().any(|t| t.id == tab_id) {
-            return 0;
-        }
-        let ids: Vec<String> = self
-            .tabs
-            .iter()
-            .filter(|t| t.id != tab_id)
-            .map(|t| t.id.clone())
-            .collect();
-        self.close_tabs(&ids)
-    }
 
     /// Reopens the most recently closed tab at its original index (`takeClosedBrowserTab`).
     pub fn reopen_closed_tab(

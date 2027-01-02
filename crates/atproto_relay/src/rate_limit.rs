@@ -142,25 +142,5 @@ impl SlidingWindowLimiter {
         Ok(())
     }
 
-    /// Returns `(per_sec_count, per_hour_count, per_day_count)` for `host` at `now_ms`.
-    pub fn current_counts_at(&self, host: &str, now_ms: u64) -> (u64, u64, u64) {
-        let mut map = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(state) = map.get_mut(&host.to_ascii_lowercase()) else {
-            return (0, 0, 0);
-        };
-        state.prune(now_ms);
-        (
-            state.sec_hits_ms.len() as u64,
-            state.hour_total,
-            state.day_total,
-        )
-    }
 
-    /// Clears recorded sliding-window counters for `host`.
-    pub fn reset_host(&self, host: &str) {
-        self.hosts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&host.to_ascii_lowercase());
-    }
 }

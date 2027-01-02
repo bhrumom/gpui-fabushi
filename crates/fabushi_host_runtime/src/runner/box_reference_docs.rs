@@ -13,8 +13,6 @@ pub const SAND_BOX_REFERENCE_DIR: &str = "/home/box/reference";
 pub const LEGACY_SAND_BOX_REFERENCE_DIR: &str = "/home/box/sand-reference";
 pub const DEBUGGING_THE_BOX_FILE: &str = "debugging-the-box.md";
 pub const SAND_APP_UI_FILE: &str = "app-ui.md";
-pub const SAND_BOX_DEBUGGING_REFERENCE_PATH: &str = "/home/box/reference/debugging-the-box.md";
-pub const SAND_APP_UI_REFERENCE_PATH: &str = "/home/box/reference/app-ui.md";
 
 pub const SAND_BOX_DEBUGGING_REFERENCE_DOC: &str = r####"# Debugging the box
 

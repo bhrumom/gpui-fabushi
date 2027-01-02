@@ -402,15 +402,6 @@ impl FWorldStore {
         self.inner.manifest_by_slug.read().get(&clean).cloned()
     }
 
-    /// Returns all known manifest entries sorted by slug.
-    pub fn list_available_entries(&self) -> Vec<FWorldManifestEntry> {
-        self.inner
-            .manifest_by_slug
-            .read()
-            .values()
-            .cloned()
-            .collect()
-    }
 
     /// Fast RAM-only LRU lookup (touches recency without performing disk I/O).
     pub fn get_cached(&self, slug: &str) -> Option<Arc<OwnedFWorld>> {

@@ -157,16 +157,7 @@ pub struct RosterProjection<T> {
 }
 
 impl<T> RosterProjection<T> {
-    pub fn queue_stream_outline_update(&mut self, agent_id: impl Into<String>, item: T) {
-        self.pending_stream_outline_update = Some(OutlineUpdate {
-            agent_id: agent_id.into(),
-            item,
-        });
-    }
 
-    pub fn flush_stream_outline_update(&mut self) -> Option<OutlineUpdate<T>> {
-        self.pending_stream_outline_update.take()
-    }
 
     pub fn stop_outline_stream_coalescing(&mut self) {
         self.pending_stream_outline_update = None;
@@ -195,18 +186,6 @@ impl<T> RosterProjection<T> {
         self.stream_outline_item_ids.clear();
     }
 
-    pub fn has_outline_stream(&self, stream_id: &str) -> bool {
-        self.stream_outline_item_ids.contains_key(stream_id)
-    }
 
-    pub fn note_agent_name(&mut self, agent_id: impl Into<String>, name: impl Into<String>) {
-        self.last_known_agent_names
-            .insert(agent_id.into(), name.into());
-    }
 
-    pub fn last_known_agent_name(&self, agent_id: &str) -> Option<&str> {
-        self.last_known_agent_names
-            .get(agent_id)
-            .map(String::as_str)
-    }
 }

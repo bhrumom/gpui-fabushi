@@ -159,15 +159,6 @@ impl FWorldVertex24 {
         ]
     }
 
-    #[inline]
-    pub fn color_linear_rgba(&self) -> [f32; 4] {
-        [
-            srgb_u8_to_linear(self.color_rgba8[0]),
-            srgb_u8_to_linear(self.color_rgba8[1]),
-            srgb_u8_to_linear(self.color_rgba8[2]),
-            f32::from(self.color_rgba8[3]) / 255.0,
-        ]
-    }
 
     #[inline]
     pub fn from_le_bytes(buf: &[u8]) -> Self {

@@ -24,9 +24,6 @@ impl IvVoiceNotePlayer {
         self.is_playing = !self.is_playing;
     }
 
-    pub fn toggle_speed(&mut self) {
-        self.speed_2x = !self.speed_2x;
-    }
 }
 
 impl Render for IvVoiceNotePlayer {

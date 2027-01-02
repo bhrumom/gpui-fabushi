@@ -245,22 +245,6 @@ impl ViewportVirtualizer {
         self.total_height
     }
 
-    /// O(log N) update when a single message bubble changes height (e.g. image loads or edit).
-    pub fn update_height(&mut self, index: usize, new_height: f32) {
-        if index >= self.heights.len() {
-            return;
-        }
-        let clamped = new_height.max(0.0);
-        let delta = f64::from(clamped) - f64::from(self.heights[index]);
-        self.heights[index] = clamped;
-        self.total_height += delta;
-        let mut i = index + 1;
-        let n = self.heights.len();
-        while i <= n {
-            self.bit[i] += delta;
-            i += i & i.wrapping_neg();
-        }
-    }
 
     /// O(log N) prefix sum of heights[0..count].
     pub fn prefix_sum(&self, count: usize) -> f64 {

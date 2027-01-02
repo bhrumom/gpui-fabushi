@@ -270,39 +270,6 @@ impl FabushiBotsOps {
             .collect())
     }
 
-    pub fn write_bot_home_file(
-        &self,
-        bot_id: &str,
-        rel_path: &str,
-        content: &str,
-    ) -> Result<(), ServerOpsError> {
-        let id = crate::engine::p0::validate_safe_identifier(
-            "bot_id",
-            bot_id,
-            128,
-            "pass a valid bot ID",
-        )
-        .map_err(ServerOpsError::InvalidArgument)?;
-        let clean = rel_path.trim().trim_start_matches('/');
-        if clean.is_empty()
-            || clean.contains("..")
-            || clean.contains('\\')
-            || clean.contains('\0')
-        {
-            return Err(ServerOpsError::InvalidArgument(
-                crate::engine::p0::format_actionable_error(
-                    "invalid bot home file path",
-                    "rel_path",
-                    rel_path,
-                    "clean relative path without `..`, backslashes, or NUL bytes",
-                    "pass a relative path like `notes/guide.md` or `SOUL.md`",
-                ),
-            ));
-        }
-        self.state_db
-            .kv_set(&format!("ops:bot_home:{id}:{clean}"), content)?;
-        Ok(())
-    }
 
     // ---- Bot Items ----
 
@@ -362,51 +329,7 @@ impl FabushiBotsOps {
         Ok(item)
     }
 
-    pub fn update_item_status(
-        &self,
-        bot_id: &str,
-        item_id: &str,
-        status: &str,
-    ) -> Result<BotItemRecord, ServerOpsError> {
-        let id = crate::engine::p0::validate_safe_identifier(
-            "bot_id",
-            bot_id,
-            128,
-            "pass a valid bot ID",
-        )
-        .map_err(ServerOpsError::InvalidArgument)?;
-        let st = status.trim();
-        if st.is_empty() {
-            return Err(ServerOpsError::InvalidArgument(
-                crate::engine::p0::format_actionable_error(
-                    "item status update failed",
-                    "status",
-                    "<empty>",
-                    "non-empty status (e.g. `open`, `in_progress`, `done`, `archived`)",
-                    "pass {\"status\": \"done\"}",
-                ),
-            ));
-        }
-        let key = format!("ops:item:{id}:{item_id}");
-        let mut item: BotItemRecord = self
-            .load_json(&key)?
-            .ok_or_else(|| ServerOpsError::NotFound(format!("item `{item_id}`")))?;
-        item.status = st.to_string();
-        item.updated_at = Utc::now().to_rfc3339();
-        self.save_json(&key, &item)?;
-        Ok(item)
-    }
 
-    pub fn delete_item(&self, bot_id: &str, item_id: &str) -> Result<bool, ServerOpsError> {
-        let id = crate::engine::p0::validate_safe_identifier(
-            "bot_id",
-            bot_id,
-            128,
-            "pass a valid bot ID",
-        )
-        .map_err(ServerOpsError::InvalidArgument)?;
-        Ok(self.state_db.kv_delete(&format!("ops:item:{id}:{item_id}"))?)
-    }
 
     // ---- Bot Groups ----
 
@@ -445,24 +368,7 @@ impl FabushiBotsOps {
         Ok(group)
     }
 
-    pub fn update_group_members(
-        &self,
-        group_id: &str,
-        member_bot_ids: Vec<String>,
-    ) -> Result<BotGroupRecord, ServerOpsError> {
-        let key = format!("ops:group:{group_id}");
-        let mut g: BotGroupRecord = self
-            .load_json(&key)?
-            .ok_or_else(|| ServerOpsError::NotFound(format!("group `{group_id}`")))?;
-        g.member_bot_ids = member_bot_ids;
-        g.updated_at = Utc::now().to_rfc3339();
-        self.save_json(&key, &g)?;
-        Ok(g)
-    }
 
-    pub fn delete_group(&self, group_id: &str) -> Result<bool, ServerOpsError> {
-        Ok(self.state_db.kv_delete(&format!("ops:group:{group_id}"))?)
-    }
 
     // ---- Up-Next Queue ----
 
@@ -512,16 +418,4 @@ impl FabushiBotsOps {
         Ok(entry)
     }
 
-    pub fn delete_up_next(&self, bot_id: &str, entry_id: &str) -> Result<bool, ServerOpsError> {
-        let id = crate::engine::p0::validate_safe_identifier(
-            "bot_id",
-            bot_id,
-            128,
-            "pass a valid bot ID",
-        )
-        .map_err(ServerOpsError::InvalidArgument)?;
-        Ok(self
-            .state_db
-            .kv_delete(&format!("ops:up_next:{id}:{entry_id}"))?)
-    }
 }

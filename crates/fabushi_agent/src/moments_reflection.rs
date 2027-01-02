@@ -532,10 +532,6 @@ pub fn resolve_usable_reflection_router(
     active_usable.then_some((candidate, snap.active_model))
 }
 
-/// Builds reflection prompts without prior history or recommendation brief (convenience wrapper).
-pub fn build_reflection_prompts(telemetry: &CompletedTurnTelemetry) -> (String, String) {
-    build_reflection_prompts_with_context(telemetry, &[], None)
-}
 
 /// Builds reflection prompts with recent autonomous Moments history (compatibility wrapper).
 pub fn build_reflection_prompts_with_history(

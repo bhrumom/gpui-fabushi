@@ -40,9 +40,6 @@ impl ChatTagKind {
         }
     }
 
-    pub fn from_tag_str(value: &str) -> Self {
-        Self::parse_exact(value).unwrap_or(Self::Agent)
-    }
 
     fn parse_exact(value: &str) -> Option<Self> {
         match value {

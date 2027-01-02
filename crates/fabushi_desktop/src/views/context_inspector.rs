@@ -32,12 +32,8 @@ use fabushi_proto::miniapp_contracts::CLASSIC_INITIALS_AVATAR_SHAPE;
 use fabushi_proto::{BotComputerProfileDto, ComputerNodeDto, ComputerRunPolicy};
 
 pub const DRAWER_WIDTH: f32 = 320.0;
-pub const CONTEXT_INSPECTOR_WIDTH: f32 = DRAWER_WIDTH;
 pub const HEADER_HEIGHT: f32 = 54.0;
-pub const CONTEXT_INSPECTOR_HEADER_HEIGHT: f32 = HEADER_HEIGHT;
 pub const AVATAR_SIZE: f32 = 80.0;
-pub const CONTEXT_INSPECTOR_AVATAR_SIZE: f32 = AVATAR_SIZE;
-pub const OPENBOT_SIDE_PANEL_DEFAULT_WIDTH: f32 = 360.0;
 pub const INSPECTOR_COPIED_FEEDBACK_DURATION_MS: u64 = 2_000;
 
 /// A contact or Fabushi AI Bot eligible to be added to the active group chat from the Inspector.
@@ -1085,22 +1081,7 @@ impl ContextInspector {
         }
     }
 
-    /// Updates only the modal draft's shape (does not persist until Save).
-    pub fn set_bot_avatar_draft_shape(&mut self, shape: BloubShape) {
-        if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
-            draft.shape = shape;
-            draft.head_case_spec = None;
-            draft.custom_photo = None;
-            draft.remove_custom_photo = true;
-        }
-    }
 
-    /// Updates only the modal draft's resting expression (does not persist until Save).
-    pub fn set_bot_avatar_draft_expression(&mut self, expression: BloubExpression) {
-        if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
-            draft.expression = expression;
-        }
-    }
 
     /// Updates only the modal draft's color (`""` for Auto, Prism/Candy colorway ID, `#rrggbb`, or named hue).
     pub fn set_bot_avatar_draft_color(&mut self, color: impl Into<String>) {
@@ -1130,22 +1111,6 @@ impl ContextInspector {
         }
     }
 
-    /// Shuffles the modal draft's shape, expression, and color (does not persist until Save).
-    pub fn shuffle_bot_avatar_draft(
-        &mut self,
-        shape: BloubShape,
-        expression: BloubExpression,
-        color: impl Into<String>,
-    ) {
-        if let Some(draft) = self.ensure_bot_avatar_editor_draft_mut() {
-            draft.shape = shape;
-            draft.head_case_spec = None;
-            draft.expression = expression;
-            draft.color = color.into();
-            draft.custom_photo = None;
-            draft.remove_custom_photo = true;
-        }
-    }
 
     fn seed_bot_text_drafts_from_saved(&mut self) {
         if let Some(ref fab) = self.active_fabushi_bot {
@@ -1803,13 +1768,6 @@ impl ContextInspector {
     }
     pub fn set_tab(&mut self, tab: InspectorTab) {
         self.active_tab = tab;
-    }
-    pub fn toggle_open(&mut self) {
-        if self.is_open {
-            self.close();
-        } else {
-            self.open();
-        }
     }
     pub fn open(&mut self) {
         self.is_open = true;
@@ -2596,25 +2554,6 @@ impl ContextInspector {
         }
     }
 
-    pub fn replace_and_mark_bot_input(
-        &mut self,
-        new_text: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
-        self.ensure_bot_inputs(cx);
-        let commit = self
-            .active_bot_controller()
-            .cloned()
-            .and_then(|c| c.update(cx, |ctrl, _| ctrl.handle_replace_and_mark(new_text)));
-        if let Some(txt) = commit.as_ref() {
-            if let Some(dst) = self.active_bot_draft_mut() {
-                dst.push_str(txt);
-            }
-            self.sync_bot_autosave_from_active_field();
-        }
-        cx.notify();
-        commit
-    }
 
     pub fn set_bot_ime_preedit(&mut self, preedit: Option<&str>, cx: &mut Context<Self>) {
         self.ensure_bot_inputs(cx);
@@ -2658,7 +2597,6 @@ impl ContextInspector {
 }
 
 pub const BOT_IDENTITY_AUTOSAVE_DEBOUNCE_MS: u64 = 400;
-pub const AGENT_SETTINGS_AUTOSAVE_DEBOUNCE_MS: u64 = BOT_IDENTITY_AUTOSAVE_DEBOUNCE_MS;
 pub const BOT_PROFILE_NAME_MAX_CHARS: usize = 80;
 
 /// Validates an OpenBot Agent/Bot profile display name (`1..=80` non-whitespace chars, `UI-F16`).
@@ -2776,14 +2714,6 @@ impl BotIdentityAutosaveState {
         Ok(())
     }
 
-    pub fn flush_if_due(&mut self, now_ms: u64) -> bool {
-        if self.should_flush(now_ms) && self.flush_now().is_ok() {
-            self.last_flushed_ms = Some(now_ms);
-            true
-        } else {
-            false
-        }
-    }
 
     /// Strictly flushes any pending edits to the PREVIOUS `active_agent_id` BEFORE replacing
     /// the active agent state with `(next_id, next_name, next_bio)` (`T2-F16-01`).

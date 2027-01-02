@@ -76,21 +76,3 @@ pub trait CloudAgentWatchResult: Clone {
     fn with_text(&self, text: String) -> Self;
 }
 
-pub fn augment_watch_result_with_transcript_dump<T: CloudAgentWatchResult>(
-    api: &dyn CloudAgentDumpApi,
-    writer: &dyn CloudAgentBoxFileWriter,
-    bc_id: &str,
-    result: &T,
-) -> T {
-    let Ok(Some(outcome)) = dump_cloud_agent_transcript(api, writer, bc_id) else {
-        return result.clone();
-    };
-    let Some(file) = outcome.file else {
-        return result.clone();
-    };
-    result.with_text(format!(
-        "{}\n\n{}",
-        result.text(),
-        format_cloud_agent_dump_completion_line(&file, outcome.line_count)
-    ))
-}

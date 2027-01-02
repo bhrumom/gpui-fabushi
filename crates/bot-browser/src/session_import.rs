@@ -214,17 +214,6 @@ impl BrowserProfileStore {
         load_profile_from_dir(&dir)
     }
 
-    pub fn clear_profile(
-        &self,
-        namespace: &str,
-        origin: Option<&NormalizedOrigin>,
-    ) -> Result<(), BotBrowserError> {
-        let dir = self.profile_dir(namespace, origin);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
-        }
-        Ok(())
-    }
 
     pub fn pack_profile_bundle(
         &self,

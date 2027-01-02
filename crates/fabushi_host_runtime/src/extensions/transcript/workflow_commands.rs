@@ -87,21 +87,7 @@ impl WorkflowCommands {
         Ok(())
     }
 
-    pub fn prepare_run_now(
-        &self,
-        args: &Value,
-    ) -> Result<Option<WorkflowRunNowPlan>, WorkflowCommandError> {
-        prepare_workflow_run_now(Arc::clone(&self.workers), args)
-    }
 
-    pub fn expand_references(
-        &self,
-        agent_id: &str,
-        prompt: &str,
-        rich_text: Option<&str>,
-    ) -> Result<String, WorkflowCommandError> {
-        expand_workflow_references(Arc::clone(&self.workers), agent_id, prompt, rich_text)
-    }
 
     pub fn dispatch(
         &self,
@@ -348,13 +334,6 @@ pub enum WorkflowCommandError {
     Internal(String),
 }
 
-pub fn dispatch_workflow_command(
-    workers: Arc<ProductionSessionWorkers>,
-    method: &str,
-    args: &Value,
-) -> Option<Result<Value, WorkflowCommandError>> {
-    dispatch_workflow_command_with_runtime(workers, None, method, args)
-}
 
 pub fn dispatch_workflow_command_with_runtime(
     workers: Arc<ProductionSessionWorkers>,

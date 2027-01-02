@@ -354,9 +354,6 @@ impl DesktopMiniAppStudioBridge {
         *self.user_id.write() = user_id;
     }
 
-    pub fn current_user_id_opt(&self) -> Option<u64> {
-        *self.user_id.read()
-    }
 
     pub fn fapp_host(&self) -> Arc<DesktopFappHost> {
         Arc::clone(&self.fapp_host)
@@ -410,48 +407,8 @@ impl DesktopMiniAppStudioBridge {
         None
     }
 
-    /// Pulls `app_id`'s cloud revision tree (or fallback store `.fapp`) into
-    /// `~/.fabushi/miniapp-studio/<slug>` with local Git initialization.
-    pub async fn pull_app_to_local_workspace(
-        &self,
-        app_id: &str,
-        slug: &str,
-        fallback_version: Option<&str>,
-        rev_id: Option<&str>,
-    ) -> Result<(PathBuf, String), String> {
-        pull_app_to_local_workspace_with_client(
-            &self.client,
-            app_id,
-            slug,
-            fallback_version,
-            rev_id,
-        )
-        .await
-    }
 
-    /// Runs server-side Stage-1 preflight + upgrade diff on a cloud repository revision.
-    pub async fn preflight_repo(
-        &self,
-        app_id: &str,
-        rev_id: Option<&str>,
-    ) -> Result<MiniAppRepoPreflightResponse, String> {
-        self.client
-            .preflight_fapp_repo(app_id.trim(), rev_id)
-            .await
-            .map_err(|e| format!("Failed preflighting repo `{}`: {e}", app_id.trim()))
-    }
 
-    /// Downloads an on-the-fly deterministic `localDev` `.fapp` preview archive from the cloud repo.
-    pub async fn download_repo_preview(
-        &self,
-        app_id: &str,
-        rev_id: Option<&str>,
-    ) -> Result<Vec<u8>, String> {
-        self.client
-            .download_fapp_repo_preview(app_id.trim(), rev_id)
-            .await
-            .map_err(|e| format!("Failed downloading preview .fapp for `{}`: {e}", app_id.trim()))
-    }
 
     /// Records value-bound `ApproveOnce` consent (when `approved == true`) and resolves a pending
     /// human consent prompt initiated by a Bot turn. Designed for 1-click UI confirmation in the

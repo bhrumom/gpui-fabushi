@@ -563,12 +563,6 @@ pub fn country_by_code(code: &str) -> Option<&'static CountryNode> {
     all_countries().iter().find(|c| c.code == target)
 }
 
-/// Finds the first country node within `tolerance_deg` of the given coordinates.
-pub fn country_by_coordinates(lat: f64, lng: f64, tolerance_deg: f64) -> Option<&'static CountryNode> {
-    all_countries()
-        .iter()
-        .find(|c| (c.latitude - lat).abs() < tolerance_deg && (c.longitude - lng).abs() < tolerance_deg)
-}
 
 /// Searches countries by ISO code, Chinese name, English name, capital, or continent.
 pub fn search_countries(query: &str) -> Vec<&'static CountryNode> {

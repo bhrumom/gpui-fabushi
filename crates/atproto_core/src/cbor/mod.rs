@@ -61,9 +61,6 @@ impl AtBytes {
         &self.0
     }
 
-    pub fn into_vec(self) -> Vec<u8> {
-        self.0
-    }
 }
 
 impl From<Vec<u8>> for AtBytes {

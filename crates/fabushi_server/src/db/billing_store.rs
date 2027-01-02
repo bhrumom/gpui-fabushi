@@ -5164,38 +5164,6 @@ impl ServerDatabase {
         })
     }
 
-    /// Returns `(used_today, daily_limit)` for curated Free model requests in the current UTC day.
-    pub fn billing_get_free_daily_usage(
-        &self,
-        workspace_id: &str,
-        user_id: UserId,
-        now_ms: i64,
-    ) -> Result<(u32, u32)> {
-        let (day_start, day_end) = utc_day_bounds_ms(now_ms);
-        let limit = u32::try_from(free_daily_request_limit().max(0)).unwrap_or(u32::MAX);
-        let used = self.pool.with_reader(|conn| {
-            let events: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM billing_usage_events
-                     WHERE workspace_id = ?1 AND user_id = ?2 AND billing_source = 'free'
-                       AND created_at_ms >= ?3 AND created_at_ms < ?4",
-                    params![workspace_id, user_id.0 as i64, day_start, day_end],
-                    |r| r.get(0),
-                )
-                .map_db()?;
-            let reserved: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM billing_usage_reservations
-                     WHERE workspace_id = ?1 AND user_id = ?2 AND billing_source = 'free'
-                       AND state = 'reserved' AND expires_at_ms > ?3",
-                    params![workspace_id, user_id.0 as i64, now_ms],
-                    |r| r.get(0),
-                )
-                .map_db()?;
-            Ok(events.saturating_add(reserved).max(0))
-        })?;
-        Ok((u32::try_from(used).unwrap_or(u32::MAX), limit))
-    }
 
     /// Lists recent immutable credit ledger entries for a workspace (newest first).
     pub fn billing_list_credit_ledger(

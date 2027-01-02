@@ -151,44 +151,6 @@ pub fn classify_media_reference_source(
     }
 }
 
-/// Converts a managed inbound path to a URI without exposing paths outside its store.
-pub fn build_inbound_media_uri_from_path(source: &Path, media_dir: &Path) -> Option<String> {
-    let inbound_dir = media_dir.join("inbound");
-    let norm_source = if source.is_absolute() {
-        source.to_path_buf()
-    } else {
-        return None;
-    };
-
-    let rel = match norm_source.strip_prefix(&inbound_dir) {
-        Ok(p) => p,
-        Err(_) => return None,
-    };
-
-    let mut components = rel.components();
-    let first = components.next()?;
-    if components.next().is_some() {
-        // Multi-segment subdirectories are rejected
-        return None;
-    }
-
-    let segment_name = match first {
-        Component::Normal(s) => s.to_str()?,
-        _ => return None,
-    };
-
-    if segment_name.is_empty()
-        || segment_name == "."
-        || segment_name == ".."
-        || segment_name.contains('/')
-        || segment_name.contains('\\')
-    {
-        return None;
-    }
-
-    let candidate = format!("media://inbound/{}", segment_name);
-    parse_inbound_media_uri(&candidate).ok()?.map(|u| u.normalized_source)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaSandboxPathRewrite {
@@ -196,27 +158,6 @@ pub struct MediaSandboxPathRewrite {
     pub rewritten_from: Option<String>,
 }
 
-/// Rewrites inbound media-store URIs to sandbox-relative paths for staged agent inputs.
-pub fn resolve_media_reference_sandbox_path(
-    source: &str,
-    inbound_dir: Option<&str>,
-) -> MediaSandboxPathRewrite {
-    let normalized = normalize_media_reference_source(source);
-    match parse_inbound_media_uri(&normalized) {
-        Ok(Some(uri)) => {
-            let base = inbound_dir.unwrap_or("media/inbound").replace('\\', "/");
-            let clean_base = base.trim_end_matches('/');
-            MediaSandboxPathRewrite {
-                resolved: format!("{}/{}", clean_base, uri.id),
-                rewritten_from: Some(uri.normalized_source),
-            }
-        }
-        _ => MediaSandboxPathRewrite {
-            resolved: normalized,
-            rewritten_from: None,
-        },
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundMediaReference {

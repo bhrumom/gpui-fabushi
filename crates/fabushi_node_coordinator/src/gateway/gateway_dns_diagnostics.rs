@@ -1,4 +1,3 @@
-pub const DNS_PROBE_TIMEOUT_MS: u64 = 2_000;
 pub const DNS_PROBE_MIN_INTERVAL_MS: u64 = 60_000;
 pub const GENERAL_CONTROL_HOSTNAME: &str = "api2.cursor.sh";
 

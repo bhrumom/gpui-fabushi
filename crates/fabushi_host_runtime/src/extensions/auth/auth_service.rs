@@ -59,15 +59,6 @@ impl FabushiCoreCredential {
         &self.issuer
     }
 
-    pub fn authorize_origin(&self, target: &str) -> Result<(), FabushiCoreCredentialError> {
-        let validated = super::credential_renewer::configured_product_backend_url(Some(target), None)
-            .map_err(|_| FabushiCoreCredentialError::unavailable())?;
-        let target = url::Url::parse(&validated).map_err(|_| FabushiCoreCredentialError::unavailable())?;
-        if target.origin().ascii_serialization() != self.issuer {
-            return Err(FabushiCoreCredentialError::unavailable());
-        }
-        Ok(())
-    }
 }
 
 pub trait FabushiCoreCredentialProvider: Send + Sync {
@@ -192,11 +183,6 @@ impl HostAuthEnvironment {
         }
     }
 
-    pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
-        Self {
-            values: pairs.into_iter().collect(),
-        }
-    }
 
     pub fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(String::as_str)

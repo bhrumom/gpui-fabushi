@@ -216,10 +216,6 @@ impl FabushiFeedService {
         }
     }
 
-    pub fn with_driver(self, driver: Arc<dyn FeedGenerationDriver>) -> Self {
-        *self.driver.write() = Some(driver);
-        self
-    }
 
     pub fn set_driver(&self, driver: Arc<dyn FeedGenerationDriver>) {
         *self.driver.write() = Some(driver);

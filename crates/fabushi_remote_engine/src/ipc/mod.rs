@@ -688,9 +688,6 @@ impl LocalIpcClient {
         Self { endpoint }
     }
 
-    pub fn default_endpoint() -> Self {
-        Self::new(default_ipc_endpoint())
-    }
 
     pub fn endpoint(&self) -> &Path {
         &self.endpoint

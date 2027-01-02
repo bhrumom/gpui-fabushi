@@ -4,81 +4,10 @@ use super::channels_core::*;
 use super::limits::{ContractError, INPUT_LIMITS, non_null_option};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
-pub fn channel_page_tasks(tasks: &[ChannelTask], messages: &[ChannelMessage]) -> Vec<ChannelTask> {
-    let open_runs: HashSet<&str> = tasks
-        .iter()
-        .filter(|t| !finished_channel_task(t))
-        .map(|t| t.root_task_id.as_str())
-        .collect();
-    let msg_task_ids: HashSet<&str> = messages
-        .iter()
-        .filter_map(|m| m.task_id.as_deref())
-        .collect();
-    let msg_ids: HashSet<&str> = messages.iter().map(|m| m.id.as_str()).collect();
-    tasks
-        .iter()
-        .filter(|t| {
-            open_runs.contains(t.root_task_id.as_str())
-                || msg_task_ids.contains(t.id.as_str())
-                || msg_ids.contains(t.request_message_id.as_str())
-        })
-        .cloned()
-        .collect()
-}
 
-pub fn merge_channel_tasks(
-    newer: &[ChannelTask],
-    older: &[ChannelTask],
-    messages: &[ChannelMessage],
-) -> Vec<ChannelTask> {
-    let newer_ids: HashSet<&str> = newer.iter().map(|t| t.id.as_str()).collect();
-    let msg_task_ids: HashSet<&str> = messages
-        .iter()
-        .filter_map(|m| m.task_id.as_deref())
-        .collect();
-    let msg_ids: HashSet<&str> = messages.iter().map(|m| m.id.as_str()).collect();
-    let mut kept: Vec<ChannelTask> = older
-        .iter()
-        .filter(|t| {
-            !newer_ids.contains(t.id.as_str())
-                && finished_channel_task(t)
-                && (msg_task_ids.contains(t.id.as_str())
-                    || msg_ids.contains(t.request_message_id.as_str()))
-        })
-        .cloned()
-        .collect();
-    kept.extend_from_slice(newer);
-    kept
-}
 
-pub fn closed_channel_task_sequences(
-    newer: &[ChannelTask],
-    older: &[ChannelTask],
-    messages: &[ChannelMessage],
-) -> Vec<u64> {
-    let newer_ids: HashSet<&str> = newer.iter().map(|t| t.id.as_str()).collect();
-    let closed: Vec<&ChannelTask> = older
-        .iter()
-        .filter(|t| !newer_ids.contains(t.id.as_str()) && !finished_channel_task(t))
-        .collect();
-    if closed.is_empty() {
-        return Vec::new();
-    }
-    let mut seqs: Vec<u64> = messages
-        .iter()
-        .filter(|m| {
-            closed.iter().any(|t| {
-                m.task_id.as_deref() == Some(t.id.as_str()) || m.id == t.request_message_id
-            })
-        })
-        .map(|m| m.sequence)
-        .collect();
-    seqs.sort_unstable_by(|a, b| b.cmp(a));
-    seqs.dedup();
-    seqs
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -227,30 +156,6 @@ impl<'de> Deserialize<'de> for ChannelRoutingDecision {
     }
 }
 
-/// Builds `(agent_id -> mK, mK -> agent_id)` deduplicating repeated `member_ids` and skipping any `mK` that collides with a literal `agent_id`.
-pub fn build_member_alias_map(
-    member_ids: &[String],
-) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-    let literal_set: HashSet<&str> = member_ids.iter().map(String::as_str).collect();
-    let mut agent_to_alias = BTreeMap::new();
-    let mut alias_to_agent = BTreeMap::new();
-    let mut k = 1usize;
-    for member_id in member_ids {
-        if agent_to_alias.contains_key(member_id.as_str()) {
-            continue;
-        }
-        loop {
-            let candidate = format!("m{k}");
-            k += 1;
-            if !literal_set.contains(candidate.as_str()) {
-                agent_to_alias.insert(member_id.clone(), candidate.clone());
-                alias_to_agent.insert(candidate, member_id.clone());
-                break;
-            }
-        }
-    }
-    (agent_to_alias, alias_to_agent)
-}
 
 impl ChannelRoutingDecision {
     pub fn decode_strict(
@@ -339,19 +244,6 @@ impl ChannelRoutingDecision {
         ))
     }
 
-    /// Parses raw Lead-Router JSON text, falling back to `AskLead { agent_id: lead_agent_id }` on error.
-    pub fn decode_or_lead_fallback(
-        raw_json: &str,
-        alias_to_agent: Option<&BTreeMap<String, String>>,
-        lead_agent_id: &str,
-    ) -> Self {
-        serde_json::from_str::<serde_json::Value>(raw_json)
-            .ok()
-            .and_then(|v| Self::decode_strict(&v, alias_to_agent).ok())
-            .unwrap_or_else(|| Self::AskLead {
-                agent_id: lead_agent_id.to_string(),
-            })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

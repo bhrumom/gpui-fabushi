@@ -74,17 +74,6 @@ impl ChatBackdropScene {
         }
     }
 
-    pub fn parse_canonical(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "pond" => Some(Self::Pond),
-            "jellyfish" => Some(Self::Jellyfish),
-            "sunset" => Some(Self::Sunset),
-            "snowfall" => Some(Self::Snowfall),
-            "fireflies" => Some(Self::Fireflies),
-            "coast" => Some(Self::Coast),
-            _ => None,
-        }
-    }
 
     /// Parses canonical scene names and CLI aliases, returning `(canonical_enum, requested_alias)`.
     pub fn parse_with_alias(raw: &str) -> Option<(Self, &'static str)> {

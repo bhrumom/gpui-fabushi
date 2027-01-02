@@ -934,9 +934,6 @@ pub struct TabPromptState {
 }
 
 impl TabPromptState {
-    pub fn has_blocking_modal(&self) -> bool {
-        self.dialog.open().is_some() || self.auth.active().is_some()
-    }
 
     pub fn on_snapshot_document(&mut self, snap_doc: u64) {
         if snap_doc > 0 && snap_doc != self.document {

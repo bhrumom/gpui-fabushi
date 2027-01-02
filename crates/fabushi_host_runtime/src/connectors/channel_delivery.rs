@@ -120,13 +120,6 @@ impl ChannelAclGate {
         }
     }
 
-    pub fn is_authorized(&self, sender_id: &str) -> bool {
-        self.resolve_candidates(&[ChannelAllowlistCandidate {
-            value: Some(sender_id.to_string()),
-            source: ChannelAllowlistMatchSource::Id,
-        }])
-        .allowed
-    }
 
     pub fn resolve_candidates(
         &self,
@@ -203,42 +196,6 @@ fn normalize_channel_acl_value(value: &str) -> String {
     value.trim().to_ascii_lowercase()
 }
 
-/// Verifies a webhook's standard HMAC-SHA256 signature. Invalid encoding and
-/// mismatched lengths fail closed, and the final comparison is constant-time.
-pub fn verify_webhook_hmac_sha256(
-    payload: &[u8],
-    secret: &str,
-    expected_hex: &str,
-) -> bool {
-    let Some(expected) = decode_sha256_hex(expected_hex) else {
-        return false;
-    };
-
-    const BLOCK_SIZE: usize = 64;
-    let mut key = secret.as_bytes().to_vec();
-    if key.len() > BLOCK_SIZE {
-        key = Sha256::digest(&key).to_vec();
-    }
-    key.resize(BLOCK_SIZE, 0);
-
-    let mut inner_pad = [0x36_u8; BLOCK_SIZE];
-    let mut outer_pad = [0x5c_u8; BLOCK_SIZE];
-    for (index, byte) in key.iter().enumerate() {
-        inner_pad[index] ^= byte;
-        outer_pad[index] ^= byte;
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(inner_pad);
-    inner.update(payload);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(outer_pad);
-    outer.update(inner_digest);
-    let actual = outer.finalize();
-    actual.as_slice().ct_eq(&expected).into()
-}
 
 fn decode_sha256_hex(value: &str) -> Option<[u8; 32]> {
     let bytes = value.as_bytes();
@@ -272,32 +229,6 @@ impl InboundChannelDeduplicator {
         Self::default()
     }
 
-    /// Returns `Ok(true)` for a newly admitted message, `Ok(false)` for an
-    /// idempotent duplicate, and rejects a new message behind the channel's
-    /// durable cursor.
-    pub fn process_message(
-        &mut self,
-        channel_id: &str,
-        message_id: &str,
-        cursor: u64,
-    ) -> Result<bool, &'static str> {
-        let channel = normalize_channel_acl_value(channel_id);
-        let message = message_id.trim().to_string();
-        if channel.is_empty() || message.is_empty() {
-            return Err("inbound channel message identity is empty");
-        }
-        let key = (channel.clone(), message);
-        if self.seen_messages.contains(&key) {
-            return Ok(false);
-        }
-        let current_cursor = self.last_cursor.entry(channel).or_insert(0);
-        if cursor <= *current_cursor {
-            return Err("inbound cursor is stale or out of order");
-        }
-        *current_cursor = cursor;
-        self.seen_messages.insert(key);
-        Ok(true)
-    }
 }
 
 const MAX_INBOUND_DEBOUNCE_DELAY: Duration = Duration::from_secs(60);

@@ -70,25 +70,6 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-pub fn is_relative_assistant_media_reference(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    !(lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("data:image/")
-        || lower.starts_with("data:audio/")
-        || lower.starts_with("data:video/")
-        || lower.starts_with("file:")
-        || lower.starts_with('~')
-        || lower.starts_with('/')
-        || (lower.len() >= 3
-            && lower.chars().next().unwrap().is_ascii_alphabetic()
-            && lower.chars().nth(1) == Some(':')
-            && (lower.chars().nth(2) == Some('/') || lower.chars().nth(2) == Some('\\'))))
-}
 
 pub fn normalize_media_source(src: &str) -> String {
     let trimmed = src.trim();

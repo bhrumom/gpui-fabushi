@@ -24,26 +24,16 @@ pub use super::tags::{
     limited_quote_text, reference_name, serialize_chat_tag_reference,
 };
 
-pub const CHANNEL_CHATS_CAPABILITY: &str = "channel-chats-v1";
-pub const CHANNEL_DELETE_CAPABILITY: &str = "channel-delete-v1";
-pub const CHANNEL_TASK_CANCEL_CAPABILITY: &str = "channel-task-cancel-v1";
-pub const SIGNED_OUT_CHANNEL_MEMBER_ID: &str = "local";
 pub const CHANNEL_PARALLEL_LIMIT: usize = 2;
 pub const CHANNEL_ASSIGNMENT_LIMIT: u64 = 8;
 pub const CHANNEL_ASSIGNMENT_LIMIT_ERROR: &str =
     "The automatic assignment limit was reached. Continue or reassign this task.";
-pub const CHANNEL_PREVIEW_LIMIT: usize = 160;
 pub const CHANNEL_FOLDER_LIMIT: usize = 8;
 pub const CHANNEL_REPLY_ID_PREFIX: &str = "channel-reply-";
 pub const CHANNEL_REPLY_LIMIT: usize = 2;
 pub const CHANNEL_REPLY_CHARACTERS: usize = 2_000;
-pub const CHANNEL_HANDOFF_AUTHOR_PREFIX: &str = "agent:";
-pub const CHANNEL_ROUTINE_AUTHOR_PREFIX: &str = "routine:";
-pub const TASK_EXPECTED_RESULT: &str = "Complete the requested work and report the result.";
 pub const ROUTING_RECENT_MESSAGES: usize = 5;
 pub const ROUTING_TEXT_CHARACTERS: usize = 600;
-pub const ROUTING_REQUEST_BYTES: usize = 20_000;
-pub const ROUTING_PROMPT_CHARACTERS: usize = 120_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -236,13 +226,6 @@ impl<'de> Deserialize<'de> for ChannelBrowser {
     }
 }
 
-pub fn channel_allows_browser(browser: Option<&ChannelBrowser>, agent_id: &str) -> bool {
-    match browser.unwrap_or(&ChannelBrowser::Members) {
-        ChannelBrowser::Members => true,
-        ChannelBrowser::None => false,
-        ChannelBrowser::Member { agent_id: allowed } => allowed == agent_id,
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -392,76 +375,6 @@ impl Channel {
             })
     }
 
-    /// Lenient read-side decoder (`ipc-chat-channels.ts:decodeChannel` / `normalizeSavedChannel`, `L222-L248`).
-    pub fn decode_normalized(raw: &serde_json::Value) -> Result<Self, ContractError> {
-        let serde_json::Value::Object(mut map) = raw.clone() else {
-            return Err(ContractError::InvalidValue(
-                "Invalid channel response.".to_string(),
-            ));
-        };
-        if let Some(purpose_val) = map.remove("purpose") {
-            let purpose_str = purpose_val.as_str().unwrap_or("").to_string();
-            map.entry("title".to_string())
-                .or_insert_with(|| serde_json::Value::String(String::new()));
-            map.entry("instructions".to_string())
-                .or_insert_with(|| serde_json::Value::String(purpose_str));
-        }
-        let valid_member_ids: Vec<String> = map
-            .get("members")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| m.get("agentId")?.as_str())
-                    .filter(|id| is_identifier(id))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(serde_json::Value::String(lead)) = map.get("leadAgentId")
-            && is_identifier(lead)
-            && !valid_member_ids.iter().any(|id| id == lead)
-        {
-            let replacement = valid_member_ids
-                .first()
-                .cloned()
-                .map_or(serde_json::Value::Null, serde_json::Value::String);
-            map.insert("leadAgentId".to_string(), replacement);
-        }
-        if let Some(browser_val) = map.get("browser") {
-            let valid_browser = serde_json::from_value::<ChannelBrowser>(browser_val.clone())
-                .ok()
-                .is_some_and(|b| match b {
-                    ChannelBrowser::Members | ChannelBrowser::None => {
-                        browser_val.as_object().is_some_and(|o| o.len() == 1)
-                    }
-                    ChannelBrowser::Member { agent_id } => {
-                        browser_val.as_object().is_some_and(|o| o.len() == 2)
-                            && valid_member_ids.contains(&agent_id)
-                    }
-                });
-            if !valid_browser {
-                map.insert("browser".to_string(), serde_json::json!({ "kind": "none" }));
-            }
-        }
-        if let Some(icon_val) = map.get("icon")
-            && !icon_val.is_null()
-        {
-            let icon_ok = serde_json::from_value::<ChannelIcon>(icon_val.clone())
-                .ok()
-                .is_some_and(|ic| ic.is_valid());
-            if !icon_ok {
-                map.remove("icon");
-            }
-        }
-        let channel: Self = serde_json::from_value(serde_json::Value::Object(map))
-            .map_err(|e| ContractError::Json(e.to_string()))?;
-        if !channel.is_valid_stored() {
-            return Err(ContractError::InvalidValue(
-                "Invalid channel response.".to_string(),
-            ));
-        }
-        Ok(channel)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -530,33 +443,6 @@ pub fn is_task_settled(task: &ChannelTask, state: ChannelTaskState) -> bool {
         || (state == ChannelTaskState::Failed && is_reply_task(task))
 }
 
-pub fn released_parent_task(
-    tasks: &[ChannelTask],
-    task: &ChannelTask,
-    next_state: ChannelTaskState,
-) -> Option<ChannelTask> {
-    let parent_id = task.parent_task_id.as_deref()?;
-    let parent = tasks.iter().find(|t| t.id == parent_id)?;
-    if parent.state != ChannelTaskState::Waiting {
-        return None;
-    }
-    let all_settled = tasks
-        .iter()
-        .filter(|t| parent.dependencies.contains(&t.id))
-        .all(|item| {
-            if item.id == task.id {
-                is_task_settled(task, next_state)
-            } else {
-                is_task_settled(item, item.state)
-            }
-        });
-    all_settled.then(|| {
-        let mut resumed = parent.clone();
-        resumed.state = ChannelTaskState::Queued;
-        resumed.revision += 1;
-        resumed
-    })
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -605,9 +491,6 @@ impl ChannelAssignment {
         ACTIVE_ASSIGNMENT_STATES.contains(&self.state)
     }
 
-    pub fn result_message_id(&self) -> String {
-        channel_result_id(self)
-    }
 }
 
 pub fn channel_result_id(assignment: &ChannelAssignment) -> String {
@@ -617,23 +500,7 @@ pub fn channel_result_id(assignment: &ChannelAssignment) -> String {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelContext {
-    pub thread_id: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub session_id: Option<String>,
-    pub through_sequence: u64,
-    pub summary_version: u64,
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelHistorySummary {
-    pub version: u64,
-    pub through_sequence: u64,
-    pub text: String,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -708,28 +575,6 @@ pub struct ChannelThread {
     pub thread_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelSummary {
-    #[serde(flatten)]
-    pub channel: Channel,
-    pub unread_count: u64,
-    pub active_tasks: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "non_null_option"
-    )]
-    pub open_tasks: Option<u64>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub last_message: Option<ChannelPreview>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "non_null_option"
-    )]
-    pub threads: Option<Vec<ChannelThread>>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "kebab-case")]
@@ -752,34 +597,6 @@ pub enum ChannelTaskWait {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelPage {
-    pub channel: Channel,
-    pub messages: Vec<ChannelMessage>,
-    pub tasks: Vec<ChannelTask>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub older_cursor: Option<u64>,
-    pub through_sequence: u64,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "non_null_option"
-    )]
-    pub older_count: Option<u64>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "non_null_option"
-    )]
-    pub oldest_at: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "non_null_option"
-    )]
-    pub waits: Option<Vec<ChannelTaskWait>>,
-}
 
 pub(crate) fn finished_channel_task(task: &ChannelTask) -> bool {
     matches!(

@@ -92,8 +92,3 @@ pub fn resolve_entity_overlaps(entities: &[TextEntitySpan]) -> Vec<TextEntitySpa
     result
 }
 
-/// Checks if an entity list contains a specific entity type.
-/// Citing `Fabushi/SourceFiles/tests/test_text.cpp:L38-L47`
-pub fn has_entity_type(entities: &[TextEntitySpan], entity_type: TextEntityType) -> bool {
-    entities.iter().any(|e| e.entity_type == entity_type)
-}

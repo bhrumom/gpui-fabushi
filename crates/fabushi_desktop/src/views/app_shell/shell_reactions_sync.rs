@@ -36,25 +36,6 @@ impl AppShell {
         next
     }
 
-    /// Reconciles an authoritative HTTP reaction response with local PTS watermarks and updates the stage view.
-    pub fn apply_http_reaction_response(
-        &mut self,
-        cid: u64,
-        mid: u64,
-        server_mid: u64,
-        pts: u64,
-        mapped: Vec<ReactionItem>,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_http_reaction_response_with_authority(
-            cid,
-            mid,
-            server_mid,
-            pts,
-            Some(mapped),
-            cx,
-        );
-    }
 
     /// Reconciles an HTTP reaction response with local PTS watermarks.
     ///

@@ -995,35 +995,8 @@ pub struct MessageRecord {
     pub effect_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PtsSequenceRecord {
-    pub chat_id: ChatId,
-    pub pts: u64,
-    pub account_generation: u64,
-    pub updated_at_ms: i64,
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PtsUpdateRecord {
-    pub sequence_id: i64,
-    pub chat_id: ChatId,
-    pub pts: u64,
-    pub pts_count: u32,
-    pub date_ms: i64,
-    pub event_type: String,
-    pub payload_json: String,
-    pub account_generation: u64,
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MessageDedupRecord {
-    pub sender_id: UserId,
-    pub client_nonce: u64,
-    pub message_id: MsgId,
-    pub chat_id: ChatId,
-    pub pts: u64,
-    pub created_at_ms: i64,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadStateRecord {
@@ -1051,16 +1024,6 @@ pub struct OrderRecord {
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RedeemCodeRecord {
-    pub code: String,
-    pub days: u32,
-    pub plan_type: String,
-    pub used: bool,
-    pub used_by_user_id: Option<UserId>,
-    pub used_at_ms: Option<i64>,
-    pub created_at_ms: i64,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserMembershipRecord {

@@ -43,29 +43,3 @@ pub enum PaymentProviderError {
     InvalidResponse(String),
 }
 
-pub trait PaymentProvider: Send + Sync {
-    fn id(&self) -> &'static str;
-
-    fn create_checkout(
-        &self,
-        invoice: &Invoice,
-        order: &PaymentOrder,
-        buyer_id: &ActorId,
-        customer: Option<&CustomerInfo>,
-    ) -> Result<CheckoutSession, PaymentProviderError>;
-
-    fn capture(
-        &self,
-        session: &CheckoutSession,
-        order: &PaymentOrder,
-    ) -> Result<CaptureResult, PaymentProviderError>;
-
-    fn refund(
-        &self,
-        order: &PaymentOrder,
-        amount: Money,
-        reason: Option<&str>,
-    ) -> Result<RefundResult, PaymentProviderError>;
-
-    fn query(&self, order: &PaymentOrder) -> Result<CaptureResult, PaymentProviderError>;
-}

@@ -69,17 +69,6 @@ impl LocalExecSupervisor {
         self.generation
     }
 
-    pub fn crash_and_restart(&mut self) -> u64 {
-        self.running = false;
-        self.restart_count = self.restart_count.saturating_add(1);
-        if self.restart_count > LOCAL_EXEC_DAEMON_RESPAWN_LIMIT {
-            self.state = LocalExecDaemonState::Failed {
-                reason: "respawn limit reached".to_string(),
-            };
-            return self.generation;
-        }
-        self.start()
-    }
 
     pub fn stop(&mut self) {
         self.running = false;
@@ -426,9 +415,6 @@ impl<C: LocalExecControl> LocalExecDaemonRuntime<C> {
         &mut self.control
     }
 
-    pub fn into_control(self) -> C {
-        self.control
-    }
 
     pub fn start(&mut self) {
         if self.disposed || self.started {
@@ -482,27 +468,6 @@ impl<C: LocalExecControl> LocalExecDaemonRuntime<C> {
         self.establish_daemon();
     }
 
-    pub fn observe_spawned_exit(&mut self, identity: &LocalExecProcessIdentity) {
-        if self.disposed {
-            return;
-        }
-        let Some(active) = identity_from_active(self.supervisor.state()) else {
-            return;
-        };
-        if !same_local_exec_process_identity(&active, identity) {
-            return;
-        }
-        if self.consecutive_respawns >= LOCAL_EXEC_DAEMON_RESPAWN_LIMIT {
-            self.supervisor.mark_failed("respawn limit reached");
-            return;
-        }
-        self.supervisor.stop();
-        if !self.paused && !self.refused_for_client_pause {
-            self.consecutive_respawns = self.consecutive_respawns.saturating_add(1);
-            self.supervisor.start();
-            self.establish_daemon();
-        }
-    }
 
     pub fn dispose(&mut self) {
         self.disposed = true;

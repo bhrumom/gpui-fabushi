@@ -212,9 +212,6 @@ impl SafeHttpClient {
         &self.config
     }
 
-    pub fn inner_client(&self) -> &Client {
-        &self.client
-    }
 
     /// Validates URL syntax and literal-IP public routability before issuing a request.
     pub(crate) fn validate_target_url(raw_url: &str) -> Result<Url, HttpPolicyError> {

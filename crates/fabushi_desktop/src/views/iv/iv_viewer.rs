@@ -101,12 +101,6 @@ impl IvViewer {
         self.error_message = Some(err);
     }
 
-    pub fn from_page(url: impl Into<String>, page: IvRichPage) -> Self {
-        let u = url.into();
-        let mut v = Self::new(u, page.title.clone());
-        v.page = page;
-        v
-    }
 
     pub fn open_page(&mut self, url: impl Into<String>, title: impl Into<String>, blocks: Vec<RichBlock>) {
         let u = url.into();

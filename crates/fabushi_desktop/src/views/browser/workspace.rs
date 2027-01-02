@@ -1865,18 +1865,6 @@ impl BrowserWorkspace {
         }
     }
 
-    pub fn set_active_takeover_reason(
-        &mut self,
-        reason: Option<bot_browser::TakeoverReason>,
-        cx: &mut Context<Self>,
-    ) {
-        let sid = self
-            .session
-            .active_tab_id
-            .clone()
-            .unwrap_or_else(|| self.active_session_id.clone());
-        self.set_tab_takeover_reason(&sid, reason, cx);
-    }
 
     /// Sets or clears the structured `TakeoverReason` for a specific browser tab/session ID,
     /// mirroring into `self.active_takeover_reason` whenever that tab is currently active.
@@ -2088,9 +2076,6 @@ impl BrowserWorkspace {
         self.cef_surface.as_ref()
     }
 
-    pub fn cef_tab_count(&self) -> usize {
-        self.tab_cef_ids.len()
-    }
 
     pub fn has_cef_tab(&self, tab_key: &str) -> bool {
         self.tab_cef_ids.contains_key(tab_key)
@@ -2407,12 +2392,6 @@ impl BrowserWorkspace {
         }
     }
 
-    pub fn update_client(&mut self, client: Arc<TelegramClient>, cx: &mut Context<Self>) {
-        self.tokio_handle = Some(client.runtime().handle().clone());
-        self.store.installed_apps = client.list_installed_automation_apps_cached();
-        self.client = Some(client);
-        cx.notify();
-    }
 
     pub fn cdp_surface(&self) -> Option<&Entity<CdpViewportSurface>> {
         self.cdp_surface.as_ref()
@@ -10631,12 +10610,6 @@ impl BrowserWorkspace {
         Some((bounds, img_sz, vp_sz))
     }
 
-    pub fn set_on_design_handoff(
-        &mut self,
-        cb: Arc<dyn Fn(DesignHandoffTarget, bot_browser::DesignModeChatHandoff) + Send + Sync>,
-    ) {
-        self.on_design_handoff = Some(cb);
-    }
 
     pub fn toggle_design_mode(&mut self, cx: &mut Context<Self>) {
         let next = !self.design_mode.enabled;

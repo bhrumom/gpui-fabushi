@@ -47,9 +47,6 @@ impl ForumTopicsState {
         list
     }
 
-    pub fn get_topic(&self, community_id: &str, topic_id: u32) -> Option<&ForumTopic> {
-        self.topics.get(&(community_id.to_string(), topic_id))
-    }
 
     pub fn create_topic(
         &mut self,

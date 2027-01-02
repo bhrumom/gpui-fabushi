@@ -56,13 +56,6 @@ impl AtIdentifier {
         }
     }
 
-    /// Returns `Some(&Handle)` if this identifier is a Handle.
-    pub fn as_handle(&self) -> Option<&Handle> {
-        match self {
-            Self::Did(_) => None,
-            Self::Handle(handle) => Some(handle),
-        }
-    }
 }
 
 impl fmt::Display for AtIdentifier {

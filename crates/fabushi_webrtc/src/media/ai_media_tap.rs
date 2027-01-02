@@ -65,15 +65,7 @@ impl DefaultAiMediaTap {
         }
     }
 
-    pub fn with_incoming_sender(mut self, tx: mpsc::Sender<Vec<i16>>) -> Self {
-        self.incoming_audio_tx = Some(tx);
-        self
-    }
 
-    pub fn with_outgoing_sender(mut self, tx: mpsc::Sender<Vec<i16>>) -> Self {
-        self.outgoing_audio_tx = Some(tx);
-        self
-    }
 
     pub fn with_consecutive_frames(mut self, count: u32) -> Self {
         self.required_consecutive_frames = count.max(1);
@@ -121,9 +113,6 @@ impl DefaultAiMediaTap {
         f32::from_bits(self.last_incoming_rms_bits.load(Ordering::Relaxed))
     }
 
-    pub fn last_outgoing_rms(&self) -> f32 {
-        f32::from_bits(self.last_outgoing_rms_bits.load(Ordering::Relaxed))
-    }
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate

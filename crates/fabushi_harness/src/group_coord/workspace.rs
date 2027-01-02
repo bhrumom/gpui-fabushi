@@ -134,9 +134,6 @@ impl InMemoryGroupWorkspaceBridge {
         }
     }
 
-    pub fn with_shared_map(workspaces: Arc<RwLock<HashMap<i64, SharedGroupWorkspace>>>) -> Self {
-        Self { workspaces }
-    }
 
     pub fn revision(&self, chat_id: i64) -> u64 {
         self.workspaces

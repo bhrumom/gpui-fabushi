@@ -454,9 +454,6 @@ impl VideoCodecEngine {
         Self { config }
     }
 
-    pub fn embedded_profiles_json() -> &'static str {
-        EMBEDDED_CODEC_PROFILES_JSON
-    }
 
     pub fn profiles(&self) -> &[CodecProfileRule] {
         &self.config.rules

@@ -561,14 +561,6 @@ impl FabushiBotFusionRuntime {
         Arc::new(cloned)
     }
 
-    pub fn with_side_question_executor(
-        &self,
-        executor: Arc<dyn SideQuestionExecutor>,
-    ) -> Arc<Self> {
-        let mut cloned = self.clone();
-        cloned.side_question_executor = Some(executor);
-        Arc::new(cloned)
-    }
 
     fn persist(&self) -> Result<(), String> {
         use std::io::Write as _;

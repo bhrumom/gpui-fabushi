@@ -12,10 +12,6 @@ use serde::{Deserialize, Serialize};
 
 /// Upstream constants from `history_item.cpp:L97-L100`
 pub const K_NOTIFICATION_TEXT_LIMIT: usize = 255;
-pub const K_PINNED_MESSAGE_TEXT_LIMIT: usize = 16;
-pub const K_MIN_LOGIN_CODE: usize = 5;
-pub const K_TON_CONNECT_REQUEST_MAX_DELAY_MS: i64 = 24 * 3600 * 1000; // 24 hours
-pub const DEFAULT_EDIT_TIME_LIMIT_SECS: i64 = 48 * 3600; // 48 hours
 pub const DEFAULT_REVOKE_TIME_LIMIT_SECS: i64 = 48 * 3600; // 48 hours
 
 /// Message Flags bitmask matching upstream `history_item_helpers.cpp:L949-L991`
@@ -34,22 +30,12 @@ impl MessageFlags {
     pub const HAS_FROM_ID: u64 = 1 << 8;
     pub const HAS_REPLY_INFO: u64 = 1 << 9;
     pub const HAS_REPLY_MARKUP: u64 = 1 << 10;
-    pub const SHORTCUT_MESSAGE: u64 = 1 << 11;
-    pub const IS_OR_WAS_SCHEDULED: u64 = 1 << 12;
     pub const HAS_VIEWS: u64 = 1 << 13;
     pub const NO_FORWARDS: u64 = 1 << 14;
     pub const INVERT_MEDIA: u64 = 1 << 15;
-    pub const ESTIMATED_DATE: u64 = 1 << 16;
-    pub const TON_PAID_SUGGESTED: u64 = 1 << 17;
-    pub const STARS_PAID_SUGGESTED: u64 = 1 << 18;
-    pub const CAN_BE_SUMMARIZED: u64 = 1 << 19;
-    pub const GUEST_CHAT_VIA_FROM: u64 = 1 << 20;
     pub const HISTORY_ENTRY: u64 = 1 << 21;
-    pub const BEING_SENT: u64 = 1 << 22;
-    pub const SENDING_FAILED: u64 = 1 << 23;
     pub const LOCAL: u64 = 1 << 24;
     pub const EPHEMERAL: u64 = 1 << 25;
-    pub const FAKE_HISTORY_ITEM: u64 = 1 << 26;
 
     pub fn new(bits: u64) -> Self {
         Self(bits)
@@ -194,9 +180,6 @@ impl HistoryItem {
         self.flags.contains(MessageFlags::INVERT_MEDIA)
     }
 
-    pub fn has_views(&self) -> bool {
-        self.flags.contains(MessageFlags::HAS_VIEWS)
-    }
 
     pub fn hide_edited_badge(&self) -> bool {
         self.flags.contains(MessageFlags::HIDE_EDITED)
@@ -294,10 +277,6 @@ impl HistoryItem {
         }
     }
 
-    /// Upstream TTL expiration check
-    pub fn is_ttl_expired(&self, now: i64) -> bool {
-        self.ttl_destroy_at > 0 && now >= self.ttl_destroy_at
-    }
 }
 
 /// Upstream `history_item_edition.h:L26-L56`

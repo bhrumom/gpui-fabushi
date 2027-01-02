@@ -113,9 +113,6 @@ impl DialogsList {
         &self.rows
     }
 
-    pub fn rows_mut(&mut self) -> &mut [DialogRowItem] {
-        &mut self.rows
-    }
 
     pub fn height(&self) -> i32 {
         self.rows

@@ -72,9 +72,6 @@ impl Invoice {
         })
     }
 
-    pub fn total_minor(&self) -> i64 {
-        self.checked_total_minor().unwrap_or(i64::MAX)
-    }
 
     pub fn is_valid(&self) -> bool {
         !self.id.trim().is_empty()
@@ -138,13 +135,6 @@ pub struct PaymentOrder {
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WalletBalance {
-    pub asset: String,
-    pub available_minor: i64,
-    pub pending_minor: i64,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

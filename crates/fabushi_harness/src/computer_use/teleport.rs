@@ -311,16 +311,6 @@ impl TeleportCoordinator {
         self.pending.read().entries.get(manifest_id.trim()).cloned()
     }
 
-    /// Lists all pending unconsumed manifests (newest first) for Desktop consent UI inspection.
-    pub fn list_pending_manifests(&self) -> Vec<TeleportManifestDto> {
-        let guard = self.pending.read();
-        guard
-            .order
-            .iter()
-            .rev()
-            .filter_map(|id| guard.entries.get(id).cloned())
-            .collect()
-    }
 
     /// Host-trusted consent minting step invoked ONLY by Desktop UI / Host confirmation handlers.
     ///

@@ -72,15 +72,6 @@ impl SandAgentSessionStore {
         Ok(surface_automations(&self.automation_store_for(agent_id)?))
     }
 
-    pub fn join_agent_project(&self, agent_id: &str, slug: &str) -> Result<bool, String> {
-        self.production.with_agent_admitted_filesystem_mutation(agent_id, || {
-            self.production
-                .memory_service()
-                .project_membership_for_agent(agent_id)
-                .join(slug)
-                .map_err(|error| error.to_string())
-        })
-    }
 
     pub fn create_agent_project(
         &self,
@@ -120,15 +111,6 @@ impl SandAgentSessionStore {
         })
     }
 
-    pub fn leave_agent_project(&self, agent_id: &str, slug: &str) -> Result<bool, String> {
-        self.production.with_agent_admitted_filesystem_mutation(agent_id, || {
-            self.production
-                .memory_service()
-                .project_membership_for_agent(agent_id)
-                .leave(slug)
-                .map_err(|error| error.to_string())
-        })
-    }
 
     pub fn set_agent_automation_enabled(
         &self,
@@ -174,19 +156,6 @@ impl SandAgentSessionStore {
         })
     }
 
-    pub fn remove_agent_automation(
-        &self,
-        agent_id: &str,
-        automation_id: &str,
-    ) -> Result<Vec<AutomationRecord>, String> {
-        self.production.with_agent_admitted_filesystem_mutation(agent_id, || {
-            let store = self.automation_store_for(agent_id)?;
-            let _ = store
-                .remove(automation_id)
-                .map_err(|error| error.to_string())?;
-            Ok(surface_automations(&store))
-        })
-    }
 
     pub fn workflow_store_for(&self, agent_id: &str) -> Result<FileWorkflowStore, String> {
         self.production.open_workflow_store(agent_id)

@@ -502,13 +502,6 @@ impl OpenBotToasterState {
         id
     }
 
-    pub fn trigger_undo(&mut self) -> Option<String> {
-        let idx = self.toasts.iter().rposition(|t| t.undo_item.is_some())?;
-        let entry = self.toasts.remove(idx);
-        let item = entry.undo_item;
-        self.last_undone_item = item.clone();
-        item
-    }
 }
 
 /// Single-source-of-truth OpenBot `ui-toaster` layout snapshot (`UI-F19`).

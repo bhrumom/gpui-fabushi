@@ -625,16 +625,6 @@ impl ServerDatabase {
         })
     }
 
-    pub fn update_oauth_attempt_status(&self, attempt_id: &str, status: &str) -> Result<()> {
-        self.pool.with_conn(|conn| {
-            conn.execute(
-                "UPDATE account_oauth_attempts SET status = ?1 WHERE attempt_id = ?2",
-                params![status, attempt_id],
-            )
-            .map_db()?;
-            Ok(())
-        })
-    }
 
     pub fn update_oauth_attempt_status_if_pending(
         &self,
@@ -2300,14 +2290,6 @@ impl ServerDatabase {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UseRedeemCodeResult {
-    pub success: bool,
-    pub message: String,
-    pub days_added: u32,
-    pub expires_at_ms: i64,
-    pub plan_type: String,
-}
 
 /// Cross-platform conversation dialog summary matching Swift `FabushiChatSummary`
 /// and Desktop 4-pane dialog rows.

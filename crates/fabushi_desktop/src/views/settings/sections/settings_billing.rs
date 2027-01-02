@@ -540,9 +540,6 @@ impl SettingsBillingSections {
         self.billing_client = Some(client);
     }
 
-    pub fn has_billing_client(&self) -> bool {
-        self.billing_client.is_some()
-    }
 
     pub fn billing_client(&self) -> Option<&BillingClient> {
         self.billing_client.as_ref()
@@ -960,11 +957,6 @@ impl SettingsBillingSections {
         Ok(())
     }
 
-    pub fn set_custom_topup_input(&mut self, raw: impl Into<String>) {
-        self.custom_topup_mode = true;
-        self.custom_topup_input = raw.into();
-        self.validation_error = None;
-    }
 
     /// Resolves the active credit top-up amount in micro-dollars, enforcing positive validation.
     pub fn resolved_topup_micros(&self) -> Result<i64, String> {

@@ -106,15 +106,6 @@ pub fn issue_access_jwt_with_jti(
     Ok((token, jti, exp))
 }
 
-/// Issues a signed HS256 refresh JWT (`typ: "refresh+jwt"`). Returns `(token, jti, exp)`.
-pub fn issue_refresh_jwt(
-    did: &Did,
-    service_did: &Did,
-    jwt_secret: &str,
-) -> PdsResult<(String, String, i64)> {
-    let jti = uuid_v4_string()?;
-    issue_refresh_jwt_with_jti(did, service_did, jti, jwt_secret)
-}
 
 /// Issues a signed HS256 refresh JWT (`typ: "refresh+jwt"`) with an explicit `jti`.
 pub fn issue_refresh_jwt_with_jti(

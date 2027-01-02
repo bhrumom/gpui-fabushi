@@ -9,7 +9,6 @@ pub mod host_diagnostic_telemetry;
 pub mod host_event_bus_telemetry;
 pub mod gateway_command_telemetry;
 pub mod search_index_health_telemetry;
-pub mod send_trace_sampler;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostTelemetryProjection {
@@ -36,7 +35,6 @@ pub mod local_exec_telemetry;
 
 pub mod openclaw_logging_core;
 pub mod openclaw_secret_redactor;
-pub mod openclaw_diagnostic_telemetry;
 pub mod queue_telemetry_mappers;
 
 pub mod sand_error_tags;

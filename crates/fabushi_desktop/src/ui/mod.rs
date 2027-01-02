@@ -137,22 +137,7 @@ impl UiShellToolkit {
         UnreadCounterFormat::format_short(total)
     }
 
-    /// Returns WCAG AA high-contrast foreground color (black or white) for a 24-bit RGB hex surface.
-    pub fn contrast_text_for_hex(&self, bg_hex: u32) -> Rgba {
-        let r = ((bg_hex >> 16) & 0xFF) as u8;
-        let g = ((bg_hex >> 8) & 0xFF) as u8;
-        let b = (bg_hex & 0xFF) as u8;
-        ColorContrast::optimal_text_color(r, g, b)
-    }
 
-    /// Selects active light or dark desktop titlebar palette tokens.
-    pub fn window_frame_palette(&self, is_dark: bool) -> WindowPalette {
-        if is_dark {
-            WindowPalette::dark()
-        } else {
-            WindowPalette::light()
-        }
-    }
 }
 
 #[cfg(test)]

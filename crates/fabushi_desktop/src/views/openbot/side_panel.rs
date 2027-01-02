@@ -41,10 +41,6 @@ pub const SIDE_QUESTION_MAX_TURNS: usize = INPUT_LIMITS.side_question_turns;
 pub const SIDE_QUESTION_MAX_ANSWER: usize = INPUT_LIMITS.side_question_answer;
 /// OpenBot right side-panel header height in logical pixels (`38px`).
 pub const OPENBOT_SIDE_PANEL_HEADER_HEIGHT: f32 = 38.0;
-/// Centered 4-button `SidePanelLauncher` stack max width (`320px`).
-pub const OPENBOT_LAUNCHER_MAX_WIDTH: f32 = 320.0;
-/// Centered 4-button `SidePanelLauncher` button height (`36px`).
-pub const OPENBOT_LAUNCHER_BUTTON_HEIGHT: f32 = 36.0;
 
 /// Context-aware target kind for the 4th OpenBot launcher button & `Settings` pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -249,10 +245,6 @@ impl SidePanelPaneKind {
     }
 }
 
-/// Returns the canonical 4-button launcher pane order for the current peer target.
-pub fn launcher_panes_for_target(_target: SidePanelSettingsTarget) -> Vec<SidePanelPaneKind> {
-    LAUNCHER_PRIMARY_PANES.to_vec()
-}
 
 /// Strictly validates vertical split count (`<= 2`), lower split height (`>= 120px`),
 /// and split share ratio (`0.0 < split_share < 1.0`).
@@ -585,18 +577,11 @@ impl SidePanelState {
         })
     }
 
-    pub fn available_pane_ids() -> Vec<&'static str> {
-        SidePanelPaneKind::ALL.iter().map(|p| p.as_str()).collect()
-    }
 
     pub fn active_split_ids(&self) -> Vec<&'static str> {
         self.active_splits.iter().map(|p| p.as_str()).collect()
     }
 
-    /// Returns `true` when a pointer drag distance meets `DRAG_START_PX` (`4px`).
-    pub fn drag_exceeds_threshold(delta_x: f32, delta_y: f32) -> bool {
-        delta_x.hypot(delta_y) >= DRAG_START_PX
-    }
 
     /// Opens or focuses `pane` in the upper main group.
     pub fn open_pane(&mut self, pane: SidePanelPaneKind) {
@@ -646,33 +631,8 @@ impl SidePanelState {
         false
     }
 
-    /// Removes `pane` from active splits; closes the side panel if none remain.
-    pub fn close_pane(&mut self, pane: SidePanelPaneKind) -> bool {
-        let before = self.active_splits.len();
-        self.active_splits.retain(|&p| p != pane);
-        if self.active_splits.is_empty() {
-            self.open = false;
-        }
-        self.active_splits.len() != before
-    }
 
-    /// Removes `pane` from active splits while keeping `self.open == true` so an empty
-    /// panel falls back cleanly to OpenBot's 4-button `SidePanelLauncher`.
-    pub fn close_pane_keep_launcher(&mut self, pane: SidePanelPaneKind) -> bool {
-        let before = self.active_splits.len();
-        self.active_splits.retain(|&p| p != pane);
-        if self.active_splits.is_empty() {
-            self.maximized = false;
-        }
-        self.active_splits.len() != before
-    }
 
-    /// Opens the right `SidePanel` directly onto the empty 4-button `SidePanelLauncher`.
-    pub fn open_empty_launcher(&mut self) {
-        self.open = true;
-        self.active_splits.clear();
-        self.maximized = false;
-    }
 
     /// Toggles maximized mode and returns the new maximized state.
     pub fn toggle_maximize(&mut self) -> bool {
@@ -680,63 +640,6 @@ impl SidePanelState {
         self.maximized
     }
 
-    /// Resizes width within `[360, 1600]` while keeping at least `CONVERSATION_PANEL_MIN = 96px`.
-    pub fn resize_width(&mut self, requested_px: f32, viewport_width_px: Option<f32>) -> f32 {
-        let max_by_viewport = match viewport_width_px {
-            Some(vw) if vw.is_finite() && vw > 0.0 => {
-                (vw - CONVERSATION_PANEL_MIN).max(SETTINGS_PANEL_DEFAULT)
-            }
-            Some(_) => SETTINGS_PANEL_DEFAULT,
-            None => SETTINGS_PANEL_MAX,
-        };
-        let upper = SETTINGS_PANEL_MAX.min(max_by_viewport);
-        let candidate = if requested_px.is_finite() {
-            requested_px
-        } else if self.width_px.is_finite() {
-            self.width_px
-        } else {
-            SETTINGS_PANEL_DEFAULT
-        };
-        self.width_px = candidate.clamp(SETTINGS_PANEL_DEFAULT, upper);
-        self.width_px
-    }
 
-    /// Updates `lower_share`, enforcing `(0.0, 1.0)` bounds and `120px`/`160px` vertical minimums.
-    pub fn set_split_share(
-        &mut self,
-        share: f64,
-        panel_height_px: Option<f32>,
-    ) -> Result<f64, String> {
-        if !share.is_finite() {
-            return Err("Split share must be a finite number.".to_string());
-        }
-        if let Some(total_h) = panel_height_px {
-            if !total_h.is_finite() || total_h <= 0.0 {
-                return Err("Panel height must be finite and greater than zero.".to_string());
-            }
-        }
-        let lower_height_px = panel_height_px.map(|h| (h as f64 * share).floor().max(0.0) as u32);
-        validate_split_config(&self.active_splits, share, lower_height_px)?;
-        if let Some(total_h) = panel_height_px {
-            let upper_h = (total_h as f64) * (1.0 - share);
-            if upper_h < SIDE_MAIN_GROUP_MIN as f64 {
-                return Err(format!(
-                    "Upper main split height ({upper_h:.0}px) is below minimum bounds of {}px.",
-                    SIDE_MAIN_GROUP_MIN as u32
-                ));
-            }
-        }
-        self.lower_share = share;
-        Ok(self.lower_share)
-    }
 
-    /// Serializes persisted split layout (`openbot:side-split-layout`).
-    pub fn persisted_layout_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "areas": self.active_split_ids(),
-            "lower": self.lower_share,
-            "widthPx": self.width_px,
-            "maximized": self.maximized,
-        })
-    }
 }

@@ -399,13 +399,6 @@ impl HermesAppReviewAiDriver {
         }
     }
 
-    pub fn with_model_override(mut self, model: impl Into<String>) -> Self {
-        let trimmed = model.into().trim().to_string();
-        if !trimmed.is_empty() {
-            self.model_override = Some(trimmed);
-        }
-        self
-    }
 
     pub fn provider_info(&self) -> ReviewQuotaProviderInfo {
         inspect_review_provider_info(&self.router)

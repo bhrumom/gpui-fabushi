@@ -94,9 +94,6 @@ pub fn release_live_db_handle(db_path: &Path) {
     }
 }
 
-pub fn has_live_sand_agent_db_handle(db_path: &Path) -> bool {
-    live_db_handle_count(db_path) > 0
-}
 
 pub fn wal_frames_fully_folded(log: i64, checkpointed: i64) -> Option<bool> {
     if log < 0 || checkpointed < 0 {

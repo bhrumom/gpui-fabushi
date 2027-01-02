@@ -135,10 +135,6 @@ impl ActionContext {
         self
     }
 
-    pub fn with_correlation_id(mut self, correlation_id: impl Into<String>) -> Self {
-        self.correlation_id = correlation_id.into();
-        self
-    }
 
     pub fn with_approval(mut self, approved: bool) -> Self {
         self.approved = approved;

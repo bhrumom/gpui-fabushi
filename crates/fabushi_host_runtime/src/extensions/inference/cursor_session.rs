@@ -92,49 +92,6 @@ impl SandAttachedMediaUrlProvider {
         Self { auth }
     }
 
-    pub fn get_signed_url(
-        &self,
-        request: &AttachedMediaUrlRequest,
-    ) -> Result<AttachedMediaUrl, String> {
-        let backend_url =
-            get_configured_backend_url().map_err(|error| error.to_string())?;
-        let access_token = self
-            .auth
-            .get_access_token()
-            .map_err(|error| error.to_string())?;
-        let machine_id = self
-            .auth
-            .get_machine_id()
-            .map_err(|error| error.to_string())?;
-        let ghost_mode =
-            resolve_sand_ghost_mode_header(&backend_url, &access_token, &machine_id);
-        let proto = GetSignedUrlForAttachedMediaRequest {
-            key: Some(request.key.clone()),
-            mime_type: Some(request.mime_type.clone()),
-            conversation_id: request.conversation_id.clone(),
-            content_length_bytes: request.content_length_bytes,
-        };
-        let response = send_cursor_unary(
-            &backend_url,
-            &access_token,
-            &machine_id,
-            GET_SIGNED_URL_FOR_ATTACHED_MEDIA_PATH,
-            &proto.encode_to_vec(),
-            ATTACHED_MEDIA_RPC_TIMEOUT_MS,
-            ghost_mode,
-        )
-        .map_err(|error| error.to_string())?;
-        let decoded =
-            GetSignedUrlForAttachedMediaResponse::decode(response.as_slice())
-                .map_err(|error| error.to_string())?;
-        Ok(AttachedMediaUrl {
-            key: decoded.key,
-            put_url: decoded.put_url,
-            get_url: decoded.get_url,
-            expires_at_unix_ms: decoded.expires_at_unix_ms,
-            refresh_after_unix_ms: decoded.refresh_after_unix_ms,
-        })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,54 +253,3 @@ pub struct SandMockScript {
     pub tool_calls: Vec<SandMockToolCall>,
 }
 
-pub fn parse_sand_mock_script(raw: &str) -> Option<SandMockScript> {
-    let value: Value = serde_json::from_str(raw).ok()?;
-    let object = value.as_object()?;
-
-    if let Some(send_message) = object.get("sendMessage").and_then(Value::as_str) {
-        if !send_message.is_empty() {
-            let mut args = serde_json::Map::new();
-            args.insert("type".into(), Value::String("text".into()));
-            args.insert("content".into(), Value::String(send_message.to_string()));
-            return Some(SandMockScript {
-                tool_calls: vec![SandMockToolCall {
-                    tool_call_id: None,
-                    tool_name: "SendMessage".into(),
-                    args,
-                }],
-            });
-        }
-    }
-
-    let calls = object.get("toolCalls")?.as_array()?;
-    if calls.is_empty() {
-        return None;
-    }
-
-    let mut tool_calls = Vec::with_capacity(calls.len());
-    for value in calls {
-        let call = value.as_object()?;
-        let tool_name = call.get("toolName")?.as_str()?;
-        if tool_name.is_empty() {
-            return None;
-        }
-        let args = call.get("args")?.as_object()?.clone();
-        let tool_call_id = match call.get("toolCallId") {
-            None => None,
-            Some(value) => {
-                let id = value.as_str()?;
-                if id.is_empty() {
-                    return None;
-                }
-                Some(id.to_string())
-            }
-        };
-        tool_calls.push(SandMockToolCall {
-            tool_call_id,
-            tool_name: tool_name.to_string(),
-            args,
-        });
-    }
-
-    Some(SandMockScript { tool_calls })
-}

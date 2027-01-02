@@ -62,12 +62,5 @@ impl DiagnosticError {
         }
     }
 
-    pub fn with_diagnostic(mut self, diagnostic: impl AsRef<str>) -> Self {
-        self.diagnostic = Some(sanitize_error_diagnostic(diagnostic.as_ref()));
-        self
-    }
 
-    pub fn format_display(&self) -> String {
-        format_error_message_for_display(&self.message, self.diagnostic.as_deref())
-    }
 }

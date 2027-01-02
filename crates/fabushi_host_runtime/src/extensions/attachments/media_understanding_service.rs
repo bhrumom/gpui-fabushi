@@ -71,11 +71,6 @@ impl MediaUnderstandingCapability {
     }
 }
 
-pub const CAPABILITY_ORDER: &[MediaUnderstandingCapability] = &[
-    MediaUnderstandingCapability::Image,
-    MediaUnderstandingCapability::Audio,
-    MediaUnderstandingCapability::Video,
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -107,34 +102,8 @@ pub enum MediaAttachmentProcessing {
     Omitted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MediaUnderstandingModelDecision {
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub requested_backend: Option<String>,
-    pub observed_backend: Option<String>,
-    pub decision_type: String, // "provider" or "cli"
-    pub outcome: String,       // "success", "skipped", "failed"
-    pub reason: Option<String>,
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MediaUnderstandingDecision {
-    pub capability: MediaUnderstandingCapability,
-    pub outcome: MediaUnderstandingDecisionOutcome,
-    pub attachment_dispositions: HashMap<usize, MediaAttachmentDisposition>,
-    pub attachment_processing: HashMap<usize, MediaAttachmentProcessing>,
-    pub native_vision_active: bool,
-}
 
-pub fn resolve_media_understanding_string(value: Option<&str>, fallback: &str) -> String {
-    let trimmed = value.map(str::trim).unwrap_or("");
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedMediaAttachment {
@@ -148,25 +117,6 @@ pub struct NormalizedMediaAttachment {
     pub already_transcribed: bool,
 }
 
-/// Normalizes local attachment paths while rejecting Windows UNC network paths and remote file schemes.
-pub fn normalize_attachment_path(raw: Option<&str>) -> Option<String> {
-    let raw = raw?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    // Reject Windows UNC network paths (e.g. \\server\share or //server/share)
-    if raw.starts_with(r"\\") || raw.starts_with("//") {
-        return None;
-    }
-    if raw.to_ascii_lowercase().starts_with("file://") {
-        let stripped = &raw[7..];
-        if stripped.starts_with(r"\\") || stripped.starts_with("//") {
-            return None;
-        }
-        return Some(stripped.to_string());
-    }
-    Some(raw.to_string())
-}
 
 /// Classifies an attachment by authoritative kind, MIME, then filename extension.
 pub fn resolve_attachment_media_kind(attachment: &NormalizedMediaAttachment) -> &'static str {
@@ -207,13 +157,7 @@ pub fn resolve_attachment_media_kind(attachment: &NormalizedMediaAttachment) -> 
     "unknown"
 }
 
-pub fn is_audio_attachment(attachment: &NormalizedMediaAttachment) -> bool {
-    resolve_attachment_media_kind(attachment) == "audio"
-}
 
-pub fn is_image_attachment(attachment: &NormalizedMediaAttachment) -> bool {
-    resolve_attachment_media_kind(attachment) == "image"
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentOrderPreference {
@@ -251,60 +195,3 @@ pub struct AttachmentSelectionResult {
     pub dropped_attachment_indexes: Vec<usize>,
 }
 
-pub fn select_attachments(
-    capability: MediaUnderstandingCapability,
-    attachments: &[NormalizedMediaAttachment],
-    policy: &AttachmentSelectionPolicy,
-    decided_audio_indexes: Option<&[usize]>,
-) -> AttachmentSelectionResult {
-    let target_kind = capability.as_str();
-    let decided_set: std::collections::HashSet<usize> = decided_audio_indexes
-        .map(|s| s.iter().copied().collect())
-        .unwrap_or_default();
-
-    let mut matches: Vec<NormalizedMediaAttachment> = attachments
-        .iter()
-        .filter(|att| {
-            if capability == MediaUnderstandingCapability::Audio
-                && (att.already_transcribed || decided_set.contains(&att.index))
-            {
-                return false;
-            }
-            resolve_attachment_media_kind(att) == target_kind
-        })
-        .cloned()
-        .collect();
-
-    if matches.is_empty() {
-        return AttachmentSelectionResult {
-            selected: Vec::new(),
-            dropped_attachment_indexes: Vec::new(),
-        };
-    }
-
-    match policy.prefer {
-        Some(AttachmentOrderPreference::Last) => {
-            matches.reverse();
-        }
-        Some(AttachmentOrderPreference::Path) => {
-            matches.sort_by_key(|att| if att.path.is_some() { 0 } else { 1 });
-        }
-        Some(AttachmentOrderPreference::Url) => {
-            matches.sort_by_key(|att| if att.url.is_some() { 0 } else { 1 });
-        }
-        _ => {}
-    }
-
-    let limit = match policy.mode {
-        AttachmentSelectionMode::All => policy.max_attachments.max(1),
-        AttachmentSelectionMode::First => 1,
-    };
-
-    let selected: Vec<NormalizedMediaAttachment> = matches.iter().take(limit).cloned().collect();
-    let dropped: Vec<usize> = matches.iter().skip(limit).map(|att| att.index).collect();
-
-    AttachmentSelectionResult {
-        selected,
-        dropped_attachment_indexes: dropped,
-    }
-}

@@ -65,11 +65,6 @@ pub struct PersistedSendContext {
 }
 
 impl PersistedSendContext {
-    pub fn mark_accepted_echoes_on_active_transcript(&mut self, is_active: bool) {
-        for echo in &mut self.accepted_echoes {
-            echo.is_on_active_transcript = is_active;
-        }
-    }
 }
 
 impl From<Option<String>> for PersistedSendContext {
@@ -186,16 +181,6 @@ impl SendPipelineState {
         }
     }
 
-    pub fn mark_send_rejected(
-        &mut self,
-        ledger: &mut PromptAcceptanceLedger,
-        client_nonce: Option<&str>,
-        rejection_code: impl Into<String>,
-    ) {
-        if let Some(client_nonce) = client_nonce {
-            ledger.mark_rejected(HOST_ACCOUNT_SLOT, client_nonce, rejection_code);
-        }
-    }
 
     pub fn finish_send(
         &mut self,
@@ -276,9 +261,6 @@ impl SendPipelineState {
             .clone()
     }
 
-    pub fn clear_attachment_batch_id(&mut self, agent_id: &str) {
-        self.attachment_batch_ids.remove(agent_id);
-    }
 
     pub fn prepare_generated_send_message_entry(
         &mut self,

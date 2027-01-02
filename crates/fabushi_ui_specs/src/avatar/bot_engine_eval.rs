@@ -373,48 +373,6 @@ impl SubPixelFilter {
         self.previous = None;
     }
 
-    pub fn filter_eyes(
-        &mut self,
-        eyes: [ComposedEyeTransform; 2],
-        device_pixel_width: f64,
-    ) -> [ComposedEyeTransform; 2] {
-        let Some(prev) = self.previous else {
-            self.previous = Some(eyes);
-            return eyes;
-        };
-        let px_w = device_pixel_width.max(1.0);
-        let tolerance = (VIEW_BOX / px_w) * SUBPIXEL_FRACTION;
-        let same_eye = |p: &ComposedEyeTransform, c: &ComposedEyeTransform| -> bool {
-            if p.culled != c.culled
-                || (p.alpha - c.alpha).abs() > 1e-6
-                || (p.w - c.w).abs() > 1e-6
-                || (p.h - c.h).abs() > 1e-6
-                || (p.open - c.open).abs() > 1e-6
-                || (p.rest_open - c.rest_open).abs() > 1e-6
-            {
-                return false;
-            }
-            if c.culled {
-                return true;
-            }
-            let ax = c.w * 0.75;
-            let ay = c.h * 0.75;
-            let da = (c.matrix[0] - p.matrix[0]).abs();
-            let db = (c.matrix[1] - p.matrix[1]).abs();
-            let dc = (c.matrix[2] - p.matrix[2]).abs();
-            let dd = (c.matrix[3] - p.matrix[3]).abs();
-            let dtx = (c.matrix[4] - p.matrix[4]).abs();
-            let dty = (c.matrix[5] - p.matrix[5]).abs();
-            (da * ax + dc * ay + dtx).hypot(db * ax + dd * ay + dty) <= tolerance
-        };
-
-        if same_eye(&prev[0], &eyes[0]) && same_eye(&prev[1], &eyes[1]) {
-            prev
-        } else {
-            self.previous = Some(eyes);
-            eyes
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

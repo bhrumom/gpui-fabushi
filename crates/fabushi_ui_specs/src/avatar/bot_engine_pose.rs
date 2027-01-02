@@ -31,18 +31,12 @@ pub const BREATH_AMPLITUDE: f64 = 0.005;
 /// Sub-pixel jitter threshold in device pixels (`1 / 32 = 0.03125`).
 pub const SUBPIXEL_FRACTION: f64 = 1.0 / 32.0;
 
-/// Active avatar cadence (`80` FPS).
-pub const AVATAR_FPS_ACTIVE: u32 = 80;
-/// Background avatar cadence (`30` FPS).
-pub const AVATAR_FPS_BACKGROUND: u32 = 30;
 /// Mobile orbit cache FPS (`30`).
 pub const ORBIT_FPS: u32 = 30;
 /// Mobile orbit cycle duration (`3.6`s).
 pub const ORBIT_CYCLE_SEC: f64 = 3.6;
 /// Mobile orbit phase offset (`1.2`s).
 pub const ORBIT_START_SEC: f64 = 1.2;
-/// Mobile orbit prebaked frame count (`108`).
-pub const ORBIT_FRAME_TOTAL: usize = 108;
 
 /// Exact unsigned `u32` Mulberry32 PRNG matching JS `Math.imul` + `>>>` bit-for-bit (`ee`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,32 +86,8 @@ impl LookOverride {
         blink: None,
     };
 
-    pub const PLUSH_REST: Self = Self {
-        yaw: 0.0,
-        pitch: 0.0,
-        mix: 0.0,
-        spin: 0.0,
-        wander: 0.4,
-        blink: None,
-    };
 
-    pub const PLUSH_THINK: Self = Self {
-        yaw: 18.0,
-        pitch: 22.0,
-        mix: 1.0,
-        spin: 0.0,
-        wander: 0.4,
-        blink: None,
-    };
 
-    pub const PLUSH_ASLEEP: Self = Self {
-        yaw: 0.0,
-        pitch: 0.0,
-        mix: 0.0,
-        spin: 0.0,
-        wander: 0.15,
-        blink: Some(0.0),
-    };
 }
 
 impl Default for LookOverride {
@@ -529,29 +499,7 @@ pub static COMET_RIBBONS: LazyLock<[OrbitalArcSeed; 4]> = LazyLock::new(|| {
     })
 });
 
-/// Mobile orbit frame index (`bloub-orbit.ts:L59-L62`).
-#[inline]
-pub fn orbit_frame_index(clock_sec: f64, count: usize) -> usize {
-    if count == 0 || !clock_sec.is_finite() {
-        return 0;
-    }
-    let wrapped =
-        (((clock_sec + ORBIT_START_SEC) % ORBIT_CYCLE_SEC) + ORBIT_CYCLE_SEC) % ORBIT_CYCLE_SEC;
-    ((wrapped * (ORBIT_FPS as f64)).floor() as usize) % count
-}
 
-/// Standalone `1.5`s spin-in tour look (`tourLook(t)`).
-pub fn tour_look(t_sec: f64) -> LookOverride {
-    let u = ease_in_out_cubic((t_sec / TOUR_TIME_SEC).clamp(0.0, 1.0));
-    LookOverride {
-        yaw: 0.0,
-        pitch: 0.0,
-        mix: 0.0,
-        spin: 360.0 * (1.0 - u),
-        wander: 1.0,
-        blink: None,
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct StateMeta {

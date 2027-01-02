@@ -33,10 +33,6 @@ impl Callout {
         }
     }
 
-    pub fn with_severity(mut self, severity: CalloutSeverity) -> Self {
-        self.severity = severity;
-        self
-    }
 
     pub fn dismiss(&mut self) {
         self.is_dismissed = true;

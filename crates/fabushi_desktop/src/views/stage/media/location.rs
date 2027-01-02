@@ -9,9 +9,7 @@ use gpui::*;
 use gpui::prelude::FluentBuilder;
 
 pub const K_UNTIL_OFF_PERIOD: i64 = i64::MAX;
-pub const K_LIVE_ELAPSED_PART_OPACITY: f32 = 0.2;
 pub const K_MAX_LINES: usize = 3;
-pub const K_FIT_SLACK: usize = 6;
 pub const K_TOAST_DURATION_MS: u64 = 5_000;
 
 /// Upstream RemainingTimeText from `history_view_location.cpp:L48-L66`
@@ -33,17 +31,6 @@ pub fn remaining_time_text(elapsed: i64, period: i64) -> String {
     }
 }
 
-/// Upstream RemainingTimeProgress from `history_view_location.cpp:L68-L79`
-pub fn remaining_time_progress(elapsed: i64, period: i64) -> f64 {
-    if period == K_UNTIL_OFF_PERIOD {
-        1.0
-    } else if period < 1 {
-        0.0
-    } else {
-        let remaining = (period - elapsed).clamp(0, period);
-        (remaining as f64) / (period as f64)
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct RichLocationCard {

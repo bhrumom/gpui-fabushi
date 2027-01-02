@@ -264,24 +264,7 @@ impl ShadowSnapshotEngine {
         })
     }
 
-    /// Runs [`Self::capture`] on Tokio's blocking pool so async callers never stall runtime workers.
-    pub async fn capture_async(self) -> Result<SnapshotCapture, SnapshotError> {
-        tokio::task::spawn_blocking(move || self.capture())
-            .await
-            .map_err(|e| SnapshotError::IoError {
-                message: format!("Shadow snapshot blocking task failed: {e}"),
-            })?
-    }
 
-    /// Runs [`Self::capture`] on Tokio's blocking pool for an `Arc<ShadowSnapshotEngine>`.
-    pub async fn capture_in_blocking(self: &Arc<Self>) -> Result<SnapshotCapture, SnapshotError> {
-        let engine = Arc::clone(self);
-        tokio::task::spawn_blocking(move || engine.capture())
-            .await
-            .map_err(|e| SnapshotError::IoError {
-                message: format!("Shadow snapshot blocking task failed: {e}"),
-            })?
-    }
 
     fn capture_locked(&self) -> Result<String, SnapshotError> {
         // Preserve Git's index stat cache by running `git add -A` incrementally without clearing
@@ -427,21 +410,6 @@ impl ShadowSnapshotEngine {
         })
     }
 
-    pub fn restore_file_map(&self, file_trees: &BTreeMap<String, String>) -> Result<RestoreReport, SnapshotError> {
-        if !self.ensure_repo()? { return Ok(RestoreReport::empty(true, None)); }
-        let _guard = self.op_lock.lock();
-        let (mut restored_files, mut removed_files) = (Vec::new(), Vec::new());
-        for (raw_path, tree_id) in file_trees {
-            let rel = sanitize_single_relative_path(raw_path)?;
-            if self.run_shadow_git(&["cat-file", "-e", &format!("{tree_id}:{rel}")]).is_ok() {
-                self.run_shadow_git(&["checkout", tree_id, "--", &rel])?;
-                restored_files.push(rel);
-            } else if self.remove_safe_worktree_file(&rel)? {
-                removed_files.push(rel);
-            }
-        }
-        Ok(RestoreReport { noop: false, target_tree: None, restored_files, removed_files })
-    }
 
     pub fn stage_revert(
         &self,
@@ -507,9 +475,6 @@ impl ShadowSnapshotEngine {
         })
     }
 
-    pub fn commit_revert(&self, session_id: &str) -> Option<StagedRevertState> {
-        self.staged_reverts.lock().remove(session_id)
-    }
 
     pub fn take_back(
         &self,

@@ -54,20 +54,6 @@ impl SaveBarDockState {
         );
     }
 
-    pub fn fail_save(
-        &mut self,
-        err: impl Into<String>,
-        toaster: &mut crate::views::app_shell::modal_container::OpenBotToasterState,
-    ) {
-        let msg = err.into();
-        self.saving = false;
-        self.error = Some(msg.clone());
-        toaster.push_toast(
-            crate::views::app_shell::modal_container::OpenBotToastTone::Error,
-            msg,
-            None,
-        );
-    }
 
     pub const fn is_visible(&self) -> bool {
         self.dirty || self.saving || self.error.is_some()

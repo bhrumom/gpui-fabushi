@@ -44,11 +44,7 @@ pub const SAND_DISK_SAVER_REAUDIT_PROMPT: &str = concat!(
 );
 pub const REPLY_NUDGE_PROMPT: &str =
     "Your previous turn left the user without the result they're waiting on — you never called SendMessage that turn, or every SendMessage you tried failed to deliver. Either way they received nothing and are still waiting. Do not assume a send from an earlier turn covered it: an opening acknowledgement back then did not deliver this result (ack ≠ delivery). Deliver the result now by actually invoking the SendMessage tool — make a real tool/function call, not text you write. Plain assistant text is NEVER shown to the user; only a real SendMessage tool invocation reaches them, so if you don't call the tool they just keep seeing silence.";
-pub const INTRODUCTION_FAILED_TRAY_TITLE: &str = "Your agent couldn't introduce itself";
 
-pub fn introduction_failed_tray_key(agent_id: &str) -> String {
-    format!("introduction-failed:{agent_id}")
-}
 
 pub fn kickstart_prompt_for_purpose(purpose: Option<&str>) -> &'static str {
     if purpose == Some("disk-saver") {
@@ -162,49 +158,6 @@ pub fn run_created_agent_kickstart(
     Ok(true)
 }
 
-pub fn request_disk_saver_audit(
-    sessions: &ProductionSessionWorkers,
-    runtime: &dyn CreatedAgentKickstartRuntimePort,
-    agent_id: &str,
-) -> Result<bool, String> {
-    let purpose = sessions.read_agent_purpose(agent_id)?;
-    if purpose.as_deref() != Some("disk-saver") || runtime.is_disallowed_session(agent_id) {
-        return Ok(false);
-    }
-    if sessions.get_agent_introduction_pending(agent_id)? {
-        return run_created_agent_kickstart(sessions, runtime, agent_id);
-    }
-    if !runtime.is_run_ready() || !runtime.can_execute() {
-        return Ok(false);
-    }
-    if runtime.is_run_in_flight(agent_id) {
-        return Ok(true);
-    }
-
-    let first = match runtime.run_hidden(agent_id, SAND_DISK_SAVER_REAUDIT_PROMPT, "event") {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            runtime.report_disk_saver_audit_failure(agent_id, &error);
-            return Ok(true);
-        }
-    };
-    if first.quiesced_for_upgrade {
-        runtime.mark_resume_pending(agent_id, "event")?;
-    } else if !first.aborted && first.sent_message_count == 0 {
-        let retry = match runtime.run_hidden(agent_id, REPLY_NUDGE_PROMPT, "event") {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                runtime.report_disk_saver_audit_failure(agent_id, &error);
-                return Ok(true);
-            }
-        };
-        if retry.quiesced_for_upgrade {
-            runtime.mark_resume_pending(agent_id, "event")?;
-        }
-    }
-    runtime.emit_agent_update(agent_id)?;
-    Ok(true)
-}
 
 #[derive(Clone, Default)]
 pub struct AgentDeletionRuntimeDeps {
@@ -318,12 +271,6 @@ impl ProductionAgentLifecycle {
         Self::with_runtime_deps(production, AgentDeletionRuntimeDeps::default(), None)
     }
 
-    pub fn with_deletion_runtime(
-        production: Arc<ProductionSessionWorkers>,
-        deletion_runtime: AgentDeletionRuntimeDeps,
-    ) -> Self {
-        Self::with_runtime_deps(production, deletion_runtime, None)
-    }
 
     pub fn with_runtime_deps(
         production: Arc<ProductionSessionWorkers>,
@@ -795,18 +742,6 @@ impl ProductionAgentLifecycle {
     }
 }
 
-pub fn dispatch_production_agent_lifecycle_gateway_call(
-    production: &Arc<ProductionSessionWorkers>,
-    method: &str,
-    args: &Value,
-) -> Option<Result<Value, AgentLifecycleGatewayError>> {
-    dispatch_production_agent_lifecycle_gateway_call_with_runtime(
-        production,
-        &AgentDeletionRuntimeDeps::default(),
-        method,
-        args,
-    )
-}
 
 pub fn dispatch_production_agent_lifecycle_gateway_call_with_runtime(
     production: &Arc<ProductionSessionWorkers>,

@@ -7,23 +7,11 @@
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
-pub const MEMORY_HOST_EVENTS_PLUGIN_ID: &str = "memory-core";
-pub const MEMORY_HOST_EVENTS_NAMESPACE: &str = "memory-host.events";
-pub const MEMORY_HOST_EVENT_CURSORS_NAMESPACE: &str = "memory-host.event-cursors";
 
-pub const MAX_MEMORY_HOST_EVENTS: usize = 10_000;
-pub const MAX_MEMORY_HOST_EVENT_CURSORS: usize = 1_000;
-pub const MAX_MEMORY_HOST_EVENT_JSON_BYTES: usize = 8 * 1024;
 pub const MAX_MEMORY_HOST_EVENT_ITEMS: usize = 10;
 pub const MAX_MEMORY_HOST_EVENT_TEXT_BYTES: usize = 2 * 1024;
 pub const MAX_MEMORY_HOST_EVENT_PATH_BYTES: usize = 256;
-pub const WORKSPACE_HASH_BYTES: usize = 24;
 
-/// Resolves retired JSONL source path for doctor migration discovery:
-/// `<workspace_dir>/memory/.dreams/events.jsonl`
-pub fn resolve_memory_host_event_log_path(workspace_dir: impl AsRef<Path>) -> PathBuf {
-    workspace_dir.as_ref().join("memory").join(".dreams").join("events.jsonl")
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,87 +101,4 @@ fn truncate_str_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..boundary]
 }
 
-/// Normalizes and bounds a memory host event for storage.
-/// Clamps array items to 10, paths to 256 bytes, text to 2048 bytes, and sets storage_truncated = true if bounded.
-pub fn normalize_memory_host_event_for_storage(event: MemoryHostEventRecord) -> MemoryHostEventRecord {
-    match event {
-        MemoryHostEventRecord::RecallRecorded {
-            timestamp,
-            query,
-            result_count,
-            mut results,
-            mut storage_truncated,
-        } => {
-            let orig_len = results.len();
-            if orig_len > MAX_MEMORY_HOST_EVENT_ITEMS {
-                results.truncate(MAX_MEMORY_HOST_EVENT_ITEMS);
-                storage_truncated = true;
-            }
-            let bounded_query = truncate_str_bytes(&query, MAX_MEMORY_HOST_EVENT_TEXT_BYTES);
-            if bounded_query.len() < query.len() {
-                storage_truncated = true;
-            }
-            for res in &mut results {
-                let bounded_path = truncate_str_bytes(&res.path, MAX_MEMORY_HOST_EVENT_PATH_BYTES);
-                if bounded_path.len() < res.path.len() {
-                    res.path = bounded_path.to_string();
-                    storage_truncated = true;
-                }
-            }
-            MemoryHostEventRecord::RecallRecorded {
-                timestamp,
-                query: bounded_query.to_string(),
-                result_count, // Keeps exact aggregate count!
-                results,
-                storage_truncated,
-            }
-        }
-        MemoryHostEventRecord::PromotionApplied {
-            timestamp,
-            memory_path,
-            applied,
-            mut candidates,
-            mut storage_truncated,
-        } => {
-            let orig_len = candidates.len();
-            if orig_len > MAX_MEMORY_HOST_EVENT_ITEMS {
-                candidates.truncate(MAX_MEMORY_HOST_EVENT_ITEMS);
-                storage_truncated = true;
-            }
-            let bounded_mem_path = truncate_str_bytes(&memory_path, MAX_MEMORY_HOST_EVENT_PATH_BYTES);
-            if bounded_mem_path.len() < memory_path.len() {
-                storage_truncated = true;
-            }
-            for cand in &mut candidates {
-                let bounded_path = truncate_str_bytes(&cand.path, MAX_MEMORY_HOST_EVENT_PATH_BYTES);
-                if bounded_path.len() < cand.path.len() {
-                    cand.path = bounded_path.to_string();
-                    storage_truncated = true;
-                }
-            }
-            MemoryHostEventRecord::PromotionApplied {
-                timestamp,
-                memory_path: bounded_mem_path.to_string(),
-                applied,
-                candidates,
-                storage_truncated,
-            }
-        }
-        other => other,
-    }
-}
 
-/// Applies limit slice to recent events (taking the most recent up to `limit`).
-pub fn apply_memory_host_event_limit<T: Clone>(events: &[T], limit: Option<usize>) -> Vec<T> {
-    match limit {
-        None => events.to_vec(),
-        Some(0) => Vec::new(),
-        Some(n) => {
-            if events.len() <= n {
-                events.to_vec()
-            } else {
-                events[events.len() - n..].to_vec()
-            }
-        }
-    }
-}

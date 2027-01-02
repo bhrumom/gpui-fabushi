@@ -194,33 +194,6 @@ impl PageLedgerStore {
         released.ok_or_else(|| BotBrowserError::Storage("failed releasing page".to_string()))
     }
 
-    /// Explicitly records a live target as unmanaged with the given [`PageOrigin`].
-    pub fn keep_unmanaged(
-        &self,
-        space_id: u64,
-        target_id: &str,
-        opened_by: PageOrigin,
-    ) -> Result<(), BotBrowserError> {
-        assert_space_id(space_id)?;
-        assert_target_id(target_id)?;
-        self.update(space_id, |ledger| {
-            if let Some((existing_lbl, _)) = ledger
-                .pages
-                .iter()
-                .find(|(_, entry)| entry.target_id == target_id)
-            {
-                return Err(BotBrowserError::Storage(format!(
-                    "target {target_id} is already managed as page {existing_lbl}"
-                )));
-            }
-            ledger.initialized = true;
-            ledger
-                .unmanaged_targets
-                .insert(target_id.to_string(), opened_by);
-            Ok(())
-        })?;
-        Ok(())
-    }
 
     /// Marks the next reconciliation as crossing a human user-control boundary so any tabs opened
     /// by the user during takeover are protected as `PageOrigin::Unknown`.

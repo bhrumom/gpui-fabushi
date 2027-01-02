@@ -57,61 +57,6 @@ impl std::fmt::Display for CloudAgentProtoDecodeError {
     }
 }
 
-pub fn convert_generated_conversation_messages_to_no_preamble_trace(
-    conversation: &[Vec<u8>],
-) -> Result<Vec<Value>, String> {
-    let mut output = Vec::new();
-    for bytes in conversation {
-        let message = decode_message(bytes, CONVERSATION_MESSAGE_TYPE)
-            .map_err(|error| format!("decode generated ConversationMessage: {error}"))?;
-        let object = message.as_object().ok_or_else(|| {
-            "generated ConversationMessage decoder did not return an object".to_string()
-        })?;
-        let message_type = object.get("type").and_then(Value::as_i64).unwrap_or(0);
-        let role = match message_type {
-            1 => "user",
-            2 => "assistant",
-            _ => "unknown",
-        };
-
-        let mut trace = Map::new();
-        trace.insert("role".into(), Value::String(role.into()));
-        if let Some(text) = non_empty_string(object.get("text")) {
-            trace.insert("text".into(), Value::String(text.to_string()));
-        }
-        if let Some(thinking) = object
-            .get("thinking")
-            .and_then(Value::as_object)
-            .and_then(|thinking| non_empty_string(thinking.get("text")))
-        {
-            trace.insert("thinking".into(), Value::String(thinking.to_string()));
-        }
-
-        let tool_results = object
-            .get("toolResults")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if message_type == 2 && !tool_results.is_empty() {
-            let calls = tool_results
-                .iter()
-                .filter_map(Value::as_object)
-                .map(project_tool_call)
-                .collect::<Vec<_>>();
-            if !calls.is_empty() {
-                trace.insert("tool_calls".into(), Value::Array(calls));
-            }
-        }
-        output.push(Value::Object(trace));
-
-        if message_type == 2 {
-            for tool_result in tool_results.iter().filter_map(Value::as_object) {
-                output.push(Value::Object(project_tool_result(tool_result)));
-            }
-        }
-    }
-    Ok(output)
-}
 
 fn project_tool_call(tool_result: &Map<String, Value>) -> Value {
     let mut call = Map::new();

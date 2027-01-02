@@ -602,12 +602,6 @@ impl ServerDatabase {
         })
     }
 
-    pub fn get_marketplace_app(
-        &self,
-        app_id_or_slug: &str,
-    ) -> Result<Option<MarketplaceAppListingDto>> {
-        self.get_marketplace_app_for_viewer(app_id_or_slug, None)
-    }
 
     /// Fetches a marketplace app listing respecting private-owner isolation and taken-down suppression.
     pub fn get_marketplace_app_for_viewer(
@@ -642,15 +636,6 @@ impl ServerDatabase {
         })
     }
 
-    /// Publishes a brand-new real connector / MCP app into `marketplace_apps`.
-    pub fn publish_custom_marketplace_app(
-        &self,
-        publisher_user_id: UserId,
-        creator_name: &str,
-        req: &PublishMarketplaceAppRequest,
-    ) -> Result<MarketplaceAppListingDto> {
-        self.publish_custom_marketplace_app_with_moderation(publisher_user_id, creator_name, req, None)
-    }
 
     /// Publishes a connector / MCP app with explicit visibility and AI moderation metadata.
     pub fn publish_custom_marketplace_app_with_moderation(

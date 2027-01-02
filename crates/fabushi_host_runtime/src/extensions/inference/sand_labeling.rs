@@ -86,15 +86,6 @@ impl SandLabelingClient {
         }
     }
 
-    pub fn with_diagnostic_sink(
-        auth: Arc<HostAuthExtension>,
-        diagnostic_sink: LabelingDiagnosticSink,
-    ) -> Self {
-        Self {
-            auth,
-            diagnostic_sink,
-        }
-    }
 
     fn send(&self, path: &str, body: Vec<u8>) -> Result<(), String> {
         let backend_url =

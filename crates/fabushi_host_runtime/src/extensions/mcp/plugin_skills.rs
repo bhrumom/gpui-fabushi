@@ -14,8 +14,6 @@ use super::plugin_skills_cache::{
     write_plugin_skills_cache,
 };
 
-pub const EFFECTIVE_PLUGINS_RPC_TIMEOUT_MS: u64 = 15_000;
-pub const CURRENT_USER_RPC_TIMEOUT_MS: u64 = 10_000;
 pub const PLUGIN_SKILLS_REFRESH_INTERVAL_MS: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -215,44 +213,6 @@ pub fn plugin_contents_to_skill_records(
     records
 }
 
-pub fn plugin_auth_blocks_from_failures(failures: &[PluginLoadFailure]) -> Vec<PluginAuthBlock> {
-    let mut blocks = Vec::new();
-    let mut seen = HashSet::new();
-    for failure in failures {
-        let auth_failure = failure.error_kind.as_deref() == Some("user_git_access")
-            || failure
-                .error_message
-                .to_ascii_lowercase()
-                .contains("permission denied")
-            || failure
-                .error_message
-                .to_ascii_lowercase()
-                .contains("authentication");
-        if !auth_failure {
-            continue;
-        }
-        let plugin_id = failure
-            .plugin_db_id
-            .as_deref()
-            .or(failure.plugin_id.as_deref())
-            .unwrap_or_default()
-            .to_string();
-        let key = if plugin_id.is_empty() {
-            format!("name:{}", failure.plugin_name)
-        } else {
-            plugin_id.clone()
-        };
-        if !seen.insert(key) {
-            continue;
-        }
-        blocks.push(PluginAuthBlock {
-            plugin_id,
-            plugin_name: failure.plugin_name.clone(),
-            marketplace_name: failure.marketplace_name.clone(),
-        });
-    }
-    blocks
-}
 
 fn is_within(parent: &Path, child: &Path) -> bool {
     child.strip_prefix(parent).is_ok()

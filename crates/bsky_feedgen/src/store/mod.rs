@@ -392,11 +392,6 @@ impl FeedGenStore {
         Ok(())
     }
 
-    /// Deletes a like and decrements `like_count` cleanly to 0 without underflow.
-    pub fn delete_like(&self, like_uri: &str) -> FeedGenResult<()> {
-        let _ = self.delete_like_returning_subject(like_uri)?;
-        Ok(())
-    }
 
     /// Deletes a like, decrements `like_count`, and returns the affected subject post URI if found.
     pub fn delete_like_returning_subject(&self, like_uri: &str) -> FeedGenResult<Option<String>> {
@@ -445,11 +440,6 @@ impl FeedGenStore {
         Ok(())
     }
 
-    /// Deletes a repost and decrements `repost_count` cleanly without underflow.
-    pub fn delete_repost(&self, repost_uri: &str) -> FeedGenResult<()> {
-        let _ = self.delete_repost_returning_subject(repost_uri)?;
-        Ok(())
-    }
 
     /// Deletes a repost, decrements `repost_count`, and returns the affected subject post URI if found.
     pub fn delete_repost_returning_subject(

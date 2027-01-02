@@ -312,13 +312,6 @@ pub fn is_avatar_color_choice(
     }
 }
 
-pub fn is_avatar_seed(value: &str) -> bool {
-    let len = value.len();
-    (1..=128).contains(&len)
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b':' || b == b'-')
-}
 
 pub fn is_avatar_color(value: &str) -> bool {
     value.len() == 7

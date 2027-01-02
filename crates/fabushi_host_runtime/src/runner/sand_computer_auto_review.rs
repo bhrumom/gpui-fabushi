@@ -18,8 +18,6 @@ pub const SAND_COMPUTER_AUTO_REVIEW_MAX_DESCRIPTION_CHARS: usize = 500;
 pub const SAND_COMPUTER_AUTO_REVIEW_MAX_TEXT_CHARS: usize = 2_000;
 pub const SAND_COMPUTER_AUTO_REVIEW_MAX_KEY_CHARS: usize = 256;
 pub const SAND_COMPUTER_AUTO_REVIEW_MAX_PATH_POINTS: usize = 64;
-pub const SAND_COMPUTER_AUTO_REVIEW_CLASSIFIER_ERROR_REASON: &str =
-    "An error occurred while classifying this action. Please review manually.";
 pub const SAND_COMPUTER_PAGE_STATE_CHROME_UNREACHABLE: &str = "chrome-unreachable";
 pub const SAND_COMPUTER_AUTO_REVIEW_BYPASS_ACTIONS: &[&str] =
     &["screenshot", "move", "wait", "scroll"];
@@ -40,37 +38,6 @@ pub struct InstructionPermissions {
     pub block_instructions: Vec<String>,
 }
 
-pub fn compute_sand_computer_page_state_identity(stdout: &str) -> String {
-    let mut lines = match serde_json::from_str::<Value>(stdout) {
-        Ok(Value::Array(targets)) => targets
-            .iter()
-            .filter_map(|target| {
-                let target = target.as_object()?;
-                if target.get("type").and_then(Value::as_str) != Some("page") {
-                    return None;
-                }
-                let id = target.get("id").and_then(Value::as_str)?;
-                let url = target
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or_default();
-                Some(format!("{id}\t{url}"))
-            })
-            .collect::<Vec<_>>(),
-        Ok(_) => Vec::new(),
-        Err(_) => stdout
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<_>>(),
-    };
-    lines.sort();
-    let mut hash = Sha256::new();
-    hash.update(lines.join("\n").as_bytes());
-    format!("{:x}", hash.finalize())
-}
 
 pub fn is_sand_computer_auto_review_bypass_action(action: &str) -> bool {
     SAND_COMPUTER_AUTO_REVIEW_BYPASS_ACTIONS.contains(&action)
@@ -294,112 +261,6 @@ pub fn summarize_blocked_action(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_sand_computer_auto_review_preflight<F, C>(
-    mode: SandAutoReviewMode,
-    exact_action: &Value,
-    description: Option<&str>,
-    box_identity: &BoxIdentity,
-    agent_id: &str,
-    request_source: &str,
-    controller: Option<&SandAutoReviewController>,
-    instruction_permissions: Option<&InstructionPermissions>,
-    mut capture_display_state_identity: C,
-    mut classify: F,
-) -> Result<(), SandComputerAutoReviewBlockedError>
-where
-    F: FnMut(&Value, &str) -> Result<AutoReviewClassifierDecision, AutoReviewClassifierError>,
-    C: FnMut() -> Result<String, String>,
-{
-    let action = exact_action
-        .get("action")
-        .and_then(Value::as_str)
-        .ok_or_else(|| SandComputerAutoReviewBlockedError("Computer action is missing action.".into()))?;
-    if mode == SandAutoReviewMode::Off || !is_sand_computer_auto_review_mutating_action(action) {
-        return Ok(());
-    }
-    if mode == SandAutoReviewMode::Enforce
-        && requires_sand_computer_declared_description(action)
-        && normalize_sand_computer_description(description)?.is_none()
-    {
-        return Err(SandComputerAutoReviewBlockedError(
-            "Computer click, Double Click, and drag actions require a concise description field stating the intended UI target and purpose.".into(),
-        ));
-    }
-    let display_state_identity = capture_display_state_identity()
-        .map_err(SandComputerAutoReviewBlockedError)?;
-    let canonical = build_sand_computer_auto_review_canonical_target(
-        exact_action,
-        description,
-        box_identity,
-        &display_state_identity,
-    )?;
-    let risk_target = build_sand_computer_classifier_risk_target(
-        &canonical,
-        None,
-        instruction_permissions,
-        None,
-    );
-    if mode == SandAutoReviewMode::Shadow {
-        let _ = classify(&risk_target, "shadow");
-        return Ok(());
-    }
-    let decision = classify(&risk_target, "enforce")
-        .map_err(|error| SandComputerAutoReviewBlockedError(format!("{error:?}")))?;
-    let recheck_display = |capture: &mut C| -> Result<(), SandComputerAutoReviewBlockedError> {
-        let next = capture().map_err(SandComputerAutoReviewBlockedError)?;
-        if next != display_state_identity {
-            if let Some(controller) = controller {
-                controller.report_display_recheck_failed(Some(agent_id));
-            }
-            return Err(SandComputerAutoReviewBlockedError(
-                "The page changed after review; inspect the latest screenshot and retry the action."
-                    .into(),
-            ));
-        }
-        Ok(())
-    };
-    let (reason, proposed_rule) = match decision {
-        AutoReviewClassifierDecision::Allow => {
-            recheck_display(&mut capture_display_state_identity)?;
-            return Ok(());
-        }
-        AutoReviewClassifierDecision::Reject { reason } => {
-            return Err(SandComputerAutoReviewBlockedError(reason));
-        }
-        AutoReviewClassifierDecision::Block {
-            reason,
-            proposed_rule,
-        } => (reason, proposed_rule),
-    };
-    let Some(controller) = controller else {
-        return Err(SandComputerAutoReviewBlockedError(reason));
-    };
-    let fingerprint = fingerprint_sand_computer_auto_review_target(&canonical);
-    let blocked = summarize_blocked_action(&canonical, &fingerprint, &reason);
-    let request = SandAutoReviewRequest {
-        agent_id: Some(agent_id.to_string()),
-        surface: SandAutoReviewSurface::Computer,
-        fingerprint,
-        reason: reason.clone(),
-        summary: blocked["summary"].as_str().unwrap_or("Computer action").to_string(),
-        command: None,
-        proposed_rule,
-        expiry_policy: Some(sand_auto_review_approval_expiry_policy(request_source)),
-    };
-    let decision = match controller.request_approval(request) {
-        SandAutoReviewRequestOutcome::Immediate(decision) => decision,
-        SandAutoReviewRequestOutcome::Pending(pending) => pending
-            .wait()
-            .map_err(|error| SandComputerAutoReviewBlockedError(error.to_string()))?,
-    };
-    match decision {
-        SandAutoReviewDecision::Denied { reason } => Err(SandComputerAutoReviewBlockedError(reason)),
-        SandAutoReviewDecision::Approved => {
-            recheck_display(&mut capture_display_state_identity)
-        }
-    }
-}
 
 fn reject(field: &str, max: usize) -> SandComputerAutoReviewBlockedError {
     SandComputerAutoReviewBlockedError(format!(

@@ -98,25 +98,7 @@ pub struct DisableAccountInvitesInput {
     pub note: Option<String>,
 }
 
-/// Input of `com.atproto.admin.sendEmail`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SendEmailInput {
-    pub recipient_did: Did,
-    pub content: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subject: Option<String>,
-    pub sender_did: Did,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub comment: Option<String>,
-}
 
-/// Output of `com.atproto.admin.sendEmail`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SendEmailOutput {
-    pub sent: bool,
-}
 
 /// Input of `com.atproto.admin.deleteAccount`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -165,21 +165,7 @@ impl ProductionTurnAgentLifecycleBindings {
         }
     }
 
-    pub fn with_disk_pressure_reminders(
-        mut self,
-        reminders: Option<Arc<DiskPressureReminderEpisodes>>,
-    ) -> Self {
-        self.disk_pressure_reminders = reminders;
-        self
-    }
 
-    pub fn with_profile_announcement_commit(
-        mut self,
-        commit: Option<ProductionTurnProfileAnnouncementCommit>,
-    ) -> Self {
-        self.profile_announcement_commit = commit;
-        self
-    }
 }
 
 /// Owns one production turn's terminal lifecycle independently from the Host.
@@ -220,18 +206,7 @@ impl ProductionTurnAgentOwner {
         }
     }
 
-    pub fn with_agent_state_checkpoint_sink(
-        mut self,
-        sink: Arc<dyn AgentStateCheckpointSink>,
-    ) -> Self {
-        self.agent_state_checkpoint_sink = Some(sink);
-        self
-    }
 
-    pub fn with_upgrade_quiesce_signal(mut self, signal: Arc<AtomicBool>) -> Self {
-        self.upgrade_quiescing = signal;
-        self
-    }
 
     pub fn request_quiesce_for_upgrade(&self) {
         self.upgrade_quiescing.store(true, Ordering::Release);

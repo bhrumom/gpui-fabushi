@@ -8,9 +8,6 @@ use crate::sha256::sha256_hex;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0}")]
-pub struct TranscriptOccurrenceConflictError(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
@@ -83,9 +80,6 @@ pub fn checkpoint_identity(checkpoint: &TranscriptCheckpoint) -> String {
     sha256(format!("{len}:{prior}:{last}"))
 }
 
-pub fn is_missing_file(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound
-}
 
 pub fn file_identity(metadata: &Metadata) -> FileIdentity {
     #[cfg(unix)]
@@ -304,23 +298,6 @@ pub fn write_all_at<W: Write + Seek>(
     Ok(position.saturating_add(written as u64))
 }
 
-pub fn format_text_line(role: &str, text: &str) -> Option<String> {
-    if text.is_empty() {
-        return None;
-    }
-    Some(
-        serde_json::json!({
-            "role": role,
-            "message": {
-                "content": [{
-                    "type": "text",
-                    "text": text,
-                }]
-            }
-        })
-        .to_string(),
-    )
-}
 
 pub fn format_tool_line(role: &str, name: &str, payload: Value) -> String {
     let content = if role == "assistant" {

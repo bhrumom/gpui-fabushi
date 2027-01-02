@@ -10,7 +10,6 @@ pub const AUTOMATION_MAX_RUN_HISTORY:usize=20;
 pub const AUTOMATION_MAX_RUN_DETAIL_LENGTH:usize=300;
 pub const MAX_EVENTS_IN_AUTOMATION_WAKE:usize=25;
 pub const AUTOMATION_STATUS_PROMPT_MARKER:&str="<automation_status>";
-pub const AUTOMATION_PROMPT_GUIDANCE_VERSION:&str="backend_triggers_v4";
 
 #[derive(Debug,Clone,PartialEq)]
 pub struct AutomationRun{pub id:String,pub trigger:String,pub started_at:f64,pub finished_at:Option<f64>,pub status:String,pub detail:Option<String>,pub event:Option<String>,pub coalesced_run_ids:Option<Vec<String>>}

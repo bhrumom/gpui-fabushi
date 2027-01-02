@@ -380,13 +380,6 @@ impl ProactiveStore {
         self.get_commitment(id)
     }
 
-    /// Recovers stale `evaluating` commitments back to `scheduled` (startup crash recovery).
-    pub fn recover_stale_evaluating(&self, now_ms: i64) -> Result<usize, ProactiveError> {
-        let count = self
-            .db
-            .with_conn_mut(|conn| recover_stale_evaluating_on_conn(conn, now_ms))?;
-        Ok(count)
-    }
 
     /// Lists commitments resolved since `since_ms` (used by sleep-time dreaming consolidation).
     pub fn list_recently_resolved_commitments(

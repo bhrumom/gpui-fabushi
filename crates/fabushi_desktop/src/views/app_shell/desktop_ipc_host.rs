@@ -415,15 +415,7 @@ impl DesktopLocalIpcHandler {
         q.push_back(trigger);
     }
 
-    /// Attaches an optional custom notifier (e.g. `GlobalHotkeyManager::trigger_notify()`)
-    /// woken alongside [`DesktopLocalIpcHandler::point_and_chat_notify`] on `"ui.point_and_chat"`.
-    pub fn set_point_and_chat_notify(&self, notify: Option<Arc<tokio::sync::Notify>>) {
-        *self.point_and_chat_notify.write() = notify;
-    }
 
-    pub fn point_and_chat_notify_hook(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.point_and_chat_notify.read().clone()
-    }
 
     pub fn set_browser_rpc(&self, handler: Option<Arc<dyn FabushiBrowserRpcHandler>>) {
         *self.browser_rpc.write() = handler;

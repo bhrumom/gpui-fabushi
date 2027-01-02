@@ -355,26 +355,6 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Lazily initializes or updates the attached Mini-App WebView overlay entity.
-    pub fn ensure_miniapp_overlay(&mut self, cx: &mut Context<Self>) -> Entity<BotAttachWebView> {
-        self.occlude_browser_for_overlay(cx);
-        let pal = self.theme_state.palette;
-        let lang = self.active_lang_id().to_string();
-        let scope_slug = self.active_account_scope_slug();
-        let keep_awake = self.preferences.keep_awake_when_locked;
-        if let Some(ref existing) = self.miniapps.miniapp_overlay {
-            existing.update(cx, |w, wcx| {
-                w.set_palette(pal);
-                w.set_language(lang);
-                w.set_account_scope_slug(scope_slug);
-                w.set_keep_awake_when_locked(keep_awake, wcx);
-            });
-            return existing.clone();
-        }
-        let ent = self.spawn_miniapp_webview_entity(MiniAppPresentationMode::ModalSheet, cx);
-        self.miniapps.miniapp_overlay = Some(ent.clone());
-        ent
-    }
 
     /// Lazily initializes or updates the managed bot creation modal entity.
     pub fn ensure_create_bot_box(
@@ -451,29 +431,6 @@ impl AppShell {
         ent
     }
 
-    /// Opens the natural-language bot and Mini-App creator modal.
-    pub fn open_nl_creator_modal(&mut self, cx: &mut Context<Self>) {
-        self.occlude_browser_for_overlay(cx);
-        self.clear_ime_and_blur_content_hub_for_transition(true, cx);
-        self.blur_composer_and_cancel_ime(cx);
-        let box_ent = self.ensure_create_bot_box(cx);
-        box_ent.update(cx, |b, b_cx| {
-            b.open_ai_creator();
-            b_cx.notify();
-        });
-        self.enter_compose_or_modal_isolation(cx);
-        self.refresh_detected_coding_providers(cx);
-        self.main_menu_drawer.update(cx, |m, _| m.close());
-        self.sidebar.update(cx, |s, scx| {
-            let changed = s.is_account_popover_open || s.search_focused;
-            s.is_account_popover_open = false;
-            s.search_focused = false;
-            if changed {
-                scx.notify();
-            }
-        });
-        cx.notify();
-    }
 
     /// Opens the first-class Fabushi Bot creator modal (isolated workspace + Hermes agent).
     pub fn open_fabushi_creator_modal(&mut self, cx: &mut Context<Self>) {
@@ -509,29 +466,6 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Opens the Local Coding Agent Bot creator modal and triggers provider detection.
-    pub fn open_coding_agent_creator_modal(&mut self, cx: &mut Context<Self>) {
-        self.occlude_browser_for_overlay(cx);
-        self.clear_ime_and_blur_content_hub_for_transition(true, cx);
-        self.blur_composer_and_cancel_ime(cx);
-        let box_ent = self.ensure_create_bot_box(cx);
-        box_ent.update(cx, |b, b_cx| {
-            b.open_coding_agent_creator();
-            b_cx.notify();
-        });
-        self.enter_compose_or_modal_isolation(cx);
-        self.refresh_detected_coding_providers(cx);
-        self.main_menu_drawer.update(cx, |m, _| m.close());
-        self.sidebar.update(cx, |s, scx| {
-            let changed = s.is_account_popover_open || s.search_focused;
-            s.is_account_popover_open = false;
-            s.search_focused = false;
-            if changed {
-                scx.notify();
-            }
-        });
-        cx.notify();
-    }
 
     /// Consumes pending submissions or close requests from the bot creation modal.
     pub fn drain_create_bot_box_actions(

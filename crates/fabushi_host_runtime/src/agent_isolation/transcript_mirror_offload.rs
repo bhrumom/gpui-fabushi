@@ -278,28 +278,7 @@ impl TranscriptMirrorOffloadPool {
             .unwrap_or_default()
     }
 
-    pub fn queued_waiter_count(&self, conversation_id: &str) -> usize {
-        self.inner
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| {
-                state
-                    .lanes
-                    .get(conversation_id)
-                    .and_then(|lane| lane.queued.as_ref())
-                    .map(|queued| queued.resolvers.len())
-            })
-            .unwrap_or_default()
-    }
 
-    pub fn active_lane_count(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .map(|state| state.lanes.len())
-            .unwrap_or_default()
-    }
 }
 
 impl Drop for TranscriptMirrorOffloadPool {
@@ -427,40 +406,6 @@ impl OffloadingTranscriptMirror {
             .unwrap_or_default()
     }
 
-    pub fn write_inline<Store: LegacyTranscriptBlobStore>(
-        &self,
-        conversation_id: &str,
-        state: &LegacyTranscriptState,
-        blob_store: &Store,
-    ) -> Result<(), String> {
-        let _lane = self
-            .write_lane
-            .lock()
-            .map_err(|_| "transcript mirror write lane is poisoned".to_string())?;
-        let previous = self.previous_root_prompt_count();
-        match self
-            .inline
-            .write_incremental(conversation_id, state, blob_store, previous)
-            .map_err(|error| error.to_string())?
-        {
-            Some(count) => {
-                self.set_previous_root_prompt_count(count);
-                return Ok(());
-            }
-            None => {}
-        }
-
-        let written = self
-            .inline
-            .write_full(conversation_id, state, blob_store)
-            .map_err(|error| error.to_string())?;
-        if written {
-            self.set_previous_root_prompt_count(state.root_prompt_messages_json.len());
-        } else {
-            warn_stale_mirror(conversation_id, "full-write-failed", None);
-        }
-        Ok(())
-    }
 
     pub fn write_worker<Backend>(
         &self,

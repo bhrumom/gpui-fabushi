@@ -2932,13 +2932,7 @@ impl FabushiClientState {
     }
 }
 
-pub fn format_country_label(code: &str) -> String {
-    format!("{} {}", country_name_zh(code), code)
-}
 
-pub fn format_duration_minutes_zh(minutes: u32) -> String {
-    format_duration_zh(minutes)
-}
 
 #[cfg(test)]
 mod tests {

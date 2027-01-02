@@ -19,7 +19,6 @@ pub const FABUSHI_MINIAPP_SHORT_NAME: &str = "fabushi";
 pub const FABUSHI_MINIAPP_TITLE: &str = "全球法布施";
 pub const FABUSHI_MINIAPP_DESCRIPTION: &str =
     "全球法布施与净心禅室 — 3D/2D地球弘法传递、八部经典诵读、禅坐敲木鱼与全球修行榜单";
-pub const FABUSHI_WELL_KNOWN_MANIFEST_PATH: &str = "/.well-known/fabushi-miniapp.json";
 pub const FABUSHI_AGENT_ACTION_PATH: &str = "/api/v1/fabushi-miniapp/agent-action";
 
 /// Returns canonical full-title and English aliases for a built-in sutra ID.

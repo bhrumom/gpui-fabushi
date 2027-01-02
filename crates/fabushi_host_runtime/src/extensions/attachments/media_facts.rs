@@ -196,68 +196,14 @@ pub fn is_meaningful_media_fact(fact: &MediaFact) -> bool {
         || fact.kind.as_ref().map(|k| k != "unknown" && !k.is_empty()).unwrap_or(false)
 }
 
-pub fn has_staged_media_facts(facts: &[MediaFact]) -> bool {
-    let stageable: Vec<&MediaFact> = facts.iter().filter(|f| f.path.is_some()).collect();
-    !stageable.is_empty()
-        && stageable.iter().all(|f| f.workspace_dir.is_some() || f.staged == Some(true))
-}
 
 pub fn is_image_media_fact(fact: &MediaFact) -> bool {
     let k = resolve_media_fact_kind(fact);
     matches!(k.as_deref(), Some("image") | Some("sticker"))
 }
 
-pub fn is_video_media_fact(fact: &MediaFact) -> bool {
-    let k = resolve_media_fact_kind(fact);
-    matches!(k.as_deref(), Some("video"))
-}
 
-pub fn strip_legacy_media_context_fields(map: &mut Map<String, Value>) {
-    for key in ALL_LEGACY_MEDIA_CONTEXT_KEYS {
-        map.remove(*key);
-    }
-}
 
-pub fn has_meaningful_retired_media_carrier(message: &Value) -> bool {
-    let Some(obj) = message.as_object() else {
-        return false;
-    };
-
-    let mut legacy_obj = Map::new();
-    if let Some(media) = obj.get("media") {
-        legacy_obj.insert("media".to_string(), media.clone());
-    }
-    for key in PERSISTED_LEGACY_MEDIA_KEYS {
-        if let Some(v) = obj.get(*key) {
-            legacy_obj.insert(key.to_string(), v.clone());
-        }
-    }
-
-    if let Ok(facts) = resolve_media_facts(&legacy_obj) {
-        if facts.iter().any(is_meaningful_media_fact) {
-            return true;
-        }
-    }
-
-    let canonical = read_persisted_media_facts(message).unwrap_or_default();
-    if canonical.is_empty() {
-        return false;
-    }
-
-    let transcribed_indexes = obj
-        .get("MediaTranscribedIndexes")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_u64().map(|n| n as usize))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    transcribed_indexes.iter().any(|&idx| idx < canonical.len())
-        || normalize_string(obj.get("MediaWorkspaceDir")).is_some()
-        || obj.get("MediaStaged").and_then(|v| v.as_bool()) == Some(true)
-}
 
 pub fn read_persisted_media_facts(message: &Value) -> Option<Vec<MediaFact>> {
     let openclaw = message.as_object()?.get("__openclaw")?.as_object()?;
@@ -427,66 +373,3 @@ pub fn canonicalize_persisted_user_message_media(message: &mut Value) -> Result<
     Ok(true)
 }
 
-pub fn project_media_facts(facts: &[MediaFact], mode: &str) -> Map<String, Value> {
-    let mut out = Map::new();
-    let is_channel = mode == "channel";
-
-    let first = facts.first();
-    if let Some(f) = first {
-        if let Some(ref p) = f.path {
-            out.insert("MediaPath".to_string(), Value::String(p.clone()));
-        }
-        let url_val = if is_channel {
-            f.url.as_ref().or(f.path.as_ref())
-        } else {
-            f.path.as_ref()
-        };
-        if let Some(u) = url_val {
-            out.insert("MediaUrl".to_string(), Value::String(u.clone()));
-        }
-        let type_val = f.content_type.as_ref().or_else(|| if is_channel { f.kind.as_ref() } else { None });
-        if let Some(t) = type_val {
-            out.insert("MediaType".to_string(), Value::String(t.clone()));
-        }
-    }
-
-    let paths: Vec<Value> = facts.iter().map(|f| {
-        f.path.as_ref().map(|s| Value::String(s.clone())).unwrap_or_else(|| Value::String("".to_string()))
-    }).collect();
-    if !paths.is_empty() && (paths.iter().any(|v| v != "") || !is_channel) {
-        out.insert("MediaPaths".to_string(), Value::Array(paths));
-    }
-
-    let urls: Vec<Value> = facts.iter().map(|f| {
-        let u = if is_channel { f.url.as_ref().or(f.path.as_ref()) } else { f.path.as_ref() };
-        u.map(|s| Value::String(s.clone())).unwrap_or_else(|| Value::String("".to_string()))
-    }).collect();
-    if !urls.is_empty() && (urls.iter().any(|v| v != "") || !is_channel) {
-        out.insert("MediaUrls".to_string(), Value::Array(urls));
-    }
-
-    let types: Vec<Value> = facts.iter().filter_map(|f| {
-        let t = f.content_type.as_ref().or_else(|| if is_channel { f.kind.as_ref() } else { None });
-        if is_channel && mode == "compact" {
-            t.map(|s| Value::String(s.clone()))
-        } else {
-            Some(t.map(|s| Value::String(s.clone())).unwrap_or_else(|| Value::String("".to_string())))
-        }
-    }).collect();
-    if !types.is_empty() && (types.iter().any(|v| v != "") || !is_channel) {
-        out.insert("MediaTypes".to_string(), Value::Array(types));
-    }
-
-    if is_channel {
-        let transcribed_indexes: Vec<Value> = facts
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, f)| if f.transcribed == Some(true) { Some(json!(idx)) } else { None })
-            .collect();
-        if !transcribed_indexes.is_empty() {
-            out.insert("MediaTranscribedIndexes".to_string(), Value::Array(transcribed_indexes));
-        }
-    }
-
-    out
-}

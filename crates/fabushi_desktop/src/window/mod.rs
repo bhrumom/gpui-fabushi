@@ -89,10 +89,6 @@ impl WindowSubsystemRuntime {
         self.connecting_widget.set_proxy_host(proxy_host);
     }
 
-    /// Enqueues a visible toast notification through `WindowController`.
-    pub fn enqueue_toast(&mut self, text: impl Into<String>, duration_ms: u64) {
-        self.controller.show_toast(text, duration_ms);
-    }
 
     /// Synchronizes authenticated account identity onto session/menu controllers.
     pub fn bind_session_user(&mut self, user_id: u64, full_name: impl Into<String>, phone: impl Into<String>) {

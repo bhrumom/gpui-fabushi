@@ -61,7 +61,6 @@ impl WorkflowNodeKind {
         Self::Shape,
     ];
 
-    pub const ANNOTATIONS: [Self; 3] = [Self::Text, Self::Note, Self::Shape];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -192,97 +191,10 @@ pub const fn workflow_ports(kind: WorkflowNodeKind) -> WorkflowNodePorts {
     }
 }
 
-pub const WORKFLOW_PORTS: [(WorkflowNodeKind, WorkflowNodePorts); 13] = [
-    (
-        WorkflowNodeKind::Trigger,
-        workflow_ports(WorkflowNodeKind::Trigger),
-    ),
-    (WorkflowNodeKind::Run, workflow_ports(WorkflowNodeKind::Run)),
-    (
-        WorkflowNodeKind::Prompt,
-        workflow_ports(WorkflowNodeKind::Prompt),
-    ),
-    (
-        WorkflowNodeKind::Asset,
-        workflow_ports(WorkflowNodeKind::Asset),
-    ),
-    (WorkflowNodeKind::Llm, workflow_ports(WorkflowNodeKind::Llm)),
-    (
-        WorkflowNodeKind::Agent,
-        workflow_ports(WorkflowNodeKind::Agent),
-    ),
-    (
-        WorkflowNodeKind::Image,
-        workflow_ports(WorkflowNodeKind::Image),
-    ),
-    (
-        WorkflowNodeKind::Condition,
-        workflow_ports(WorkflowNodeKind::Condition),
-    ),
-    (
-        WorkflowNodeKind::Approval,
-        workflow_ports(WorkflowNodeKind::Approval),
-    ),
-    (
-        WorkflowNodeKind::Output,
-        workflow_ports(WorkflowNodeKind::Output),
-    ),
-    (
-        WorkflowNodeKind::Text,
-        workflow_ports(WorkflowNodeKind::Text),
-    ),
-    (
-        WorkflowNodeKind::Note,
-        workflow_ports(WorkflowNodeKind::Note),
-    ),
-    (
-        WorkflowNodeKind::Shape,
-        workflow_ports(WorkflowNodeKind::Shape),
-    ),
-];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WorkflowTriggerType {
-    Manual,
-    Schedule,
-    Webhook,
-    Message,
-    #[serde(rename = "github")]
-    GitHub,
-    Discord,
-    Telegram,
-    Slack,
-}
 
-pub const WORKFLOW_TRIGGER_TYPES: [&str; 8] = [
-    "manual", "schedule", "webhook", "message", "github", "discord", "telegram", "slack",
-];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WorkflowOutputTarget {
-    Notify,
-    Channel,
-    File,
-    #[serde(rename = "github")]
-    GitHub,
-    Discord,
-    Telegram,
-    Slack,
-    ChatChannel,
-}
 
-pub const WORKFLOW_OUTPUT_TARGETS: [&str; 8] = [
-    "notify",
-    "channel",
-    "file",
-    "github",
-    "discord",
-    "telegram",
-    "slack",
-    "chat-channel",
-];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]

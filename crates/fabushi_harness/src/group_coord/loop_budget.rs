@@ -57,9 +57,6 @@ impl LoopBudget {
         self.max_hops
     }
 
-    pub fn root_agent_id(&self) -> Option<&str> {
-        self.causal_trace.first().map(String::as_str)
-    }
 
     pub fn trace(&self) -> &[String] {
         &self.causal_trace

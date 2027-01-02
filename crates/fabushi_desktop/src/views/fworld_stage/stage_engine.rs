@@ -207,15 +207,6 @@ impl FWorldStageEngine {
         }
     }
 
-    /// Loads `slug` from [`FWorldStore`] (RAM LRU hit or local disk) and activates it.
-    pub fn activate_slug(&mut self, slug: &str) -> Result<(), fabushi_harness::fworld::FWorldError> {
-        if self.active_slug.as_deref() == Some(slug) && self.active_world.is_some() {
-            return Ok(());
-        }
-        let world = self.store.load_world(slug)?;
-        self.set_active_world(slug, world);
-        Ok(())
-    }
 
     /// Deactivates the current `.fworld` cleanly and releases pooled viewport frames.
     pub fn clear_active_world(&mut self) {
@@ -420,9 +411,6 @@ impl FWorldStageEngine {
         self.camera.resume_auto_tour();
     }
 
-    pub fn pause_or_toggle_tour(&mut self) {
-        self.camera.toggle_pause();
-    }
 
     pub fn restart_tour(&mut self) {
         if let Some(world) = self.active_world.clone() {

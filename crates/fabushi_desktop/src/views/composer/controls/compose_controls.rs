@@ -20,8 +20,6 @@ pub const CHARACTERS_OVER_LIMIT_CAP: i32 = 999;
 /// Standard text message character limit (4,096 characters)
 pub const STANDARD_MESSAGE_CHARACTERS_LIMIT: usize = 4096;
 
-/// Media caption character limit (1,024 standard, 2,048 for Premium)
-pub const STANDARD_CAPTION_CHARACTERS_LIMIT: usize = 1024;
 
 /// Compose controls operating mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,23 +181,8 @@ impl ComposeControlsModel {
         }
     }
 
-    /// Set reply target
-    pub fn set_reply(&mut self, msg_id: u64, preview: impl Into<String>) {
-        self.reply_msg_id = Some(msg_id);
-        self.reply_preview = Some(preview.into());
-    }
 
-    /// Clear reply target
-    pub fn clear_reply(&mut self) {
-        self.reply_msg_id = None;
-        self.reply_preview = None;
-    }
 
-    /// Set message editing target
-    pub fn set_edit_message(&mut self, msg_id: u64, original_text: impl Into<String>) {
-        self.edit_msg_id = Some(msg_id);
-        self.set_text(original_text);
-    }
 
     /// Cancel editing mode
     pub fn cancel_edit(&mut self) {

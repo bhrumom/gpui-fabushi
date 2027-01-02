@@ -7,12 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Upstream `history_admin_log_inner.cpp:L89-L103` constants
-pub const K_MAX_CHANNEL_ADMINS: usize = 200;
-pub const K_EVENTS_FIRST_PAGE: usize = 100;
 pub const K_EVENTS_PER_PAGE: usize = 100;
-pub const K_PRELOAD_UP_DISPLAY_ITEMS_BUFFER: usize = 4;
-pub const K_NEW_EVENTS_CHECK_INTERVAL_MS: i64 = 5000;
 pub const K_DELETE_GROUP_TIME_WINDOW_SECS: i64 = 5;
 
 /// Administrative Log Event Filter Bitmasks matching `history_admin_log_filter_value.h:L13-L35`

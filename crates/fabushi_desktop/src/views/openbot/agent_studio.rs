@@ -77,8 +77,6 @@ pub const GLOBAL_SEARCH_ALL_SECTION_LIMIT: usize = 5;
 pub const GLOBAL_SEARCH_RESULT_HEIGHT_PX: f32 = 36.0;
 /// Section header height (`SECTION_HEIGHT = 28px`).
 pub const GLOBAL_SEARCH_SECTION_HEIGHT_PX: f32 = 28.0;
-/// Spaced section header height (`SPACED_SECTION_HEIGHT = 34px`).
-pub const GLOBAL_SEARCH_SPACED_SECTION_HEIGHT_PX: f32 = 34.0;
 /// Plush idle head-tilt angle in degrees (`-10deg`).
 pub const GLOBAL_SEARCH_TILT_DEG: f64 = -10.0;
 
@@ -442,61 +440,9 @@ impl GlobalSearchState {
         self.remote_request_seq
     }
 
-    /// Activates the currently selected result, recording `last_activated_target_id` and closing the palette.
-    pub fn execute_selected(&mut self) -> Option<GlobalSearchResultItem> {
-        let item = self.selected_result()?.clone();
-        self.last_activated_target_id = Some(item.id.clone());
-        self.close_palette();
-        Some(item)
-    }
 
-    /// Single source of truth for whether the `56px` `GlobalSearchPlush` empty state is shown.
-    pub fn is_plush_visible(&self) -> bool {
-        self.flat_filtered_results().is_empty()
-    }
 
-    /// Percentage caret gaze offsets matching upstream `app-shell.css:L423-L424` (`±7%` X, `±5%` Y).
-    pub fn plush_gaze_offset_pct(&self) -> (f64, f64) {
-        let m = self.plush_metrics();
-        (m.gaze_x * 7.0, m.gaze_y * 5.0)
-    }
 
-    /// Builds visible row view-models (highlight marks, `20px` avatar, `↵` kbd on selected row).
-    pub fn build_visible_row_view_models(&self) -> Vec<GlobalSearchRowViewModel> {
-        let flat = self.flat_filtered_results();
-        let active_idx = if flat.is_empty() {
-            0
-        } else {
-            self.selected_index.min(flat.len() - 1)
-        };
-        flat.into_iter()
-            .enumerate()
-            .map(|(idx, item)| {
-                let mut marks = Vec::new();
-                if !self.query.trim().is_empty() {
-                    let (_, hit_title, _) = split_highlight_segments(&item.title, &self.query);
-                    if !hit_title.is_empty() {
-                        marks.push(hit_title);
-                    }
-                    let (_, hit_sub, _) = split_highlight_segments(&item.subtitle, &self.query);
-                    if !hit_sub.is_empty() {
-                        marks.push(hit_sub);
-                    }
-                }
-                let selected = idx == active_idx;
-                GlobalSearchRowViewModel {
-                    id: item.id.clone(),
-                    kind: item.section.singular_kind(),
-                    title: item.title.clone(),
-                    subtitle: item.subtitle.clone(),
-                    selected,
-                    kbd_enter_visible: selected,
-                    avatar_px: 20.0,
-                    highlighted_marks: marks,
-                }
-            })
-            .collect()
-    }
 
     /// Exact `GlobalSearchPlush` telemetry (`gaze_x = (caret_x / 160).clamp(-1, 1)`, `idle_ms = 500`, `look_px = 4`).
     /// Under `reduced_motion`, gaze & idle head tilt are strictly zeroed (`C10` fix).
@@ -592,14 +538,6 @@ impl GlobalSearchState {
         )
     }
 
-    /// Feeds this search state's live chats, agents, channels, messages, files, and actions
-    /// directly into the canonical [`CommandPaletteState`] (`All` / `Sessions` / `QuickOpen`).
-    pub fn feed_into_command_palette(
-        &self,
-        palette: &mut crate::views::openbot::command_palette::CommandPaletteState,
-    ) {
-        palette.sync_from_global_search_state(self);
-    }
 
     /// Single-palette convergence entry point: enforces the modal-blocking guard and opens ONLY
     /// the unified [`CommandPaletteState`] (feeding live chats/messages into `All`/`Sessions`).
@@ -645,18 +583,6 @@ impl GlobalSearchState {
         self.selected_index = next;
     }
 
-    /// Cycles the active filter tab forward (`Tab`) or backward (`Shift+Tab`).
-    pub fn cycle_tab(&mut self, forward: bool) {
-        let all = GlobalSearchTab::ALL;
-        let cur = all.iter().position(|&t| t == self.active_tab).unwrap_or(0);
-        let next = if forward {
-            (cur + 1) % all.len()
-        } else {
-            (cur + all.len() - 1) % all.len()
-        };
-        self.active_tab = all[next];
-        self.selected_index = 0;
-    }
 
     /// Returns the currently highlighted result hit, if any.
     pub fn selected_result(&self) -> Option<&GlobalSearchResultItem> {
@@ -677,67 +603,17 @@ impl GlobalSearchState {
         flat.get(digit_1_to_9 - 1).copied()
     }
 
-    /// Appends typed text to `query` and updates `GlobalSearchPlush` caret tracking.
-    pub fn push_query_text(&mut self, text: &str, now_ms: u64) {
-        if text.is_empty() {
-            return;
-        }
-        let mut next = self.query.clone();
-        next.push_str(text);
-        let caret = (next.chars().count() as f64) * 8.0;
-        self.set_query(next, caret, now_ms);
-    }
 
-    /// Removes the last Unicode scalar from `query` and updates `GlobalSearchPlush` caret tracking.
-    pub fn backspace_query(&mut self, now_ms: u64) {
-        let mut next = self.query.clone();
-        if next.pop().is_some() {
-            let caret = (next.chars().count() as f64) * 8.0;
-            self.set_query(next, caret, now_ms);
-        }
-    }
 
-    /// Clears `query` and resets selection + caret gaze.
-    pub fn clear_query(&mut self, now_ms: u64) {
-        self.set_query(String::new(), 0.0, now_ms);
-    }
 }
 
-pub const FIRST_AGENT_FACE_COUNT: usize = 12;
 /// Eye optical scale multiplier for `FirstAgentSetup` face cards (`FACE_CHOICE_EYE_SCALE = 1.25`).
 pub const FACE_CHOICE_EYE_SCALE: f64 = 1.25;
-/// Exact color choice swatch count in `FirstAgentSetup` (`"A"` auto + 16 explicit swatches = `17`).
-pub const FIRST_AGENT_COLOR_CHOICES_COUNT: usize = 17;
-/// Exact number of momentum-draggable starter suggestions (`6`).
-pub const FIRST_AGENT_SUGGESTIONS_COUNT: usize = 6;
 /// Maximum allowed purpose / instruction length in `FirstAgentSetup` (`32_000`).
 pub const FIRST_AGENT_PURPOSE_MAX_CHARS: usize = INPUT_LIMITS.agent_instructions_file;
-/// Momentum carousel friction (`0.88`), drag threshold (`8px`), max velocity (`1.75`).
-pub const SUGGESTION_MOMENTUM_FRICTION: f32 = 0.88;
-pub const SUGGESTION_DRAG_THRESHOLD_PX: f32 = 8.0;
-pub const SUGGESTION_MAX_VELOCITY: f32 = 1.75;
 
-/// Canonical `FirstAgentSetup` Create-Agent Studio geometry (`first-agent-setup.css:L7-L150`).
-pub const FIRST_AGENT_FORM_WIDTH_PX: f32 = 420.0;
-pub const FIRST_AGENT_HEADER_HEIGHT_PX: f32 = 38.0;
-pub const FIRST_AGENT_HEADER_AVATAR_PX: f32 = 18.0;
 pub const FIRST_AGENT_HERO_SIZE_PX: f32 = 72.0;
-pub const FIRST_AGENT_SWATCH_COLS: usize = 9;
-pub const FIRST_AGENT_SWATCH_ROWS: usize = 2;
-pub const FIRST_AGENT_SWATCH_SIZE_PX: f32 = 18.0;
-pub const FIRST_AGENT_FACE_BTN_PX: f32 = 33.0;
-pub const FIRST_AGENT_FACE_PREVIEW_PX: f32 = 24.0;
-pub const FIRST_AGENT_PURPOSE_MIN_HEIGHT_PX: f32 = 64.0;
-pub const FIRST_AGENT_MODEL_ROW_HEIGHT_PX: f32 = 44.0;
-pub const FIRST_AGENT_CTA_MIN_WIDTH_PX: f32 = 132.0;
 pub const FIRST_AGENT_REC_CARD_WIDTH_PX: f32 = 256.0;
 pub const FIRST_AGENT_REC_CARD_HEIGHT_PX: f32 = 112.0;
 pub const FIRST_AGENT_REC_CARD_AVATAR_PX: f32 = 42.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FirstAgentSetupMode {
-    #[default]
-    First,
-    Additional,
-}

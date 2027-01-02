@@ -7,19 +7,7 @@ use gpui::prelude::FluentBuilder;
 
 pub const K_ADDRESS_GROUP_SIZE: usize = 4;
 pub const K_ADDRESS_GROUPS_PER_LINE: usize = 6;
-pub const K_GLARE_DURATION_MS: u64 = 1100;
 pub const K_GLARE_TIMEOUT_MS: u64 = 400;
-pub const K_REVEAL_CLOCK_DURATION_MS: u64 = 43;
-pub const K_REVEAL_FILL_DURATION_MS: u64 = 160;
-pub const K_REVEAL_COLOR_DELAY_MS: u64 = 20;
-pub const K_REVEAL_COLOR_DURATION_MS: u64 = 200;
-pub const K_REVEAL_WORD_DELAY_MS: u64 = 33;
-pub const K_REVEAL_WORD_DURATION_MS: u64 = 140;
-pub const K_BUMP_AMPLITUDE: f64 = 0.07;
-pub const K_READ_ROLL_FIRST_MS: u64 = 876;
-pub const K_READ_ROLL_DURATION_MS: u64 = 1000;
-pub const K_READ_ROLL_EASE: f64 = 1.5;
-pub const K_BURST_STARS_PER_SIDE: usize = 48;
 
 /// Upstream BumpCurve physics struct from `history_view_gram_transfer.cpp:L53-L64`
 #[derive(Debug, Clone, Copy)]
@@ -38,23 +26,7 @@ impl BumpCurve {
     }
 }
 
-pub const K_SETTLE_BUMP: BumpCurve = BumpCurve {
-    rise: 150,
-    hold: 33,
-    fall: 200,
-    settle: 200,
-    fall_ease: 1.2,
-    undershoot: 0.043,
-};
 
-pub const K_READ_PRESS: BumpCurve = BumpCurve {
-    rise: 33,
-    hold: 0,
-    fall: 167,
-    settle: 300,
-    fall_ease: 1.2,
-    undershoot: 0.64,
-};
 
 /// Format TON raw address into 6 groups of 4 characters (`history_view_gram_transfer.cpp:L66-L67`)
 pub fn format_ton_address_groups(address: &str) -> Vec<String> {

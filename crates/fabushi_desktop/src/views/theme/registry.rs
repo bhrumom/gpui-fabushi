@@ -81,22 +81,7 @@ impl ThemeRegistry {
             .collect()
     }
 
-    /// Lists all high-contrast accessibility theme descriptors.
-    pub fn high_contrast_presets(&self) -> Vec<ThemePresetMeta> {
-        self.builtin_slots
-            .iter()
-            .filter(|slot| slot.source.meta.high_contrast)
-            .map(|slot| slot.source.meta)
-            .collect()
-    }
 
-    /// Returns the number of built-in themes whose JSON payload has actually been loaded.
-    pub fn loaded_builtin_count(&self) -> usize {
-        self.builtin_slots
-            .iter()
-            .filter(|slot| slot.is_loaded())
-            .count()
-    }
 
     /// Looks up a theme preset by ID (case-insensitive), lazily loading it on first use.
     pub fn get(&self, id: &str) -> Option<ThemePreset> {
@@ -124,17 +109,6 @@ impl ThemeRegistry {
         })
     }
 
-    /// Resolves a theme preset ID directly into the app's unified [`TdesktopThemePalette`].
-    pub fn resolve_palette(
-        &self,
-        id: &str,
-        prefer_dark: bool,
-        font_size_px: u32,
-        bubble_radius_px: u32,
-    ) -> TdesktopThemePalette {
-        self.get_or_default(id, prefer_dark)
-            .to_tdesktop_palette(font_size_px, bubble_radius_px)
-    }
 
     /// Resolves a theme preset ID directly into [`TdesktopThemePalette`] with an optional custom accent.
     pub fn resolve_palette_with_accent(
@@ -149,56 +123,9 @@ impl ThemeRegistry {
             .to_tdesktop_palette_with_accent(accent_override, font_size_px, bubble_radius_px)
     }
 
-    /// Validates and registers a custom theme preset from JSON; rejects corrupt JSON without panicking.
-    pub fn register_custom_json(&mut self, raw: &str) -> Result<String, ThemeParseError> {
-        let preset = parse_theme_json(raw)?;
-        let key = preset.id.trim().to_ascii_lowercase();
-        self.custom_presets.insert(key.clone(), preset);
-        Ok(key)
-    }
 
-    /// Parses a custom theme JSON string with fault-tolerant fallback to default light/dark theme.
-    pub fn load_custom_or_fallback(&mut self, raw: &str, prefer_dark: bool) -> ThemePreset {
-        match parse_theme_json(raw) {
-            Ok(preset) => {
-                let key = preset.id.trim().to_ascii_lowercase();
-                self.custom_presets.insert(key, preset.clone());
-                preset
-            }
-            Err(_) => {
-                if prefer_dark {
-                    default_dark()
-                } else {
-                    default_light()
-                }
-            }
-        }
-    }
 
-    /// Returns all available preset IDs (built-in + custom).
-    pub fn all_preset_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .builtin_slots
-            .iter()
-            .map(|s| s.source.meta.id.to_string())
-            .collect();
-        for custom_id in self.custom_presets.keys() {
-            if !ids.iter().any(|existing| existing == custom_id) {
-                ids.push(custom_id.clone());
-            }
-        }
-        ids
-    }
 
-    /// Returns the default theme preset for a given [`ThemeVariant`].
-    pub fn default_for_variant(&self, variant: ThemeVariant) -> ThemePreset {
-        match variant {
-            ThemeVariant::Light => self.get_or_default("light", false),
-            ThemeVariant::Dark => self.get_or_default("dark", true),
-            ThemeVariant::HighContrastLight => self.get_or_default("high-contrast-light", false),
-            ThemeVariant::HighContrastDark => self.get_or_default("high-contrast-dark", true),
-        }
-    }
 }
 
 static GLOBAL_THEME_REGISTRY: OnceLock<ThemeRegistry> = OnceLock::new();

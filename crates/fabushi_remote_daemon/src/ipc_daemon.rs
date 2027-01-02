@@ -261,13 +261,6 @@ impl DaemonServices {
         self
     }
 
-    pub fn with_browser_dispatcher(
-        self,
-        dispatcher: Arc<dyn DaemonBrowserRpcDispatcher>,
-    ) -> Self {
-        self.set_browser_dispatcher(Some(dispatcher));
-        self
-    }
 
     pub fn set_browser_dispatcher(
         &self,

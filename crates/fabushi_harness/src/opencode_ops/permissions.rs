@@ -419,9 +419,6 @@ pub struct AutoAcceptStore {
 
 impl AutoAcceptStore {
     pub fn new(global_default: bool) -> Self { Self { global_default, per_project: BTreeMap::new() } }
-    pub fn set_project(&mut self, project_id: impl Into<String>, enabled: bool) {
-        self.per_project.insert(project_id.into(), enabled);
-    }
     pub fn is_enabled(&self, project_id: &str) -> bool {
         self.per_project.get(project_id).copied().unwrap_or(self.global_default)
     }
@@ -561,22 +558,6 @@ impl PermissionPolicyEngine {
         evaluate_permission_policy(action, resource, &overrides, &fallbacks, opts)
     }
 
-    pub fn evaluate_for_project(
-        &self,
-        project_id: &str,
-        session_id: &str,
-        action: &str,
-        resource: &str,
-        required: bool,
-    ) -> PermissionEvaluation {
-        let opts = EvaluateOptions {
-            required,
-            auto_accept: self.auto_accept.is_enabled(project_id),
-            ignores_case: true,
-            is_form_or_question: is_form_or_question_action(action),
-        };
-        self.evaluate_for_session(session_id, action, resource, opts)
-    }
 
     pub fn apply_reply(&mut self, session_id: &str, req: PermissionReplyRequest) -> PermissionReplyOutcome {
         let (mut saved_fallback_rule, mut correction_error) = (None, None);
@@ -625,9 +606,6 @@ impl PermissionPolicyEngine {
         outcome
     }
 
-    pub fn record_tool_call(&mut self, session_id: &str, tool_name: &str, input: &Value) -> DoomLoopStatus {
-        self.doom_loops.entry(session_id.to_string()).or_default().record_call(tool_name, input)
-    }
 
     pub fn reset_doom_loop(&mut self, session_id: &str) {
         if let Some(det) = self.doom_loops.get_mut(session_id) { det.reset(); }

@@ -65,12 +65,6 @@ impl ActionAuditSink for TransportResolvingActionAuditSink {
     }
 }
 
-pub fn with_transport_resolving_sink(
-    inner: Arc<dyn ActionAuditSink>,
-    resolver: TransportResolver,
-) -> Arc<dyn ActionAuditSink> {
-    Arc::new(TransportResolvingActionAuditSink { inner, resolver })
-}
 
 #[derive(Clone)]
 pub struct RoutedMcpAuditConfig {
@@ -97,10 +91,6 @@ impl RoutedMcpAuditConfig {
         }
     }
 
-    pub fn with_transport_resolver(mut self, resolver: TransportResolver) -> Self {
-        self.resolve_transport = resolver;
-        self
-    }
 }
 
 pub struct AuditedRoutedToolBridge {

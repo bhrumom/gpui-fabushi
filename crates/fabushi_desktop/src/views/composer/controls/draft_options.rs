@@ -107,46 +107,11 @@ impl DraftOptionsFsm {
         self.active_section = section;
     }
 
-    /// Cycle to next forward option (PreserveInfo -> NoNames -> NoNamesAndCaptions -> PreserveInfo)
-    pub fn cycle_forward_options(&mut self) -> ForwardOptions {
-        self.forward = match self.forward {
-            ForwardOptions::PreserveInfo => ForwardOptions::NoNames,
-            ForwardOptions::NoNames => ForwardOptions::NoNamesAndCaptions,
-            ForwardOptions::NoNamesAndCaptions => ForwardOptions::PreserveInfo,
-        };
-        self.forward
-    }
 
-    /// Toggle webpage media layout position (above text vs below text)
-    pub fn toggle_invert_media(&mut self) -> bool {
-        self.webpage.invert_media = !self.webpage.invert_media;
-        self.webpage.invert_media
-    }
 
-    /// Toggle large media preview size
-    pub fn toggle_large_media(&mut self) -> bool {
-        self.webpage.force_large_media = !self.webpage.force_large_media;
-        self.webpage.force_large_media
-    }
 
-    /// Set reply quote text selection
-    pub fn set_quote(&mut self, quote: impl Into<String>, offset: usize) {
-        self.reply.quote_text = Some(quote.into());
-        self.reply.quote_offset = offset;
-    }
 
-    /// Clear reply quote selection
-    pub fn clear_quote(&mut self) {
-        self.reply.quote_text = None;
-        self.reply.quote_offset = 0;
-    }
 
-    /// Set active URL from available links
-    pub fn select_link(&mut self, link: impl Into<String>) {
-        let link_str = link.into();
-        self.webpage.selected_link = Some(link_str);
-        self.webpage.manual = true;
-    }
 }
 
 impl Default for DraftOptionsFsm {

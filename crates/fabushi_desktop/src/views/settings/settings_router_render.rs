@@ -59,13 +59,6 @@ pub(crate) const SETTINGS_NAV_GROUPS: &[SettingsNavGroup] = &[
     },
 ];
 
-/// Returns all top-level settings sections displayed in the left navigation rail.
-pub fn top_level_settings_nav_sections() -> Vec<SettingsSectionType> {
-    SETTINGS_NAV_GROUPS
-        .iter()
-        .flat_map(|g| g.sections.iter().copied())
-        .collect()
-}
 
 impl SettingsRouter {
     /// Renders an individual OpenBot-styled language row inside a grouped card.

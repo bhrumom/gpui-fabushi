@@ -277,11 +277,6 @@ impl ShellE2eeState {
         self.secret_chats_by_id.contains_key(&chat_id)
     }
 
-    pub fn is_ready_secret_chat(&self, chat_id: u64) -> bool {
-        self.secret_chats_by_id
-            .get(&chat_id)
-            .is_some_and(|sc| sc.state == "ready" || sc.state == "rekeyed")
-    }
 
     pub fn is_encrypted_group(&self, chat_id: u64) -> bool {
         self.encrypted_group_chat_ids.contains(&chat_id)

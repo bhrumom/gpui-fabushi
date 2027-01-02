@@ -13,9 +13,6 @@ pub const BOX_HANDOFF_DISMISSED_PROMPT: &str =
 pub const BOX_HANDOFF_VIEWER_CLOSED_PROMPT: &str =
     "[The user closed the box desktop viewer without explicitly handing control back, so they may or may not have finished the step you asked for. Start with the read-only Screenshot tool to check the current state of the box desktop. If the step is clearly done, continue the task. If you can't tell, send the user a brief message asking whether they finished so you can keep going.]";
 
-pub const BOX_HANDOFF_RESUME_TITLE: &str = "Agent failed to resume after box handoff";
-pub const MCP_AUTH_RESUME_TITLE: &str = "Agent failed to resume after MCP authentication";
-pub const LISTENER_CONNECT_RESUME_TITLE: &str = "Agent failed to resume after listener connect";
 pub const MAX_RENDERED_MCP_ACCOUNT_LABEL_LENGTH: usize = 64;
 
 fn format_mcp_account_label_for_prompt(raw_label: &str) -> String {
@@ -44,42 +41,9 @@ fn format_mcp_account_label_for_prompt(raw_label: &str) -> String {
     rendered
 }
 
-pub fn format_mcp_account_display_name(server_name: &str, account_key: &str) -> String {
-    if account_key == "default" {
-        server_name.to_string()
-    } else {
-        format!(
-            "{server_name} ({})",
-            format_mcp_account_label_for_prompt(account_key)
-        )
-    }
-}
 
-pub fn should_resume_hidden_handoff(can_execute: bool, is_group: Option<bool>) -> bool {
-    can_execute && matches!(is_group, Some(false))
-}
 
-pub fn mcp_auth_resume_prompt(display_name: &str) -> String {
-    format!(
-        "[The \"{display_name}\" MCP server finished authorizing — it's connected and its tools are available now. Your first action is a SendMessage telling the user it's connected, then pick up whatever you paused to authorize it. If there was nothing else to do, just confirm it's ready and ask what they'd like to do with it. Remember: nothing reaches the user unless it's inside a SendMessage.]"
-    )
-}
 
-pub fn listener_connect_resume_prompt(platform: &str) -> String {
-    let display_name = if platform == "slack" {
-        "Slack"
-    } else {
-        "GitHub"
-    };
-    let reminder = if platform == "slack" {
-        " For a channel listener, also remind them the Cursor bot must be in the channel (/invite @Cursor) or messages there can't reach it."
-    } else {
-        ""
-    };
-    format!(
-        "[{display_name} is now connected to the user's Cursor account — {display_name} listener routines can fire. Your first action is a SendMessage telling the user it's connected, then pick up whatever you paused (e.g. finish or re-check the listener routine you were setting up).{reminder} Remember: nothing reaches the user unless it's inside a SendMessage.]"
-    )
-}
 
 pub fn build_hidden_handoff_resume_send_args(
     agent_id: &str,
@@ -211,37 +175,7 @@ pub fn box_handoff_resume_prompt(trigger: &str) -> &'static str {
     }
 }
 
-pub fn build_box_handoff_resume_send_args(
-    agent_id: &str,
-    session_key: &str,
-    trigger: &str,
-    now_ms: u64,
-) -> Value {
-    build_hidden_handoff_resume_send_args(
-        agent_id,
-        session_key,
-        box_handoff_resume_prompt(trigger),
-        "box-handoff-resume",
-        now_ms,
-    )
-}
 
-pub fn settle_box_handoff_state(
-    sessions: &ProductionSessionWorkers,
-    agent_id: &str,
-    request_id: &str,
-    resolution: &str,
-) -> Result<BoxHandoffSettlement, String> {
-    let awaiting_cleared = sessions
-        .set_agent_awaiting_user_response(agent_id, None)
-        .unwrap_or(false);
-    let resolved_entry =
-        resolve_box_request_entry(sessions, agent_id, request_id, resolution)?;
-    Ok(BoxHandoffSettlement {
-        awaiting_cleared,
-        resolved_entry,
-    })
-}
 
 pub fn settle_box_handoff_state_with_sink(
     sessions: &ProductionSessionWorkers,

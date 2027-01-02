@@ -638,14 +638,6 @@ fn current_unix_ms() -> u64 {
     Utc::now().timestamp_millis().max(0) as u64
 }
 
-/// Explicitly shuts down all cached stdio LSP servers managed by the file post-edit hook.
-pub async fn shutdown_shared_lsp_manager() {
-    if let Some(mgr_arc) = SHARED_LSP_MANAGER.get() {
-        let mgr = mgr_arc.lock().await;
-        mgr.shutdown_all().await;
-    }
-    SHARED_LSP_LAST_USED_MS.store(0, Ordering::Relaxed);
-}
 
 fn spawn_shared_lsp_idle_reaper() {
     if SHARED_LSP_REAPER_ACTIVE

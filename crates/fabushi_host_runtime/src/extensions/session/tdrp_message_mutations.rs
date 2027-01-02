@@ -17,27 +17,6 @@ impl ProductionSessionWorkers {
         )
     }
 
-    pub fn append_human_message_with_topic(
-        &self,
-        conversation_id: &str,
-        text: &str,
-        client_nonce: &str,
-        composed_at_ms: Option<f64>,
-        reply_to_id: Option<&str>,
-        attachments: &[serde_json::Value],
-        topic_id: Option<&str>,
-    ) -> Result<serde_json::Value, String> {
-        self.append_human_message_with_topic_and_queue_origin(
-            conversation_id,
-            text,
-            client_nonce,
-            composed_at_ms,
-            reply_to_id,
-            attachments,
-            topic_id,
-            false,
-        )
-    }
 
     pub fn append_human_message_with_topic_and_queue_origin(
         &self,

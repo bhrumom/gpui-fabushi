@@ -3,7 +3,6 @@ use super::group_chat::{
     build_group_turn_prompt,
 };
 
-pub const REMOTE_MEMBER_TURN_TIMEOUT_MS: u64 = 600_000;
 pub const REMOTE_TURN_MESSAGE_LIMIT: usize = 24;
 pub const REMOTE_TURN_TEXT_MAX_LENGTH: usize = 8_000;
 const REMOTE_TURN_NAME_MAX_LENGTH: usize = 120;
@@ -33,12 +32,6 @@ fn clamp_block(value: &str, max: usize) -> String {
     take_chars(value.trim(), max)
 }
 
-pub fn resolve_shared_room_box_tools_enabled(override_value: Option<&str>) -> bool {
-    match override_value {
-        Some(value) if !value.is_empty() => value != "0" && !value.eq_ignore_ascii_case("false"),
-        _ => true,
-    }
-}
 
 pub fn build_shared_room_guardrail_prompt(host_name: &str, is_foreign_host: bool) -> String {
     let audience = if is_foreign_host {
@@ -75,30 +68,6 @@ pub struct XuserTurnMessage {
     pub is_self: bool,
 }
 
-pub fn to_xuser_turn_messages(history: &[GroupMessage], member_id: &str) -> Vec<XuserTurnMessage> {
-    let start = history.len().saturating_sub(REMOTE_TURN_MESSAGE_LIMIT);
-    history[start..]
-        .iter()
-        .map(|message| match &message.speaker {
-            GroupSpeaker::User { name } => XuserTurnMessage {
-                speaker_kind: XuserSpeakerKind::Human,
-                speaker_name: name
-                    .as_deref()
-                    .map(|value| clamp_line(value, REMOTE_TURN_NAME_MAX_LENGTH))
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| "User".to_string()),
-                text: clamp_block(&message.content, REMOTE_TURN_TEXT_MAX_LENGTH),
-                is_self: false,
-            },
-            GroupSpeaker::Member { id, name } => XuserTurnMessage {
-                speaker_kind: XuserSpeakerKind::Agent,
-                speaker_name: clamp_line(name, REMOTE_TURN_NAME_MAX_LENGTH),
-                text: clamp_block(&message.content, REMOTE_TURN_TEXT_MAX_LENGTH),
-                is_self: id == member_id,
-            },
-        })
-        .collect()
-}
 
 pub fn from_xuser_turn_messages(
     messages: &[XuserTurnMessage],
@@ -138,33 +107,4 @@ pub struct RemoteMemberTurnPrompts {
     pub prompt: String,
 }
 
-pub fn build_remote_member_turn_prompts(
-    member: &GroupMember,
-    group: &GroupDescription,
-    peers: &[GroupMember],
-    host_name: &str,
-    new_messages: &[XuserTurnMessage],
-) -> RemoteMemberTurnPrompts {
-    RemoteMemberTurnPrompts {
-        system_prompt: format!(
-            "{}{}",
-            build_group_member_system_prompt(member, group, peers, true),
-            build_shared_room_guardrail_prompt(host_name, true)
-        ),
-        prompt: build_group_turn_prompt(
-            member,
-            group,
-            peers,
-            &from_xuser_turn_messages(new_messages, &member.id),
-        ),
-    }
-}
 
-pub fn clamp_guest_name(name: &str) -> String {
-    let clamped = clamp_line(name, REMOTE_TURN_NAME_MAX_LENGTH);
-    if clamped.is_empty() {
-        "Someone".to_string()
-    } else {
-        clamped
-    }
-}

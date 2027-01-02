@@ -138,20 +138,6 @@ pub fn get_outline_tool_call_summary(tool_call: &OutlineToolCall) -> Option<Stri
     None
 }
 
-pub fn get_tool_call_activity_args(tool_call: &OutlineToolCall) -> Option<String> {
-    let raw = serde_json::to_string(tool_call.activity_args.as_ref()?).ok()?;
-    if matches!(raw.as_str(), "{}" | "\"\"" | "[]" | "null") {
-        return None;
-    }
-    if raw.chars().count() <= MAX_TOOL_ACTIVITY_ARGS_CHARS {
-        return Some(raw);
-    }
-    let prefix = raw
-        .chars()
-        .take(MAX_TOOL_ACTIVITY_ARGS_CHARS)
-        .collect::<String>();
-    Some(format!("{prefix}\n… (truncated)"))
-}
 
 pub fn is_failed_task_tool_call(tool_call: &OutlineToolCall) -> bool {
     tool_call.case.as_deref() == Some("taskToolCall")
@@ -282,11 +268,3 @@ pub fn derive_outline_turns_from_conversation_state(
     output
 }
 
-pub fn derive_outline_from_conversation_state(
-    turns: &[ConversationTurnInput],
-) -> Vec<OutlineItem> {
-    derive_outline_turns_from_conversation_state(turns)
-        .into_iter()
-        .flat_map(|turn| turn.items)
-        .collect()
-}

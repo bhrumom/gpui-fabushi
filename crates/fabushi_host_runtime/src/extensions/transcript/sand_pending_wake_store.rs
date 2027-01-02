@@ -233,29 +233,6 @@ impl SandPendingWakeStore {
             .any(|entry| marker_key_matches(entry, agent_id, kind, work_id))
     }
 
-    pub fn clear_one(
-        &self,
-        agent_id: &str,
-        kind: PendingWakeKind,
-        work_id: &str,
-    ) -> bool {
-        let _guard = self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let existing = self.read_pending_unlocked();
-        let remaining = existing
-            .iter()
-            .filter(|entry| !marker_key_matches(entry, agent_id, kind, work_id))
-            .cloned()
-            .collect::<Vec<_>>();
-        if remaining.len() == existing.len() {
-            return false;
-        }
-        if remaining.is_empty() {
-            let _ = self.delete_unlocked();
-            true
-        } else {
-            self.write_unlocked(&remaining).is_ok()
-        }
-    }
 
     pub fn clear_if_matches(&self, marker: &DurablePendingWakeMarker) -> bool {
         let _guard = self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

@@ -462,45 +462,6 @@ impl ChatSidebar {
         popped
     }
 
-    /// Toggles a recipient chip: removes it if already selected, otherwise adds it.
-    /// Returns `true` if the chip is now selected.
-    pub fn toggle_compose_recipient(&mut self, chip: ComposeRecipientChip) -> bool {
-        let already_selected = if chip.user_id > 0 {
-            self.compose_draft
-                .selected_recipients
-                .iter()
-                .any(|existing| existing.user_id == chip.user_id)
-        } else if let Some(ref un) = chip.username {
-            self.compose_draft
-                .selected_recipients
-                .iter()
-                .any(|existing| {
-                    existing
-                        .username
-                        .as_deref()
-                        .is_some_and(|e| e.eq_ignore_ascii_case(un))
-                })
-        } else {
-            false
-        };
-        if already_selected {
-            if chip.user_id > 0 {
-                self.remove_compose_recipient(chip.user_id);
-            } else if let Some(ref un) = chip.username {
-                self.compose_draft.selected_recipients.retain(|existing| {
-                    !existing
-                        .username
-                        .as_deref()
-                        .is_some_and(|e| e.eq_ignore_ascii_case(un))
-                });
-                self.compose_draft.highlighted_index = 0;
-                self.compose_draft.creation_error = None;
-            }
-            false
-        } else {
-            self.add_compose_recipient(chip)
-        }
-    }
 
     /// Opens compose directly in multi-select group mode (`⌘⇧N` or "New Group" action).
     /// Preserves any already-selected chips if compose was already open.
@@ -736,11 +697,6 @@ impl ChatSidebar {
             .any(|chip| chip.is_bot)
     }
 
-    pub fn set_compose_recipient_query(&mut self, query: impl Into<String>) {
-        self.compose_recipient_query = query.into();
-        self.compose_draft.highlighted_index = 0;
-        self.compose_draft.menu_open = true;
-    }
 
     pub fn move_compose_highlight(&mut self, delta: isize, total: usize) {
         if total == 0 {
@@ -761,13 +717,6 @@ impl ChatSidebar {
         }
     }
 
-    pub fn active_creation_field_text(&self) -> String {
-        match self.active_creation_field {
-            CreationInputField::PrimaryName => self.creation_primary_input.clone(),
-            CreationInputField::SecondaryHandle => self.creation_secondary_input.clone(),
-            CreationInputField::TertiaryPromptOrPhone => self.creation_tertiary_input.clone(),
-        }
-    }
 
     pub fn push_creation_text(&mut self, text: &str) {
         self.creation_field_mut().push_str(text);

@@ -18,10 +18,6 @@ impl IvNavigationBar {
         }
     }
 
-    pub fn set_navigation_state(&mut self, can_back: bool, can_forward: bool) {
-        self.can_back = can_back;
-        self.can_forward = can_forward;
-    }
 }
 
 impl Render for IvNavigationBar {

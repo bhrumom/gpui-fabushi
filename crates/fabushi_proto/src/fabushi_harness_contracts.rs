@@ -149,113 +149,36 @@ pub struct FabushiProviderUnavailableDto {
 // ---------------------------------------------------------------------------
 
 pub type FabushiErrorDetail = orca_contracts::OrcaErrorDetail;
-pub type FabushiErrorEnvelope = orca_contracts::OrcaErrorEnvelope;
 pub type FabushiRpcRequest = orca_contracts::OrcaRpcRequest;
 pub type FabushiRpcResponse = orca_contracts::OrcaRpcResponse;
 pub type FabushiCallerScope = orca_contracts::OrcaCallerScope;
-pub type FabushiRpcErrorPayload = orca_contracts::OrcaRpcErrorPayload;
 
 // ---------------------------------------------------------------------------
 // 3. Canonical Agent Fleet, Memory & Tidy-Up Contracts
 // ---------------------------------------------------------------------------
 
 pub type FabushiCreateAgentRequest = orca_contracts::OrcaCreateBotRequest;
-pub type FabushiUpdateAgentRequest = orca_contracts::OrcaUpdateBotRequest;
-pub type FabushiDeleteAgentResponse = orca_contracts::OrcaDeleteBotResponse;
-pub type FabushiAgentFromTemplateRequest = orca_contracts::OrcaFromTemplateRequest;
-pub type FabushiAgentMemberRemovalDto = orca_contracts::OrcaBotMemberRemovalDto;
-pub type FabushiAgentConnectorPatchDto = orca_contracts::OrcaBotConnectorPatchDto;
-pub type FabushiAgentOfferAnswerUpdateDto = orca_contracts::OrcaBotOfferAnswerUpdateDto;
 
-pub type FabushiMemoryWriteRequest = orca_contracts::OrcaMemoryWriteRequest;
-pub type FabushiMemoryForgetRequest = orca_contracts::OrcaMemoryForgetRequest;
-pub type FabushiMemoryUndoRequest = orca_contracts::OrcaMemoryUndoRequest;
-pub type FabushiTidyUpConfigureDto = orca_contracts::OrcaTidyUpConfigureDto;
-pub type FabushiTidyUpRequest = orca_contracts::OrcaTidyUpRequest;
-pub type FabushiTidyUpUndoRequest = orca_contracts::OrcaTidyUpUndoRequest;
 
 // ---------------------------------------------------------------------------
 // 4. Canonical Workspace, Items, Groups, Chat & Orchestration Contracts
 // ---------------------------------------------------------------------------
 
-pub type FabushiCreateItemRequest = orca_contracts::OrcaCreateItemRequest;
-pub type FabushiUpdateItemRequest = orca_contracts::OrcaUpdateItemRequest;
-pub type FabushiItemCommentRequest = orca_contracts::OrcaItemCommentRequest;
-pub type FabushiItemSnoozeRequest = orca_contracts::OrcaItemSnoozeRequest;
-pub type FabushiLookAroundPatchDto = orca_contracts::OrcaLookAroundPatchDto;
-pub type FabushiLookAroundRequest = orca_contracts::OrcaLookAroundRequest;
-pub type FabushiUpNextActionRequest = orca_contracts::OrcaUpNextActionRequest;
 
-pub type FabushiCreateAgentChatRequest = orca_contracts::OrcaCreateBotChatRequest;
-pub type FabushiAgentChatReplyRequest = orca_contracts::OrcaBotChatReplyRequest;
-pub type FabushiCreateGroupRequest = orca_contracts::OrcaCreateGroupRequest;
-pub type FabushiCreateGroupThreadRequest = orca_contracts::OrcaCreateGroupThreadRequest;
-pub type FabushiSendGroupMessageRequest = orca_contracts::OrcaSendGroupMessageRequest;
-pub type FabushiHandOverRequest = orca_contracts::OrcaHandOverRequest;
-pub type FabushiChatTreeRequest = orca_contracts::OrcaChatTreeRequest;
 
-/// Canonical workspace lease / worktree descriptor for `/api/v1/fabushi/worktrees/*`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FabushiWorkspaceSummaryDto {
-    pub workspace_id: String,
-    pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    pub lease_kind: String,
-    pub active: bool,
-}
 
-/// Canonical orchestration run summary for `/api/v1/fabushi/orchestration/*`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FabushiOrchestrationSummaryDto {
-    pub run_id: String,
-    pub status: String,
-    pub total_tasks: usize,
-    pub completed_tasks: usize,
-    pub pending_gates: usize,
-}
 
 // ---------------------------------------------------------------------------
 // 5. Canonical Approval, Access, Relay, Package & Share Contracts
 // ---------------------------------------------------------------------------
 
-pub type FabushiCreateAccessRequest = orca_contracts::OrcaCreateAccessRequest;
-pub type FabushiDecideAccessRequest = orca_contracts::OrcaDecideAccessRequest;
-pub type FabushiPackageExportRequest = orca_contracts::OrcaPackageExportRequest;
-pub type FabushiPackageImportRequest = orca_contracts::OrcaPackageImportRequest;
-pub type FabushiShareSealRequest = orca_contracts::OrcaShareSealRequest;
-pub type FabushiShareOpenRequest = orca_contracts::OrcaShareOpenRequest;
-pub type FabushiImportRootsDto = orca_contracts::OrcaImportRootsDto;
-pub type FabushiImportDiscoverRequest = orca_contracts::OrcaImportDiscoverRequest;
 
-pub type FabushiRelayStartResponse = orca_contracts::OrcaRelayStartResponse;
-pub type FabushiRelayStatusResponse = orca_contracts::OrcaRelayStatusResponse;
-pub type FabushiRelayToolAuthDto = orca_contracts::OrcaRelayToolAuthDto;
-pub type FabushiRelayOAuthSeedDto = orca_contracts::OrcaRelayOAuthSeedDto;
-pub type FabushiRelayRegisterToolRequest = orca_contracts::OrcaRelayRegisterToolRequest;
-pub type FabushiRelayRegisterGrantRequest = orca_contracts::OrcaRelayRegisterGrantRequest;
-pub type FabushiRelayRevokeRequest = orca_contracts::OrcaRelayRevokeRequest;
 
-/// Canonical approval decision request for host-enforced tool/gate approvals.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FabushiApprovalDecisionRequest {
-    pub approval_id: String,
-    pub decision: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
 
 // ---------------------------------------------------------------------------
 // 6. Canonical Webhook, Automation & IM Bridge Contracts
 // ---------------------------------------------------------------------------
 
-pub type FabushiWebhookCreateRequest = orca_contracts::OrcaWebhookCreateRequest;
-pub type FabushiWebhookPatchRequest = orca_contracts::OrcaWebhookPatchRequest;
-pub type FabushiAutomationCreateRequest = orca_contracts::OrcaAutomationCreateRequest;
-pub type FabushiAutomationPatchRequest = orca_contracts::OrcaAutomationPatchRequest;
-pub type FabushiWatchPrRequest = orca_contracts::OrcaWatchPrRequest;
-pub type FabushiImLinkRequest = orca_contracts::OrcaTelegramLinkRequest;
-pub type FabushiImCardPostRequest = orca_contracts::OrcaTelegramCardPostRequest;
 
 // ---------------------------------------------------------------------------
 // 7. Canonical Personal Editorial Feed ("动态") Contracts (`/api/v1/fabushi/feed/*`)

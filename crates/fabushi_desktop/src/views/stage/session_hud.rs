@@ -208,42 +208,10 @@ impl SessionHudState {
         };
     }
 
-    /// Records completed/in-flight turn step timings and recomputes weighted TPS
-    /// via [`TurnTpsCalculator::compute`], excluding TTFT and tool wait time.
-    pub fn record_step_timings(&mut self, steps: Vec<StepTiming>) -> Option<f64> {
-        self.step_timings = steps;
-        self.tps = TurnTpsCalculator::compute(&self.step_timings);
-        self.tps
-    }
 
-    pub fn turn_tps(&self) -> Option<f64> {
-        self.tps
-    }
 
-    pub fn set_cost_usd(&mut self, cost_usd: f64) {
-        self.cost_usd = if cost_usd.is_finite() && cost_usd >= 0.0 {
-            cost_usd
-        } else {
-            0.0
-        };
-    }
 
-    pub fn set_quota(&mut self, quota: Option<QuotaPillState>) {
-        self.quota = quota;
-    }
 
-    pub fn set_lsp_diagnostics(
-        &mut self,
-        errors: usize,
-        warnings: usize,
-        server_name: Option<String>,
-    ) {
-        self.lsp_diagnostics = LspDiagnosticsSummary {
-            errors,
-            warnings,
-            server_name,
-        };
-    }
 
     pub fn sync_run_state(&mut self, run_state: SessionRunState) {
         self.run_state = run_state;

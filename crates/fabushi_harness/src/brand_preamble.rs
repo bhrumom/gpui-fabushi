@@ -22,24 +22,6 @@ pub fn fence_quoted_text(text: &str) -> String {
     format!("{}\n{text}\n{}", "<".repeat(width), ">".repeat(width))
 }
 
-/// Wraps `text` in a dynamic markdown backtick fence longer than any backtick run in `text`.
-pub fn dynamic_backtick_fence(text: &str) -> String {
-    let mut longest = 0usize;
-    let mut current = 0usize;
-    for ch in text.chars() {
-        if ch == '`' {
-            current += 1;
-            if current > longest {
-                longest = current;
-            }
-        } else {
-            current = 0;
-        }
-    }
-    let width = (longest + 1).max(3);
-    let fence = "`".repeat(width);
-    format!("{fence}markdown\n{text}\n{fence}")
-}
 
 /// Sanitizes an inline untrusted label by stripping `[`, `]`, `\r`, `\n`, collapsing
 /// whitespace runs to a single space, trimming, and truncating to `max_chars` Unicode scalars.

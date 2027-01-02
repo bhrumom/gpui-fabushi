@@ -362,42 +362,9 @@ impl TdesktopThemePalette {
         Self::rgba_with_alpha(self.service_pill_bg, alpha)
     }
 
-    /// Translucent idle scrollbar thumb color.
-    pub fn scrollbar_rgba(&self) -> Rgba {
-        let alpha = if self.mode.is_dark() { 0.28 } else { 0.34 };
-        Self::rgba_with_alpha(self.scrollbar_bg, alpha)
-    }
 
-    /// Translucent hovered scrollbar thumb color.
-    pub fn scrollbar_hover_rgba(&self) -> Rgba {
-        let alpha = if self.mode.is_dark() { 0.48 } else { 0.55 };
-        Self::rgba_with_alpha(self.scrollbar_hover_bg, alpha)
-    }
 
-    /// Subtle drop-shadow color for floating menus, popovers, and modal boxes.
-    pub fn shadow_rgba(&self) -> Rgba {
-        let alpha = if self.mode.is_dark() { 0.42 } else { 0.16 };
-        Self::rgba_with_alpha(self.shadow_fg, alpha)
-    }
 
-    /// Converts this semantic palette into legacy [`PaletteTokens`] for existing widgets/tests.
-    pub fn to_palette_tokens(&self) -> PaletteTokens {
-        PaletteTokens {
-            window_bg: rgb(self.window_bg),
-            window_fg: rgb(self.text_primary),
-            active: rgb(self.accent),
-            bubble_in_bg: rgb(self.msg_in_bg),
-            bubble_in_fg: rgb(self.text_primary),
-            bubble_out_bg: rgb(self.msg_out_bg),
-            bubble_out_fg: rgb(self.msg_out_fg),
-            sidebar_bg: rgb(self.dialogs_bg),
-            sidebar_active: rgb(self.dialogs_active_bg),
-            sidebar_hover: rgb(self.dialogs_hover_bg),
-            unread_badge_bg: rgb(self.unread_badge_bg),
-            unread_badge_fg: rgb(self.unread_badge_fg),
-            unread_badge_muted: rgb(self.muted_badge_bg),
-        }
-    }
 
     /// Parses `.tdesktop-theme` color definitions (`key: #rrggbb;` / aliases) into `0xRRGGBB`.
     pub fn parse_tdesktop_theme_colors(content: &str) -> HashMap<String, u32> {

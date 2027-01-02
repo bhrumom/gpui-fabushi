@@ -446,13 +446,3 @@ pub use imp::{
     sck_capture_display_ex, set_draw_visible_to_capture,
 };
 
-/// Helper returning `Ok(())` when Accessibility permission is active on the current host.
-pub fn ensure_accessibility_permission() -> EngineResult<()> {
-    if is_accessibility_trusted() {
-        Ok(())
-    } else {
-        Err(RemoteEngineError::PermissionDenied(
-            "Accessibility permission required in System Settings > Privacy & Security".to_string(),
-        ))
-    }
-}

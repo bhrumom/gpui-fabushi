@@ -2020,12 +2020,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "diff"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
-
-[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2232,23 +2226,19 @@ name = "e2e_suite"
 version = "3.0.0-beta.7"
 dependencies = [
  "anyhow",
- "async-trait",
  "axum",
  "bot-browser",
  "chacha20poly1305",
  "chrono",
- "ed25519-dalek",
  "fabushi_agent",
  "fabushi_client",
  "fabushi_community",
  "fabushi_core",
  "fabushi_desktop",
- "fabushi_media",
  "fabushi_miniapp",
  "fabushi_proto",
  "fabushi_server",
  "fabushi_test_harness",
- "fabushi_webrtc",
  "futures",
  "gpui",
  "hkdf",
@@ -2260,11 +2250,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.24.0",
- "tower",
- "tower-http",
  "uuid",
  "x25519-dalek",
 ]
@@ -2612,7 +2599,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
- "tower",
  "tracing-subscriber",
  "zip",
 ]
@@ -4982,14 +4968,11 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "notify",
- "pbjson",
  "pbjson-types",
  "percent-encoding",
- "pretty_assertions",
  "prost",
  "prost-types",
  "qrcode",
- "rcgen",
  "regex",
  "reqwest",
  "rusqlite",
@@ -5003,7 +4986,6 @@ dependencies = [
  "tar",
  "thiserror 2.0.21",
  "tokio",
- "tungstenite 0.30.0",
  "unicode-normalization",
  "url",
  "uuid",
@@ -5016,7 +4998,6 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
- "pretty_assertions",
  "rcgen",
  "rustls",
  "rustls-pemfile",
@@ -6368,16 +6349,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
-]
-
-[[package]]
-name = "pretty_assertions"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ae130e2f271fbc2ac3a40fb1d07180839cdbbe443c7a27e1e3c13c5cac0116d"
-dependencies = [
- "diff",
- "yansi",
 ]
 
 [[package]]
@@ -9026,11 +8997,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.3",
- "rustls",
- "rustls-pki-types",
  "sha1 0.11.0",
  "thiserror 2.0.21",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -10772,12 +10740,6 @@ name = "y4m"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
-
-[[package]]
-name = "yansi"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
 name = "yasna"

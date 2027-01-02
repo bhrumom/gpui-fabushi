@@ -2,4 +2,3 @@
 pub use crate::mtproto::sender::*;
 pub use crate::mtproto::mtproto_concurrent_sender::*;
 
-pub type RpcSender = Sender;

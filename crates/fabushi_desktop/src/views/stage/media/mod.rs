@@ -123,15 +123,6 @@ impl MediaFileStatus {
     pub const STATUS_ALREADY_DOWNLOADED: i64 = -15; // 0xFFFFFFF1LL
     pub const STATUS_FAILED: i64 = -14; // 0xFFFFFFF2LL
 
-    pub fn to_status_size(&self) -> i64 {
-        match self {
-            Self::NotDownloaded => Self::STATUS_NOT_DOWNLOADED,
-            Self::Downloaded => Self::STATUS_ALREADY_DOWNLOADED,
-            Self::Failed => Self::STATUS_FAILED,
-            Self::Downloading { loaded_bytes, .. } => *loaded_bytes as i64,
-            Self::Played { seconds, .. } => -((*seconds as i64) + 1),
-        }
-    }
 
     pub fn from_status_size(code: i64, total_bytes: u64, duration: u32) -> Self {
         if code == Self::STATUS_NOT_DOWNLOADED {

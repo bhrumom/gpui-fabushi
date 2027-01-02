@@ -1385,11 +1385,6 @@ impl Avatar {
         self
     }
 
-    pub fn with_color_spec(mut self, color_spec: impl Into<String>) -> Self {
-        let s = color_spec.into();
-        self.color_spec = if s.trim().is_empty() { None } else { Some(s) };
-        self
-    }
 
     pub fn with_persona_state(mut self, persona_state: GrokPersonaState) -> Self {
         self.persona_state = persona_state;

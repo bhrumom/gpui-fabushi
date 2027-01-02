@@ -457,33 +457,6 @@ impl RemoteControlHub {
         Ok(current_epoch)
     }
 
-    pub fn touch_session(
-        &self,
-        session_id: &str,
-        active_tool: Option<String>,
-        rtt_ms: Option<u32>,
-        fps: Option<u32>,
-    ) -> bool {
-        let mut guard = self.sessions.write();
-        let Some(entry) = guard.get_mut(session_id) else {
-            return false;
-        };
-        let sess = &mut entry.dto;
-        sess.last_activity_ms = chrono::Utc::now().timestamp_millis();
-        if active_tool.is_some() {
-            sess.active_tool = active_tool;
-        }
-        if rtt_ms.is_some() {
-            sess.rtt_ms = rtt_ms;
-        }
-        if fps.is_some() {
-            sess.fps = fps;
-        }
-        let _ = self
-            .event_tx
-            .send(ControlHubEvent::SessionUpdated(sess.clone()));
-        true
-    }
 
     pub fn list_sessions(&self) -> Vec<RemoteSessionDto> {
         let mut list: Vec<_> = self

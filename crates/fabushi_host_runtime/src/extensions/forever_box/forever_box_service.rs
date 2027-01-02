@@ -134,33 +134,13 @@ impl ForeverBoxService {
         }
     }
 
-    pub fn disk_pressure_level(&self) -> Option<DiskPressureLevel> {
-        self.disk_pressure_watch
-            .lock()
-            .ok()
-            .and_then(|watch| watch.as_ref().and_then(DiskPressureWatch::level))
-    }
 
-    pub fn disk_pressure_reminder_episodes(
-        &self,
-    ) -> Option<Arc<DiskPressureReminderEpisodes>> {
-        self.disk_pressure_watch
-            .lock()
-            .ok()
-            .and_then(|watch| watch.as_ref().map(DiskPressureWatch::reminder_episodes))
-    }
 
-    pub fn is_auto_update_enabled(&self) -> bool {
-        self.auto_update_enabled
-    }
 
     pub fn set_busy(&self, busy: bool) {
         self.busy.store(busy, Ordering::Release);
     }
 
-    pub fn refresh_image_update_available(&self) -> Result<bool, ForeverBoxServiceError> {
-        self.refresh_image_update_available_for("manual")
-    }
 
     pub fn refresh_image_update_available_for(
         &self,
@@ -251,59 +231,6 @@ impl ForeverBoxService {
         self.recreate(agent_id, true, force)
     }
 
-    pub fn auto_update_now(&self) -> Result<RecreateSandBoxResponse, ForeverBoxServiceError> {
-        if !self.is_in_box {
-            return Ok(RecreateSandBoxResponse {
-                started: false,
-                reason: Some("not-in-box".into()),
-            });
-        }
-        if !self.auto_update_enabled {
-            return Ok(RecreateSandBoxResponse {
-                started: false,
-                reason: Some("auto-update-disabled".into()),
-            });
-        }
-        if self.busy.load(Ordering::Acquire) {
-            return Ok(RecreateSandBoxResponse {
-                started: false,
-                reason: Some("busy".into()),
-            });
-        }
-        if self.update_in_flight.swap(true, Ordering::AcqRel) {
-            return Ok(RecreateSandBoxResponse {
-                started: false,
-                reason: Some("update-in-flight".into()),
-            });
-        }
-        let result = (|| {
-            let available = match self.refresh_image_update_available_for("pre_hibernation") {
-                Ok(available) => available,
-                Err(_) => {
-                    return Ok(RecreateSandBoxResponse {
-                        started: false,
-                        reason: Some("staleness-check-failed".into()),
-                    });
-                }
-            };
-            if !available {
-                return Ok(RecreateSandBoxResponse {
-                    started: false,
-                    reason: Some("no-update-required".into()),
-                });
-            }
-            self.report_recreate_decided("hibernation_auto_update");
-            match self.lifecycle.recreate_in_box(true, None) {
-                Ok(result) => Ok(result),
-                Err(_) => Ok(RecreateSandBoxResponse {
-                    started: false,
-                    reason: Some("recreate-unavailable".into()),
-                }),
-            }
-        })();
-        self.update_in_flight.store(false, Ordering::Release);
-        result
-    }
 
     fn maybe_auto_update(&self, agent_id: &str, available: Option<bool>) {
         if !self.auto_update_enabled
@@ -364,17 +291,7 @@ impl ForeverBoxService {
         })
     }
 
-    pub fn release_agent(&self, agent_id: &str) {
-        self.box_.release_window(agent_id);
-    }
 
-    pub fn forget_disk_pressure_agent(&self, agent_id: &str) {
-        if let Ok(watch) = self.disk_pressure_watch.lock() {
-            if let Some(watch) = watch.as_ref() {
-                watch.reminder_episodes().forget_agent(agent_id);
-            }
-        }
-    }
 
     pub fn apply_environment(
         &self,

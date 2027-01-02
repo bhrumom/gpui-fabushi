@@ -84,12 +84,6 @@ impl FabushiServerOps {
         }
     }
 
-    /// Builder hook attaching a live [`FabushiBrowserRpcHandler`] (e.g. wired with
-    /// `ExtensionHub` and/or `BotBrowserOrchestrator`).
-    pub fn with_browser_rpc(self, handler: Arc<dyn FabushiBrowserRpcHandler>) -> Self {
-        self.set_browser_rpc(handler);
-        self
-    }
 
     /// Replaces the active [`FabushiBrowserRpcHandler`] atomically at runtime.
     pub fn set_browser_rpc(&self, handler: Arc<dyn FabushiBrowserRpcHandler>) {

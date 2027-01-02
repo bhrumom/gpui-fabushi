@@ -103,32 +103,7 @@ impl StreamAttemptRuntime {
         true
     }
 
-    /// Equivalent to the frozen reset-first-token-deadline hook. A reset is
-    /// ignored after output or after this attempt has been superseded.
-    pub fn reset_first_output_deadline(
-        &self,
-        generation: StreamAttemptGeneration,
-    ) -> bool {
-        if !self.is_current(generation)
-            || self.stream_output_produced.load(Ordering::Acquire)
-            || self.deadline_disarmed.load(Ordering::Acquire)
-        {
-            return false;
-        }
-        self.deadline_epoch.fetch_add(1, Ordering::AcqRel);
-        true
-    }
 
-    pub fn disarm_first_output_deadline(
-        &self,
-        generation: StreamAttemptGeneration,
-    ) -> bool {
-        if !self.is_current(generation) {
-            return false;
-        }
-        self.deadline_disarmed.store(true, Ordering::Release);
-        true
-    }
 
     pub fn deadline_epoch(
         &self,
@@ -265,9 +240,6 @@ impl StreamWatchdog {
         }
     }
 
-    pub fn mark_output(&mut self) {
-        self.first_output_seen = true;
-    }
 
     pub fn expired(&self) -> bool {
         !self.first_output_seen && self.started.elapsed() >= self.first_output_timeout

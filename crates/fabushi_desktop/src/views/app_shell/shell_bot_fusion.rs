@@ -2036,11 +2036,6 @@ impl ProfileCardMotionState {
         self.generation = self.generation.wrapping_add(1).max(1);
     }
 
-    /// Computes exact interpolated frame coordinates inside `#app-shell-chat-column` of width `stage_w`
-    /// using a default tall desktop viewport height (`800px`).
-    pub fn compute_frame(&self, stage_w: f32, now: std::time::Instant) -> ProfileMotionFrame {
-        self.compute_frame_for_viewport(stage_w, 800.0, true, now)
-    }
 
     /// Computes exact interpolated frame coordinates inside `#app-shell-chat-column` of dimensions
     /// `stage_w x stage_h`, adapting target height, compact mode, and shrunk-avatar landing position.
@@ -2239,12 +2234,6 @@ impl ShellBotFusionState {
         }
     }
 
-    /// Binds `active_side_panel_chat_id` if unset and switches if needed.
-    pub fn ensure_active_side_panel_chat(&mut self, chat_id: Option<u64>) {
-        if let Some(cid) = chat_id {
-            let _ = self.switch_side_panel_chat(cid);
-        }
-    }
 
     /// Read-only view of a specific chat/bot's isolated right-sidebar workspace.
     pub fn side_panel_for_chat(&self, chat_id: u64) -> Option<&OpenBotRightSidePanelState> {
@@ -15070,28 +15059,6 @@ impl AppShell {
             .into_any_element()
     }
 
-    /// Renders the single unified dockable OpenBot Right `SidePanel` (`UI-F15`),
-    /// eliminating Defect D11 (double side-by-side right drawers).
-    pub fn render_unified_openbot_side_panel(
-        &mut self,
-        pal: &TdesktopThemePalette,
-        workspace_avail_px: f32,
-        resolved_panel_width_px: f32,
-        effective_maximized: bool,
-        panel_height_px: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.render_unified_openbot_side_panel_with_occlusion(
-            pal,
-            workspace_avail_px,
-            resolved_panel_width_px,
-            effective_maximized,
-            panel_height_px,
-            false,
-            false,
-            cx,
-        )
-    }
 
     /// Renders the single unified dockable OpenBot Right `SidePanel` while accounting for
     /// shell-level occlusion so the native macOS fullscreen bot avatar overlay hides immediately
@@ -16720,37 +16687,6 @@ impl AppShell {
         }
     }
 
-    /// Captures the live avatar & activity state rendered by the fullscreen floating Bot dock
-    /// button so it mirrors the chat header avatar's identity, mood, step activity, and status label.
-    pub fn capture_full_view_bot_dock_avatar_snapshot(
-        &self,
-        cx: &App,
-    ) -> FullViewBotDockAvatarSnapshot {
-        let lang = self.active_lang_id();
-        let st = self.stage.read(cx);
-        let is_working = !st.bot_activity_state.trim().is_empty()
-            && !st.bot_activity_state.eq_ignore_ascii_case("idle");
-        let (mood, activity) =
-            crate::views::stage::openbot_stage_chrome::activity_str_to_openbot_mood(
-                &st.bot_activity_state,
-            );
-        let activity_label = is_working.then(|| st.format_bot_activity_label());
-        let bot_name = if st.chat_title.trim().is_empty() {
-            tr_str(lang, "AI 助手", "Assistant").to_string()
-        } else {
-            st.chat_title.clone()
-        };
-        FullViewBotDockAvatarSnapshot {
-            chat_id: st.active_chat_id.unwrap_or(0),
-            bot_name,
-            is_bot: st.is_bot_chat || st.active_fabushi_bot.is_some(),
-            is_group: st.is_effective_group_chat(),
-            is_working,
-            mood,
-            activity,
-            activity_label,
-        }
-    }
 
     /// Renders the 3-state Floating Bot Dock inside Fullscreen Tab View (`image_8.png`, `image_9.png`, `image_10.png`):
     /// - `ComposerBar`: bottom-center floating Bot input pill (click expands to `ExpandedChat`, `−` collapses to `MinimizedIcon`),

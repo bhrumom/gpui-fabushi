@@ -503,12 +503,6 @@ pub enum ChatsListResponse {
 }
 
 impl ChatsListResponse {
-    pub fn into_chats(self) -> Vec<ChatSummary> {
-        match self {
-            ChatsListResponse::Wrapped { chats, .. } => chats,
-            ChatsListResponse::List(chats) => chats,
-        }
-    }
 }
 
 fn deserialize_flexible_date<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>

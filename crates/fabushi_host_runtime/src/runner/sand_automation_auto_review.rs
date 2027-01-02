@@ -19,8 +19,6 @@ use super::sand_computer_auto_review::{
 };
 
 pub const SAND_AUTOMATION_WRITE_CLASSIFIER_TARGET_ACTION: &str = "sand_automation_write";
-pub const SAND_AUTOMATION_WRITE_CLASSIFIER_ERROR_REASON: &str =
-    "An error occurred while reviewing this routine. Please review manually.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomationReference {
@@ -133,68 +131,6 @@ pub fn build_sand_automation_write_risk_target_with_permissions(
     })
 }
 
-pub fn review_sand_automation_write<F>(
-    mode: SandAutoReviewMode,
-    target: &AutomationWriteTarget,
-    agent_id: &str,
-    controller: Option<&SandAutoReviewController>,
-    request_source: &str,
-    mut classify: F,
-) -> Result<AutomationReviewOutcome, AutoReviewClassifierError>
-where
-    F: FnMut(&Value, &str) -> Result<AutoReviewClassifierDecision, AutoReviewClassifierError>,
-{
-    if mode == SandAutoReviewMode::Off {
-        return Ok(AutomationReviewOutcome::Allowed);
-    }
-    let risk_target = build_sand_automation_write_risk_target(target);
-    if mode == SandAutoReviewMode::Shadow {
-        let _ = classify(&risk_target, "shadow");
-        return Ok(AutomationReviewOutcome::Allowed);
-    }
-    let decision = classify(&risk_target, "enforce")?;
-    match decision {
-        AutoReviewClassifierDecision::Allow => Ok(AutomationReviewOutcome::Allowed),
-        AutoReviewClassifierDecision::Reject { reason } => {
-            Ok(AutomationReviewOutcome::Blocked(reason))
-        }
-        AutoReviewClassifierDecision::Block {
-            reason,
-            proposed_rule,
-        } => {
-            let Some(controller) = controller else {
-                return Ok(AutomationReviewOutcome::Blocked(reason));
-            };
-            let summary = summarize_sand_automation_write_action(
-                &target.operation,
-                &target.spec.name,
-                &describe_trigger(&target.spec.trigger),
-                &target.spec.prompt,
-                Some(target.spec.is_enabled),
-                &target
-                    .referencing_routines
-                    .iter()
-                    .map(|routine| routine.name.clone())
-                    .collect::<Vec<_>>(),
-            );
-            let request = SandAutoReviewRequest {
-                agent_id: Some(agent_id.to_string()),
-                surface: SandAutoReviewSurface::AutomationWrite,
-                fingerprint: fingerprint_sand_auto_review_target(&risk_target),
-                reason: reason.clone(),
-                summary,
-                command: None,
-                proposed_rule,
-                expiry_policy: Some(
-                    super::sand_auto_review::sand_auto_review_approval_expiry_policy(
-                        request_source,
-                    ),
-                ),
-            };
-            settle(controller.request_approval(request), reason)
-        }
-    }
-}
 
 fn settle(
     outcome: SandAutoReviewRequestOutcome,
@@ -220,6 +156,3 @@ fn settle(
     })
 }
 
-pub fn default_automation_approval_expiry_policy(source: &str) -> SandAutoReviewExpiryPolicy {
-    super::sand_auto_review::sand_auto_review_approval_expiry_policy(source)
-}

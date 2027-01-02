@@ -58,14 +58,6 @@ pub fn tool_call_wrapper(payload: &serde_json::Map<String, Value>) -> Value {
     })
 }
 
-pub fn empty_tool_call() -> Value {
-    json!({
-        "tool": {
-            "case": "communicateUpdateToolCall",
-            "value": {}
-        }
-    })
-}
 
 pub fn encode_error(message: &str) -> String {
     let mut payload = serde_json::Map::new();
@@ -119,13 +111,6 @@ pub struct CommunicateActivity {
     pub target: Option<String>,
 }
 
-pub fn executing_tool_call(
-    tool_name: &str,
-    activity: Option<&CommunicateActivity>,
-) -> Value {
-    let mut payload = executing_payload(tool_name, activity);
-    tool_call_wrapper(&payload)
-}
 
 fn executing_payload(
     tool_name: &str,
@@ -231,21 +216,7 @@ pub fn render_result(result: &CommunicateResult) -> String {
     }
 }
 
-pub fn run_communicate_execution<F, E>(execute: F) -> CommunicateResult
-where
-    F: FnOnce() -> Result<String, E>,
-    E: std::fmt::Display,
-{
-    match execute() {
-        Ok(text) => build_success_result(text),
-        Err(error) => build_error_result(error.to_string()),
-    }
-}
 
-pub fn serialize_error(error: impl std::fmt::Display) -> Value {
-    let message = error.to_string();
-    completed_tool_call(&build_error_result(message))
-}
 
 pub trait CommunicateInteractionSink: Send + Sync {
     fn on_tool_call(

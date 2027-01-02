@@ -18,10 +18,6 @@ pub const MEMORY_QUARANTINE_FILE: &str = "MEMORY_QUARANTINE.json";
 pub const MEMORY_ROLLUP_FILE: &str = "MEMORY_ROLLUP.json";
 /// Maximum total proposals retained in the quarantine queue.
 pub const MAX_QUARANTINE_ITEMS: usize = 128;
-/// Maximum hierarchical rollup entries retained alongside `MEMORY.md`.
-pub const MAX_ROLLUP_ENTRIES: usize = 64;
-/// Maximum character budget for each consolidated rollup summary.
-pub const MAX_ROLLUP_SUMMARY_CHARS: usize = 1200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -884,33 +880,8 @@ impl MemoryManager {
     // Untrusted Group/Team Memory Quarantine & Hierarchical Rollup ("Dreaming")
     // =========================================================================
 
-    pub fn load_quarantine_queue(&self) -> Result<MemoryQuarantineQueue> {
-        let raw = self.read_blob(MEMORY_QUARANTINE_FILE, "memory_quarantine_json")?;
-        if raw.trim().is_empty() {
-            return Ok(MemoryQuarantineQueue::new());
-        }
-        serde_json::from_str::<MemoryQuarantineQueue>(&raw).map_err(|e| {
-            TelegramError::Serialization(format!("Invalid memory quarantine JSON: {e}"))
-        })
-    }
 
-    pub fn save_quarantine_queue(&self, queue: &MemoryQuarantineQueue) -> Result<()> {
-        let serialized = serde_json::to_string_pretty(queue)?;
-        self.write_blob(
-            MEMORY_QUARANTINE_FILE,
-            "memory_quarantine_json",
-            &serialized,
-        )
-    }
 
-    pub fn list_memory_rollups(&self) -> Result<Vec<MemoryRollupEntry>> {
-        let raw = self.read_blob(MEMORY_ROLLUP_FILE, "memory_rollup_json")?;
-        if raw.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        serde_json::from_str::<Vec<MemoryRollupEntry>>(&raw)
-            .map_err(|e| TelegramError::Serialization(format!("Invalid memory rollup JSON: {e}")))
-    }
 }
 
 /// Review status for an untrusted group/team memory proposal.
@@ -948,49 +919,6 @@ impl MemoryQuarantineQueue {
         Self::default()
     }
 
-    pub fn propose_from_group(
-        &mut self,
-        source_chat_id: i64,
-        proposed_by: impl Into<String>,
-        target: MemoryTarget,
-        content: impl Into<String>,
-    ) -> Result<QuarantinedMemoryProposal> {
-        let cleaned = MemoryManager::sanitize_entry(&content.into())?;
-        if let Some(existing) = self.proposals.iter().find(|p| {
-            p.status == QuarantineStatus::Pending
-                && p.target == target
-                && p.content.eq_ignore_ascii_case(&cleaned)
-        }) {
-            return Ok(existing.clone());
-        }
-
-        if self.proposals.len() >= MAX_QUARANTINE_ITEMS {
-            if let Some(resolved_pos) = self
-                .proposals
-                .iter()
-                .position(|p| p.status != QuarantineStatus::Pending)
-            {
-                self.proposals.remove(resolved_pos);
-            } else {
-                self.proposals.remove(0);
-            }
-        }
-
-        let proposal = QuarantinedMemoryProposal {
-            proposal_id: format!("mqp_{}", uuid::Uuid::new_v4().simple()),
-            source_chat_id,
-            proposed_by: proposed_by.into(),
-            target,
-            content: cleaned,
-            status: QuarantineStatus::Pending,
-            created_at_ms: now_ms(),
-            reviewed_by: None,
-            reviewed_at_ms: None,
-            review_note: None,
-        };
-        self.proposals.push(proposal.clone());
-        Ok(proposal)
-    }
 
     pub fn list_pending(&self) -> Vec<QuarantinedMemoryProposal> {
         self.proposals
@@ -1004,36 +932,6 @@ impl MemoryQuarantineQueue {
         self.proposals.iter().find(|p| p.proposal_id == proposal_id)
     }
 
-    pub fn approve_and_promote(
-        &mut self,
-        proposal_id: &str,
-        reviewer: impl Into<String>,
-        memory: &MemoryManager,
-    ) -> Result<(QuarantinedMemoryProposal, MemoryMutationResult)> {
-        let pos = self
-            .proposals
-            .iter()
-            .position(|p| p.proposal_id == proposal_id)
-            .ok_or_else(|| {
-                TelegramError::NotFound(format!("Quarantined proposal '{proposal_id}' not found"))
-            })?;
-        if self.proposals[pos].status != QuarantineStatus::Pending {
-            return Err(TelegramError::Validation(format!(
-                "Quarantined proposal '{proposal_id}' is already {:?}",
-                self.proposals[pos].status
-            )));
-        }
-
-        let target = self.proposals[pos].target;
-        let content = self.proposals[pos].content.clone();
-        let mutation = memory.add(target, &content)?;
-
-        let item = &mut self.proposals[pos];
-        item.status = QuarantineStatus::Approved;
-        item.reviewed_by = Some(reviewer.into());
-        item.reviewed_at_ms = Some(now_ms());
-        Ok((item.clone(), mutation))
-    }
 
     pub fn reject(
         &mut self,

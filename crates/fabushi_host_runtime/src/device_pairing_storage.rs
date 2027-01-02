@@ -542,23 +542,4 @@ impl DevicePairingOwner {
         }))
     }
 
-    pub fn handle_pairing_command(
-        &self,
-        method: &str,
-        args: &Value,
-    ) -> Result<Value, GatewayCommandError> {
-        match method {
-            "device.pair.request" => self.handle_pair_request(args),
-            "device.pair.status" => self.handle_pair_status(args),
-            "device.pair.approve" => self.handle_pair_approve(args),
-            "device.pair.reject" => self.handle_pair_reject(args),
-            "device.pair.list" => self.handle_pair_list(args),
-            "device.pair.revoke" => self.handle_pair_revoke(args),
-            "device.pair.rotateToken" => self.handle_pair_rotate_token(args),
-            "device.pair.setupCode" => self.handle_pair_setup_code(args),
-            _ => Err(GatewayCommandError::UnknownMethod(format!(
-                "Unknown device pairing method: {method}"
-            ))),
-        }
-    }
 }

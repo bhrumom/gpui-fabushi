@@ -107,10 +107,6 @@ impl PressureCpuProfiler {
         self
     }
 
-    pub fn with_on_captured(mut self, listener: Arc<dyn Fn(&Path) + Send + Sync>) -> Self {
-        self.on_captured = Some(listener);
-        self
-    }
 
     fn knobs(&self) -> EffectiveKnobs {
         let live = self
@@ -260,9 +256,6 @@ impl PressureCpuProfiler {
         self.state = CaptureState::Idle;
     }
 
-    pub fn is_profiling(&self) -> bool {
-        self.state == CaptureState::Profiling
-    }
 
     pub fn last_capture_started_at_ms(&self) -> Option<i64> {
         self.last_capture_started_at_ms

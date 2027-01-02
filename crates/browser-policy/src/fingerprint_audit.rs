@@ -88,13 +88,6 @@ impl FingerprintAuditReport {
             .any(|f| matches!(f.severity, AuditSeverity::Error | AuditSeverity::Critical))
     }
 
-    /// Returns all findings at or above `min_severity`.
-    pub fn findings_at_least(&self, min_severity: AuditSeverity) -> Vec<&FingerprintAuditFinding> {
-        self.findings
-            .iter()
-            .filter(|f| f.severity >= min_severity)
-            .collect()
-    }
 }
 
 /// Audits a [`FingerprintProfileSpec`] against 15+ cross-field anti-detect, security, and

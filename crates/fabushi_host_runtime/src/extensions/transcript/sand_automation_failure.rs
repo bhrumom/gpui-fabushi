@@ -1,6 +1,3 @@
-pub fn is_background_automation_trigger(trigger: &str) -> bool {
-    matches!(trigger, "schedule" | "event")
-}
 
 fn is_ascii_hex(byte: u8) -> bool {
     byte.is_ascii_hexdigit()

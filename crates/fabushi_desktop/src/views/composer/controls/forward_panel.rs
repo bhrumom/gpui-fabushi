@@ -6,11 +6,6 @@ use super::draft_options::ForwardOptions;
 use gpui::*;
 use serde::{Deserialize, Serialize};
 
-/// Version indicators from upstream C++
-/// Upstream: `constexpr auto kNameWithCaptionsVersion = -2;`
-/// Upstream: `constexpr auto kNameNoCaptionsVersion = -3;`
-pub const NAME_WITH_CAPTIONS_VERSION: i32 = -2;
-pub const NAME_NO_CAPTIONS_VERSION: i32 = -3;
 
 /// Forwarded message item description
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

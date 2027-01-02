@@ -487,9 +487,6 @@ impl GlobalTasksWorkspace {
         self.is_loading = false;
     }
 
-    pub fn sync_approvals(&mut self, requests: Vec<PendingToolApproval>) {
-        self.pending_approvals = requests;
-    }
 
     pub fn set_loading(&mut self, loading: bool, err: Option<String>) {
         self.is_loading = loading;
@@ -670,13 +667,6 @@ impl GlobalTasksWorkspace {
         }
     }
 
-    pub fn select_skill(&mut self, name: &str) {
-        if let Some(sk) = self.skills.iter().find(|s| s.name == name) {
-            self.selected_skill_name = Some(sk.name.clone());
-            self.skill_editor_name = sk.name.clone();
-            self.skill_editor_content = sk.content.clone();
-        }
-    }
 
     pub fn apply_text_key_to_active_input(&mut self, key: &str, key_char: Option<&str>) -> bool {
         let is_multiline = matches!(
@@ -868,15 +858,6 @@ impl Default for GlobalTasksWorkspace {
     }
 }
 
-pub fn localize_task_status<'a>(lang_id: &str, status: &'a str) -> &'a str {
-    match status.trim().to_ascii_lowercase().as_str() {
-        "pending" => tr_str(lang_id, "等待中", "pending"),
-        "running" => tr_str(lang_id, "运行中", "running"),
-        "completed" => tr_str(lang_id, "已完成", "completed"),
-        "failed" => tr_str(lang_id, "失败", "failed"),
-        _ => status,
-    }
-}
 
 impl Render for GlobalTasksWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

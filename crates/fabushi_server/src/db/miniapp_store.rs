@@ -160,14 +160,6 @@ pub struct BotApiUpdateRecord {
     pub created_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MiniAppUsageEventRecord {
-    pub user_id: i64,
-    pub app_id: String,
-    pub bot_user_id: i64,
-    pub last_launched_at: i64,
-    pub launch_count: i64,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserMiniAppRecord {

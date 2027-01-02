@@ -87,9 +87,6 @@ pub fn is_permanent_refusal(outcome: ReachabilityOutcome) -> bool {
     )
 }
 
-pub fn is_pre_dispatch(outcome: ReachabilityOutcome) -> bool {
-    matches!(outcome, ReachabilityOutcome::Refused | ReachabilityOutcome::Dns)
-}
 
 pub fn extract_gateway_error_message(body: &str) -> Option<String> {
     serde_json::from_str::<Value>(body)
@@ -107,16 +104,6 @@ pub struct GatewayEndpointChangedError {
     pub next: String,
 }
 
-pub fn with_auth(
-    headers: &BTreeMap<String, String>,
-    token: Option<&str>,
-) -> BTreeMap<String, String> {
-    let mut output = headers.clone();
-    if let Some(token) = token.filter(|token| !token.is_empty()) {
-        output.insert("authorization".into(), format!("Bearer {token}"));
-    }
-    output
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GatewayEvent {
@@ -384,27 +371,6 @@ impl CoordinatorGatewayClient {
         Ok(projection)
     }
 
-    pub fn dispatch_cloud_worker_doctor<F>(
-        &mut self,
-        args: Value,
-        dispatch: F,
-    ) -> Result<CloudWorkerDoctorProjection, GatewayDispatchError>
-    where
-        F: FnOnce(&GatewayConnection, &str, Value) -> Result<Value, GatewayDispatchError>,
-    {
-        let value = self.dispatch_command(CLOUD_WORKERS_DOCTOR_METHOD, args, dispatch)?;
-        let projection: CloudWorkerDoctorProjection = serde_json::from_value(value).map_err(|error| {
-            GatewayDispatchError::Command(SandGatewayCommandError::new(format!(
-                "cloud worker doctor projection is invalid: {error}"
-            )))
-        })?;
-        projection.validate().map_err(|error| {
-            GatewayDispatchError::Command(SandGatewayCommandError::new(format!(
-                "cloud worker doctor projection is invalid: {error}"
-            )))
-        })?;
-        Ok(projection)
-    }
 
     pub fn dispatch_cloud_worker_capabilities<F>(
         &mut self,

@@ -86,13 +86,6 @@ pub fn read_persisted_agent_origin(
     })
 }
 
-pub fn read_persisted_introduction_pending(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-) -> Result<bool, AgentDbProjectionError> {
-    let db = open_projection_db(db_path, busy_timeout_ms)?;
-    Ok(read_kv(&db, KV_INTRODUCTION)?.as_deref() == Some("1"))
-}
 
 pub fn read_persisted_agent_purpose(
     db_path: &Path,
@@ -126,47 +119,6 @@ pub fn read_persisted_conversation_partner_ids(
         .unwrap_or_default())
 }
 
-pub fn add_persisted_conversation_partner(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    partner_id: &str,
-) -> Result<bool, AgentDbProjectionError> {
-    let id = partner_id.trim();
-    if id.is_empty() {
-        return Ok(false);
-    }
-    let mut db = open_projection_db(db_path, busy_timeout_ms)?;
-    let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let own_id = read_metadata_json(&transaction)?
-        .and_then(|metadata| metadata.get("agentId").and_then(serde_json::Value::as_str).map(ToOwned::to_owned))
-        .unwrap_or_default();
-    if id == own_id {
-        transaction.rollback()?;
-        return Ok(false);
-    }
-    let current = transaction
-        .query_row(GET_KV_SQL, params![KV_PARTNERS], |row| row.get::<_, String>(0))
-        .optional()?;
-    let mut values = current
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .and_then(|value| value.as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|value| value.as_str().map(ToOwned::to_owned))
-        .collect::<std::collections::BTreeSet<_>>();
-    if !values.insert(id.to_string()) {
-        transaction.rollback()?;
-        return Ok(false);
-    }
-    transaction.execute(
-        SET_KV_SQL,
-        params![KV_PARTNERS, serde_json::to_string(&values.into_iter().collect::<Vec<_>>())?],
-    )?;
-    transaction.commit()?;
-    bump_db_write_generation(db_path);
-    Ok(true)
-}
 
 pub(crate) fn valid_agent_purpose(value: &str) -> bool {
     let mut chars = value.chars();
@@ -195,114 +147,8 @@ pub fn read_persisted_agent_name(
         }))
 }
 
-pub fn set_persisted_agent_id(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    agent_id: &str,
-) -> Result<bool, AgentDbProjectionError> {
-    let db = open_projection_db(db_path, busy_timeout_ms)?;
-    let Some(raw) = read_kv(&db, "metadata")? else {
-        return Ok(false);
-    };
-    let metadata_bytes = decode_hex(&raw).map_err(AgentDbProjectionError::MetadataHex)?;
-    let mut metadata: serde_json::Value = serde_json::from_slice(&metadata_bytes)?;
-    if metadata
-        .get("agentId")
-        .and_then(serde_json::Value::as_str)
-        == Some(agent_id)
-    {
-        return Ok(true);
-    }
-    let Some(object) = metadata.as_object_mut() else {
-        return Ok(false);
-    };
-    object.insert(
-        "agentId".into(),
-        serde_json::Value::String(agent_id.to_string()),
-    );
-    let next_raw = encode_hex(&serde_json::to_vec(&metadata)?);
-    let changed = db.execute(SET_KV_SQL, params!["metadata", next_raw])? > 0;
-    if changed {
-        bump_db_write_generation(db_path);
-        notify_agent_db_listeners(
-            db_path,
-            AgentDbListenerChannel::Metadata("agentId".into()),
-        );
-    }
-    Ok(changed)
-}
 
-/// Re-seed the owner-local session admission when an agent database is cloned.
-/// Cloning is a pre-admission setup operation: the copied source record belongs
-/// to the source agent and must never be reused by the new agent identity.
-pub fn reset_persisted_session_work_admission(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    agent_id: &str,
-) -> Result<bool, AgentDbProjectionError> {
-    let agent_id = agent_id.trim();
-    if agent_id.is_empty() {
-        return Err(AgentDbProjectionError::WorkAdmissionInvalid(
-            "cloned session admission requires an agent identity".into(),
-        ));
-    }
-    let mut db = open_projection_db(db_path, busy_timeout_ms)?;
-    let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let record = SessionWorkAdmissionRecord {
-        session_key: format!("agent:{agent_id}:main"),
-        session_id: agent_id.to_string(),
-        lifecycle_revision: Uuid::new_v4().to_string(),
-        deletion_pending: false,
-        archived_at_ms: None,
-        archived_by: None,
-        archive_reason: None,
-        admitted_work_id: None,
-        admitted_media_work_id: None,
-        admitted_media_paths: Vec::new(),
-        terminal_result_idempotency_key: None,
-        provider_review_id: None,
-        provider_review_phase: None,
-        provider_review_continuation_run_id: None,
-        provider_review: None,
-    };
-    let encoded = serde_json::to_string(&record)?;
-    let changed = transaction.execute(
-        SET_KV_SQL,
-        params![KV_SESSION_WORK_ADMISSION, encoded],
-    )? > 0;
-    transaction.commit()?;
-    if changed {
-        bump_db_write_generation(db_path);
-        notify_agent_db_listeners(
-            db_path,
-            AgentDbListenerChannel::Metadata(KV_SESSION_WORK_ADMISSION.into()),
-        );
-    }
-    Ok(changed)
-}
 
-pub fn set_persisted_agent_name(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    name: &str,
-) -> Result<bool, AgentDbProjectionError> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Ok(false);
-    }
-    let mut options = SandAgentDbOptions::default();
-    options.recovery.busy_timeout_ms = busy_timeout_ms;
-    let owner = SandAgentDb::open_with_options_and_seed(db_path, options, false)?;
-    let metadata = owner.read_metadata()?;
-    if metadata
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|current| current == name)
-    {
-        return Ok(false);
-    }
-    owner.set_metadata("name", serde_json::Value::String(name.to_string()))
-}
 
 pub fn reseed_minimal_persisted_agent_db_if_missing(
     db_path: &Path,
@@ -362,17 +208,6 @@ pub fn initialize_persisted_agent_record(
     Ok(())
 }
 
-pub fn compare_and_set_persisted_latest_root_blob_id(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    expected_root: &[u8],
-    next_root: &[u8],
-) -> Result<bool, AgentDbProjectionError> {
-    let mut options = SandAgentDbOptions::default();
-    options.recovery.busy_timeout_ms = busy_timeout_ms;
-    let owner = SandAgentDb::open_with_options_and_seed(db_path, options, false)?;
-    owner.compare_and_set_latest_root_blob_id(expected_root, next_root)
-}
 
 pub fn read_persisted_version(
     db_path: &Path,
@@ -398,12 +233,6 @@ pub fn write_persisted_version(
     owner.write_kv(key, &version.to_string())
 }
 
-pub fn stale_root_cleanup_version(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-) -> Result<u64, AgentDbProjectionError> {
-    read_persisted_version(db_path, busy_timeout_ms, KV_STALE_ROOT_CLEANUP)
-}
 
 pub fn set_stale_root_cleanup_version(
     db_path: &Path,
@@ -413,12 +242,6 @@ pub fn set_stale_root_cleanup_version(
     write_persisted_version(db_path, busy_timeout_ms, KV_STALE_ROOT_CLEANUP, version)
 }
 
-pub fn hidden_entry_repair_version(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-) -> Result<u64, AgentDbProjectionError> {
-    read_persisted_version(db_path, busy_timeout_ms, KV_HIDDEN_REPAIR)
-}
 
 pub fn set_hidden_entry_repair_version(
     db_path: &Path,
@@ -428,12 +251,6 @@ pub fn set_hidden_entry_repair_version(
     write_persisted_version(db_path, busy_timeout_ms, KV_HIDDEN_REPAIR, version)
 }
 
-pub fn legacy_blob_retirement_version(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-) -> Result<u64, AgentDbProjectionError> {
-    read_persisted_version(db_path, busy_timeout_ms, KV_LEGACY_BLOB_RETIREMENT)
-}
 
 pub fn has_persisted_legacy_conversation_blobs(
     db_path: &Path,
@@ -446,71 +263,11 @@ pub fn has_persisted_legacy_conversation_blobs(
         .is_some())
 }
 
-pub fn retire_persisted_legacy_conversation_blobs(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    version: u64,
-) -> Result<bool, AgentDbProjectionError> {
-    let mut options = SandAgentDbOptions::default();
-    options.recovery.busy_timeout_ms = busy_timeout_ms;
-    let owner = SandAgentDb::open_with_options_and_seed(db_path, options, false)?;
-    owner.retire_legacy_conversation_blobs(version)
-}
 
-pub fn read_persisted_automation_spend_guard_state(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-) -> Result<SpendGuardState, AgentDbProjectionError> {
-    let db = open_projection_db(db_path, busy_timeout_ms)?;
-    let state = read_kv(&db, KV_SPEND_GUARD)?;
-    let legacy = read_kv(&db, KV_SPEND_GUARD_LEGACY)?;
-    Ok(resolve_spend_guard_state(state.as_deref(), legacy.as_deref()))
-}
 
-pub fn set_persisted_automation_spend_guard_state(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    state: &SpendGuardState,
-) -> Result<bool, AgentDbProjectionError> {
-    let mut options = SandAgentDbOptions::default();
-    options.recovery.busy_timeout_ms = busy_timeout_ms;
-    let owner = SandAgentDb::open_with_options_and_seed(db_path, options, false)?;
-    owner.set_automation_spend_guard_state(state)
-}
 
-pub fn read_persisted_agent_profile_prompt_snapshot(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-) -> Result<Option<serde_json::Value>, AgentDbProjectionError> {
-    let db = open_projection_db(db_path, busy_timeout_ms)?;
-    let Some(raw) = read_kv(&db, KV_PROFILE_SNAPSHOT)? else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_str::<serde_json::Value>(&raw).ok())
-}
 
-pub fn clear_persisted_transient_state(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-) -> Result<bool, AgentDbProjectionError> {
-    let mut options = SandAgentDbOptions::default();
-    options.recovery.busy_timeout_ms = busy_timeout_ms;
-    let owner = SandAgentDb::open_with_options_and_seed(db_path, options, false)?;
-    owner.clear_transient_state()
-}
 
-/// Remove source-agent cross-store recovery custody from a cloned database.
-/// These journals belong to the source identity and must not be replayed or
-/// rebound after clone admission is reseeded. The source database is untouched.
-pub fn clear_persisted_clone_mutation_journals(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-) -> Result<bool, AgentDbProjectionError> {
-    let mut options = SandAgentDbOptions::default();
-    options.recovery.busy_timeout_ms = busy_timeout_ms;
-    let owner = SandAgentDb::open_with_options_and_seed(db_path, options, false)?;
-    owner.clear_clone_mutation_journals()
-}
 
 pub fn read_persisted_agent_serde_snapshot(
     db_path: &Path,
@@ -571,16 +328,6 @@ pub fn read_persisted_agent_serde_snapshot(
     })
 }
 
-pub fn set_persisted_sand_profile(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    profile: &SandProfile,
-) -> Result<bool, AgentDbProjectionError> {
-    let mut options = SandAgentDbOptions::default();
-    options.recovery.busy_timeout_ms = busy_timeout_ms;
-    let owner = SandAgentDb::open_with_options_and_seed(db_path, options, false)?;
-    owner.set_sand_profile(profile)
-}
 
 pub(crate) fn write_unread_state(
     db_path: &Path,
@@ -593,51 +340,4 @@ pub(crate) fn write_unread_state(
     owner.set_unread_state(state)
 }
 
-pub fn mark_persisted_activity(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    at: f64,
-) -> Result<bool, AgentDbProjectionError> {
-    let db = open_projection_db(db_path, busy_timeout_ms)?;
-    let current = parse_unread_state(read_kv(&db, KV_UNREAD)?.as_deref());
-    drop(db);
-    if current.last_activity_at >= at {
-        return Ok(false);
-    }
-    write_unread_state(
-        db_path,
-        busy_timeout_ms,
-        &UnreadState {
-            last_activity_at: at,
-            unread_count: current.unread_count + 1.0,
-            ..current
-        },
-    )
-}
 
-pub fn mark_persisted_viewed(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    at: f64,
-    preserve_manual_unread: bool,
-) -> Result<bool, AgentDbProjectionError> {
-    let db = open_projection_db(db_path, busy_timeout_ms)?;
-    let current = parse_unread_state(read_kv(&db, KV_UNREAD)?.as_deref());
-    drop(db);
-    if preserve_manual_unread && current.is_manually_unread {
-        return Ok(false);
-    }
-    if !current.is_manually_unread && current.last_viewed_at >= at {
-        return Ok(false);
-    }
-    write_unread_state(
-        db_path,
-        busy_timeout_ms,
-        &UnreadState {
-            last_viewed_at: at,
-            is_manually_unread: false,
-            unread_count: 0.0,
-            ..current
-        },
-    )
-}

@@ -748,26 +748,7 @@ impl SettingsAiProvidersSections {
         cx.notify();
     }
 
-    /// Queues a deferred request to open the Connect Provider modal on the next observer tick.
-    pub fn queue_connect_open_request(
-        &mut self,
-        initial_provider_id: Option<String>,
-        tab: ConnectModalTab,
-    ) {
-        self.pending_connect_open = Some(ConnectModalOpenRequest {
-            initial_provider_id,
-            tab,
-        });
-    }
 
-    /// Closes the embedded Connect Provider modal cleanly (cancelling any orphaned OAuth attempt).
-    pub fn close_connect_modal(&mut self, cx: &mut Context<Self>) {
-        if let Some(modal) = self.connect_modal.clone() {
-            modal.update(cx, |m, mcx| m.request_close(mcx));
-        }
-        self.connect_modal_open = false;
-        cx.notify();
-    }
 
     /// Synchronizes live interactive re-authentication and per-row refresh progress from `AppShell`.
     pub fn sync_recovery_progress(

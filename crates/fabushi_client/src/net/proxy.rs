@@ -144,11 +144,6 @@ impl ClientProxyConfig {
         Ok(cfg)
     }
 
-    /// Resolves a proxy from standard environment variables
-    /// (`HTTPS_PROXY`, `https_proxy`, `ALL_PROXY`, `all_proxy`, `HTTP_PROXY`, `http_proxy`).
-    pub fn from_standard_env() -> Option<Self> {
-        Self::from_standard_env_with(|key| std::env::var(key).ok())
-    }
 
     pub(crate) fn from_standard_env_with<F>(mut get_env: F) -> Option<Self>
     where

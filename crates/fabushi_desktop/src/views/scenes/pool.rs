@@ -439,9 +439,6 @@ impl<H> LiveStagePool<H> {
         self.slots.iter().find(|s| s.slot_idx == slot_idx)
     }
 
-    pub fn get_mut_by_slot_idx(&mut self, slot_idx: usize) -> Option<&mut StageSlot<H>> {
-        self.slots.iter_mut().find(|s| s.slot_idx == slot_idx)
-    }
 
     pub fn get_recycled_mut_by_slot_idx(&mut self, slot_idx: usize) -> Option<&mut H> {
         self.recycled
@@ -577,11 +574,6 @@ impl<H> LiveStagePool<H> {
         }
     }
 
-    /// Removes and returns the slot for `item_id`, if present.
-    pub fn remove_by_item_id(&mut self, item_id: &str) -> Option<StageSlot<H>> {
-        let pos = self.slots.iter().position(|s| s.meta.item_id == item_id)?;
-        Some(self.slots.remove(pos))
-    }
 
     /// Inserts or replaces a slot for `meta.item_id`, then evicts any slot whose `item_id` is
     /// outside `keep_ids` (and enforces `max_slots` via oldest `last_used_seq`).
@@ -946,10 +938,6 @@ pub fn build_scene_resume_and_focus_js_with_tour(
     )
 }
 
-/// Builds the JS command to resume a pre-warmed slide with current mute & DPR settings and focus.
-pub fn build_scene_resume_and_focus_js(muted: bool, dpr_mode: &str) -> String {
-    build_scene_resume_and_focus_js_with_tour(muted, dpr_mode, true)
-}
 
 /// Builds the JS command to update adaptive DPR tier on the active slide.
 pub fn build_scene_set_dpr_js(dpr_mode: &str) -> String {

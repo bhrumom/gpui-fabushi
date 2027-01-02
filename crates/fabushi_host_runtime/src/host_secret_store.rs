@@ -78,13 +78,7 @@ impl HostNodeDeviceIdentity {
         &self.device_id
     }
 
-    pub fn public_key_raw_base64_url(&self) -> String {
-        URL_SAFE_NO_PAD.encode(self.public_key_raw)
-    }
 
-    pub fn sign_payload_base64_url(&self, payload: &str) -> String {
-        URL_SAFE_NO_PAD.encode(self.signing_key.sign(payload.as_bytes()).to_bytes())
-    }
 }
 
 fn node_identity_path(path: Option<&Path>) -> PathBuf {
@@ -200,27 +194,6 @@ fn persist_node_identity(path: &Path, signing_key: &SigningKey) -> io::Result<()
     }
 }
 
-/// Load or atomically create the installation-local NodeHost signing identity.
-/// The private key is retained inside this owner and is never returned as bytes.
-pub fn load_or_create_host_node_identity(
-    path: Option<&Path>,
-) -> io::Result<HostNodeDeviceIdentity> {
-    let path = node_identity_path(path);
-    if let Some(identity) = read_node_identity(&path)? {
-        return Ok(identity);
-    }
-    let mut seed = [0_u8; 32];
-    getrandom::fill(&mut seed)
-        .map_err(|error| io::Error::other(format!("generate node identity: {error}")))?;
-    let signing_key = SigningKey::from_bytes(&seed);
-    if persist_node_identity(&path, &signing_key).is_err() {
-        if let Some(identity) = read_node_identity(&path)? {
-            return Ok(identity);
-        }
-        return Err(io::Error::other("persist node identity failed"));
-    }
-    Ok(identity_from_signing_key(signing_key))
-}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct HostNodeDeviceToken {
@@ -410,117 +383,10 @@ fn token_from_entry(
     })
 }
 
-pub fn read_host_node_token(
-    path: Option<&Path>,
-    device_id: &str,
-    role: &str,
-    gateway_scope: Option<&str>,
-) -> io::Result<Option<HostNodeDeviceToken>> {
-    let path = node_auth_path(path);
-    let (key, role, gateway_scope) = normalized_token_key(device_id, role, gateway_scope)?;
-    with_node_auth_lock(&path, || {
-        let store = read_node_auth_store(&path)?;
-        let Some(entry) = store.get("entries").and_then(|entries| entries.get(&key)) else {
-            return Ok(None);
-        };
-        token_from_entry(&key, entry, device_id.trim(), &role, gateway_scope.as_deref())
-            .map(Some)
-    })
-}
 
-pub fn write_host_node_token(
-    path: Option<&Path>,
-    device_id: &str,
-    role: &str,
-    gateway_scope: Option<&str>,
-    token: &str,
-    scopes: &[String],
-    expected_token: Option<&str>,
-) -> io::Result<bool> {
-    let path = node_auth_path(path);
-    let (key, role, gateway_scope) = normalized_token_key(device_id, role, gateway_scope)?;
-    let token = token.trim();
-    if token.is_empty() || token.len() > 256 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "node token is invalid"));
-    }
-    let mut normalized_scopes = scopes
-        .iter()
-        .map(|scope| scope.trim().to_string())
-        .filter(|scope| !scope.is_empty())
-        .collect::<Vec<_>>();
-    if normalized_scopes
-        .iter()
-        .any(|scope| scope.len() > 256 || scope.chars().any(char::is_control))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "node token scope is invalid",
-        ));
-    }
-    normalized_scopes.sort();
-    normalized_scopes.dedup();
-    with_node_auth_lock(&path, || {
-        let mut store = read_node_auth_store(&path)?;
-        let entries = store
-            .get_mut("entries")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "node auth entries are invalid"))?;
-        let current = entries.get(&key).and_then(|entry| entry.get("token")).and_then(Value::as_str);
-        if expected_token.is_some_and(|expected| current != Some(expected)) {
-            return Ok(false);
-        }
-        if expected_token.is_none() && current.is_some() {
-            return Ok(false);
-        }
-        entries.insert(
-            key,
-            json!({
-                "deviceId": device_id.trim(),
-                "role": role,
-                "gatewayScope": gateway_scope,
-                "token": token,
-                "scopes": normalized_scopes,
-                "updatedAtMs": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(),
-            }),
-        );
-        persist_node_auth_store(&path, &store)?;
-        Ok(true)
-    })
-}
 
-pub fn clear_host_node_token(
-    path: Option<&Path>,
-    device_id: &str,
-    role: &str,
-    gateway_scope: Option<&str>,
-    expected_token: Option<&str>,
-) -> io::Result<bool> {
-    let path = node_auth_path(path);
-    let (key, _, _) = normalized_token_key(device_id, role, gateway_scope)?;
-    with_node_auth_lock(&path, || {
-        let mut store = read_node_auth_store(&path)?;
-        let entries = store
-            .get_mut("entries")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "node auth entries are invalid"))?;
-        let Some(current) = entries.get(&key).and_then(|entry| entry.get("token")).and_then(Value::as_str) else {
-            return Ok(false);
-        };
-        if expected_token.is_some_and(|expected| expected != current) {
-            return Ok(false);
-        }
-        entries.remove(&key);
-        persist_node_auth_store(&path, &store)?;
-        Ok(true)
-    })
-}
 
 fn temp_path_for(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.{}.tmp", path.to_string_lossy(), std::process::id()))
 }
 
-pub fn clear_host_machine_id_cache_for_tests() {
-    if let Ok(mut cache) = machine_id_cache().lock() {
-        *cache = None;
-    }
-}

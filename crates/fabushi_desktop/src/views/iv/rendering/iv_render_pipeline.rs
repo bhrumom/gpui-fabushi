@@ -24,15 +24,5 @@ impl IvRenderPipeline {
         Self::default()
     }
 
-    pub fn execute_layout(&mut self) {
-        self.current_stage = PipelineStage::LayoutPass;
-        // Run layout measurements
-        self.current_stage = PipelineStage::Idle;
-    }
 
-    pub fn execute_composite(&mut self) {
-        self.current_stage = PipelineStage::CompositePass;
-        // Composite visible elements
-        self.current_stage = PipelineStage::Idle;
-    }
 }

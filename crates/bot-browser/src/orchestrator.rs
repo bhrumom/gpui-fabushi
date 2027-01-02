@@ -1648,24 +1648,6 @@ impl BotBrowserOrchestrator {
             .await
     }
 
-    /// Navigates the session's browser tab with an explicit [`browser_policy::OriginPolicyConfig`]
-    /// and additional session-level allowed origins.
-    pub async fn browser_navigate_with_policy(
-        &self,
-        session_id: &str,
-        url: &str,
-        policy: &browser_policy::OriginPolicyConfig,
-        extra_session_allows: &[String],
-    ) -> Result<BrowserNavigateResult, BotBrowserError> {
-        let mut combined = self.session_allowed_origins(session_id);
-        for extra in extra_session_allows {
-            if !combined.iter().any(|existing| existing == extra) {
-                combined.push(extra.clone());
-            }
-        }
-        self.browser_navigate_internal(session_id, url, Some(policy), &combined)
-            .await
-    }
 
     fn clear_session_uploads_and_record_block(
         &self,
@@ -3393,88 +3375,7 @@ impl BotBrowserOrchestrator {
         card_id
     }
 
-    /// Marks any pending `ConnectorAction` cards for `app_id` (or matching `connector_id`) as
-    /// resolved (e.g. `AssistCardStatus::Completed`) once the user reconnects or refreshes.
-    pub fn resolve_connector_action_cards_for_app(
-        &self,
-        app_id: &str,
-        status: AssistCardStatus,
-        note: Option<String>,
-    ) -> usize {
-        let needle = app_id.trim();
-        if needle.is_empty() {
-            return 0;
-        }
-        let stripped = needle.strip_prefix("connector:").unwrap_or(needle);
-        let connector_prefixed = format!("connector:{stripped}");
-        let matches: Vec<(String, Option<i64>)> = {
-            let mut cards = self.cards.write();
-            let mut out = Vec::new();
-            for (cid, entry) in cards.iter_mut() {
-                let is_match = match &entry.payload {
-                    AssistCardPayload::ConnectorAction {
-                        app_id: card_app,
-                        connector_id: card_conn,
-                        status: cur_status,
-                        ..
-                    } => {
-                        matches!(
-                            cur_status,
-                            AssistCardStatus::AwaitingUser | AssistCardStatus::TimedOutResumable
-                        ) && (card_app.eq_ignore_ascii_case(needle)
-                            || card_app.eq_ignore_ascii_case(&connector_prefixed)
-                            || card_conn.eq_ignore_ascii_case(stripped))
-                    }
-                    _ => false,
-                };
-                if is_match {
-                    let chat_id = entry.payload.chat_id();
-                    entry.payload.set_status(status, note.clone());
-                    out.push((cid.clone(), chat_id));
-                }
-            }
-            out
-        };
-        let count = matches.len();
-        for (card_id, chat_id) in matches {
-            self.broadcast_card_status(&card_id, chat_id, status, note.clone(), None, None, None);
-        }
-        count
-    }
 
-    /// Broadcasts a QR image refresh for a card managed by an external/registered backend.
-    pub fn refresh_external_qr_image(
-        &self,
-        card_id: &str,
-        chat_id: Option<i64>,
-        png_bytes: Vec<u8>,
-        countdown_secs: u32,
-        poll_attempt: u32,
-    ) {
-        {
-            let mut cards = self.cards.write();
-            if let Some(entry) = cards.get_mut(card_id) {
-                if let AssistCardPayload::QrLogin {
-                    png_bytes: ref mut png,
-                    countdown_secs: ref mut cd,
-                    poll_attempt: ref mut pa,
-                    ..
-                } = entry.payload
-                {
-                    *png = png_bytes.clone();
-                    *cd = countdown_secs;
-                    *pa = poll_attempt;
-                }
-            }
-        }
-        let _ = self.event_tx.send(BotBrowserEvent::RefreshQrImage {
-            card_id: card_id.to_string(),
-            chat_id,
-            png_bytes,
-            countdown_secs,
-            poll_attempt,
-        });
-    }
 
     /// Updates status for a card managed by an external/registered backend.
     pub fn update_external_card_status(

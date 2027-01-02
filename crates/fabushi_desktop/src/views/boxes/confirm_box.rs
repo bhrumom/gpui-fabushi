@@ -51,20 +51,7 @@ impl ConfirmBox {
         }
     }
 
-    /// Factory method mirroring `Ui::MakeConfirmBox` (`confirm_box.h:L51`, `confirm_box.cpp:L114-L116`).
-    pub fn make_confirm_box(args: ConfirmBoxArgs) -> Self {
-        Self::new(args)
-    }
 
-    /// Factory method mirroring `Ui::MakeInformBox` (`confirm_box.h:L53-L62`).
-    pub fn make_inform_box(text: impl Into<String>) -> Self {
-        let args = ConfirmBoxArgs {
-            text: text.into(),
-            inform: true,
-            ..Default::default()
-        };
-        Self::new(args)
-    }
 
     /// Triggers confirmation action and executes callback.
     pub fn confirm(&mut self) {
@@ -93,14 +80,6 @@ impl ConfirmBox {
         self.confirm();
     }
 
-    /// Handles Escape key: cancels if not strictCancel per `confirm_box.cpp:L103-L111`.
-    pub fn handle_esc_key(&mut self) {
-        if !self.args.strict_cancel {
-            self.cancel();
-        } else {
-            self.is_closed = true;
-        }
-    }
 }
 
 impl Render for ConfirmBox {

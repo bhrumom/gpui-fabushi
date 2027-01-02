@@ -41,10 +41,6 @@ impl ThemePalette {
 
     // Backwards-compatible aliases
     pub const DAY_BLUE_PRIMARY: u32 = Self::DAY_BLUE_ACTIVE;
-    pub const DAY_BLUE_BG: u32 = Self::DAY_BLUE_WINDOW_BG;
-    pub const DAY_BLUE_SIDEBAR: u32 = Self::DAY_BLUE_SIDEBAR_BG;
-    pub const DAY_BLUE_BUBBLE_OUT: u32 = Self::DAY_BLUE_MSG_OUT_BG;
-    pub const DAY_BLUE_BUBBLE_IN: u32 = Self::DAY_BLUE_MSG_IN_BG;
 
     // ------------------------------------------------------------------------
     // Exact Upstream Dark (Night) Tokens
@@ -52,7 +48,6 @@ impl ThemePalette {
     pub const NIGHT_WINDOW_BG: u32 = 0x17212B;
     pub const NIGHT_WINDOW_FG: u32 = 0xF5F5F5;
     pub const NIGHT_ACTIVE: u32 = 0x40A7E3;
-    pub const NIGHT_ACCENT: u32 = 0x5288C1;
     pub const NIGHT_MSG_OUT_BG: u32 = 0x2B5278;
     pub const NIGHT_MSG_IN_BG: u32 = 0x182533;
     pub const NIGHT_SIDEBAR_BG: u32 = 0x0E1621;
@@ -62,11 +57,6 @@ impl ThemePalette {
     pub const NIGHT_UNREAD_MUTED: u32 = 0x6B808D;
 
     // Backwards-compatible aliases
-    pub const NIGHT_PRIMARY: u32 = Self::NIGHT_ACTIVE;
-    pub const NIGHT_BG: u32 = Self::NIGHT_WINDOW_BG;
-    pub const NIGHT_SIDEBAR: u32 = Self::NIGHT_SIDEBAR_BG;
-    pub const NIGHT_BUBBLE_OUT: u32 = Self::NIGHT_MSG_OUT_BG;
-    pub const NIGHT_BUBBLE_IN: u32 = Self::NIGHT_MSG_IN_BG;
 
     pub fn primary_color() -> Rgba {
         rgb(Self::DAY_BLUE_PRIMARY)

@@ -97,64 +97,8 @@ impl PendingWakeRearm {
         self
     }
 
-    pub fn persist_pending_wake(&self, marker: DurablePendingWakeMarker) -> bool {
-        let Some(store) = &self.store else {
-            return false;
-        };
-        if self.runtime.is_agent_gone(&marker.agent_id) {
-            return false;
-        }
-        let written = store.mark_pending(marker.clone());
-        self.report(
-            &marker,
-            if written { "persisted" } else { "persist_failed" },
-            None,
-            None,
-        );
-        written
-    }
 
-    pub fn clear_settled_pending_wake(
-        &self,
-        agent_id: &str,
-        kind: PendingWakeKind,
-        work_id: &str,
-    ) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        let Some(marker) = store.list_pending().into_iter().find(|entry| {
-            entry.agent_id == agent_id && entry.kind == kind && entry.work_id == work_id
-        }) else {
-            return;
-        };
-        if !store.clear_if_matches(&marker) {
-            return;
-        }
-        self.report(&marker, "settled", None, None);
-        self.runtime.emit_async_tasks_for_agent(agent_id);
-    }
 
-    pub fn disarm_pending_wake(
-        &self,
-        agent_id: &str,
-        kind: PendingWakeKind,
-        work_id: &str,
-    ) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        let Some(marker) = store.list_pending().into_iter().find(|entry| {
-            entry.agent_id == agent_id && entry.kind == kind && entry.work_id == work_id
-        }) else {
-            return;
-        };
-        if !store.clear_if_matches(&marker) {
-            return;
-        }
-        self.report(&marker, "settled", Some("aborted"), None);
-        self.runtime.emit_async_tasks_for_agent(agent_id);
-    }
 
     pub fn restore_recreate_carried_pending_wakes(&self, carried: &[Value]) -> usize {
         if carried.is_empty() || is_recreate_wake_carry_disabled() || !self.runtime.can_execute() {
@@ -411,16 +355,4 @@ impl PendingWakeRearm {
         });
     }
 
-    pub fn enqueue_pending_wake<T>(
-        &self,
-        queue: &mut HashMap<String, Vec<T>>,
-        agent_id: &str,
-        items: Vec<T>,
-    ) -> bool {
-        if self.runtime.is_agent_gone(agent_id) {
-            return false;
-        }
-        queue.entry(agent_id.to_string()).or_default().extend(items);
-        true
-    }
 }

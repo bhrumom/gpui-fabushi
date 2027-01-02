@@ -978,15 +978,6 @@ impl FingerprintProfileManager {
             .collect())
     }
 
-    pub fn bot_accessible_profiles(
-        &self,
-    ) -> Result<Vec<FingerprintProfileRecord>, BotBrowserError> {
-        Ok(self
-            .list_profiles()?
-            .into_iter()
-            .filter(|rec| rec.spec.bot_accessible)
-            .collect())
-    }
 
     pub fn profile_for_space(
         &self,

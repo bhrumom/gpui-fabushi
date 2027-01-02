@@ -358,21 +358,6 @@ impl AppViewStore {
         f(&mut guard)
     }
 
-    /// Ensures an actor stub row exists in `actors`, updating handle/rev if provided.
-    pub fn ensure_actor(
-        &self,
-        did: &Did,
-        handle: Option<&Handle>,
-        rev: Option<&Tid>,
-    ) -> AppViewResult<()> {
-        let now = Datetime::now().to_string();
-        let default_handle = handle
-            .map(|h| h.normalized_str())
-            .unwrap_or_else(|| "handle.invalid".to_owned());
-        self.with_conn(|conn| {
-            ensure_actor_tx(conn, did.as_str(), handle.map(|h| h.normalized_str()).as_deref(), rev.map(|r| r.as_str()), &default_handle, &now)
-        })
-    }
 
     /// Updates handle/identity metadata from a Jetstream `identity` event.
     pub fn update_actor_identity(

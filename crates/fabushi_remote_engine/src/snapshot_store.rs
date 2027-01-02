@@ -405,37 +405,6 @@ impl SnapshotStore {
         })
     }
 
-    /// Returns the snapshot metadata containing `token` if owned by `session_id`.
-    pub fn snapshot_for_token(
-        &self,
-        session_id: &str,
-        token: &str,
-    ) -> EngineResult<StoredWindowSnapshot> {
-        let sid = session_id.trim();
-        if sid.is_empty() {
-            return Err(RemoteEngineError::InvalidArgument(
-                "session_id must not be empty".to_string(),
-            ));
-        }
-        let (snap_id, _) = parse_element_token(token)?;
-        let guard = self.inner.read();
-        for ((bucket_sid, _), queue) in &guard.buckets {
-            if bucket_sid != sid {
-                continue;
-            }
-            if let Some(snap) = queue.iter().find(|s| s.snapshot_id == snap_id) {
-                return Ok(snap.clone());
-            }
-        }
-        let current_snapshots = guard.list_session_snapshot_ids(sid);
-        Err(RemoteEngineError::StaleElementToken {
-            token: token.to_string(),
-            current_snapshots,
-            message: format!(
-                "snapshot '{snap_id}' is retired, evicted, or not owned by session '{sid}'"
-            ),
-        })
-    }
 
     /// Validates that `session_id`'s latest captured snapshot for `window_id` still matches
     /// `expected_frame_id` before executing a pixel or window-targeted action.
@@ -490,10 +459,6 @@ impl SnapshotStore {
         }
     }
 
-    /// Lists all currently live snapshot IDs owned by `session_id` (newest first).
-    pub fn list_session_snapshots(&self, session_id: &str) -> Vec<String> {
-        self.inner.read().list_session_snapshot_ids(session_id.trim())
-    }
 
     /// Returns the active snapshot for `(session_id, pid, window_id)`, if any.
     pub fn latest_snapshot_for_window(

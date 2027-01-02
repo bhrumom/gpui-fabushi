@@ -306,23 +306,6 @@ impl BundledPlushAssets {
         Ok(arc)
     }
 
-    pub fn render_image(&self, rel_path: &str) -> Result<Arc<gpui::RenderImage>, String> {
-        let path = self
-            .resolve_asset_path(rel_path)
-            .ok_or_else(|| format!("plush asset not found: {rel_path}"))?;
-        let canonical_key = path.to_string_lossy().into_owned();
-        if let Some(cached) = self.untinted_render.lock().get(&canonical_key) {
-            return Ok(cached);
-        }
-        let rgba = self.decode_rgba(rel_path)?;
-        let render_img = rgba_to_gpui_render_image((*rgba).clone());
-        let evicted = self
-            .untinted_render
-            .lock()
-            .insert_returning_evicted(canonical_key, render_img.clone());
-        crate::ui::enqueue_evicted_render_images(evicted);
-        Ok(render_img)
-    }
 
     pub fn tinted_rgba(
         &self,
@@ -375,27 +358,6 @@ impl BundledPlushAssets {
         Ok(resized)
     }
 
-    pub fn tinted_render_image(
-        &self,
-        rel_path: &str,
-        hex: &str,
-        target_px: Option<u32>,
-    ) -> Result<Arc<gpui::RenderImage>, String> {
-        let resolved_hex = resolve_ink_hex(hex);
-        let px_tag = target_px.unwrap_or(0);
-        let cache_key = format!("{rel_path}|{resolved_hex}|{px_tag}");
-        if let Some(cached) = self.tinted_render_cache.lock().get(&cache_key) {
-            return Ok(cached);
-        }
-        let tinted = self.tinted_rgba(rel_path, &resolved_hex, target_px)?;
-        let render_img = rgba_to_gpui_render_image((*tinted).clone());
-        let evicted = self
-            .tinted_render_cache
-            .lock()
-            .insert_returning_evicted(cache_key, render_img.clone());
-        crate::ui::enqueue_evicted_render_images(evicted);
-        Ok(render_img)
-    }
 
     pub const fn shape_body_asset(shape: EngineShapeId) -> &'static str {
         match shape {
@@ -1588,65 +1550,7 @@ pub fn cached_static_head_case_render_image(
     rendered
 }
 
-/// Permanently caches static 0-FPS full-bleed circular《山海经》avatar frames keyed by
-/// `(beast, asleep, notify, failed, pixel_size)` (legacy compatibility helper).
-pub fn cached_static_shanhaijing_render_image(
-    beast: fabushi_ui_specs::avatar::shanhaijing::ShanhaijingBeastId,
-    asleep: bool,
-    notify: bool,
-    failed: bool,
-    pixel_size: u32,
-) -> Option<Arc<gpui::RenderImage>> {
-    static STATIC_SHJ_CACHE: OnceLock<Mutex<BoundedCache<Arc<gpui::RenderImage>>>> =
-        OnceLock::new();
-    let cache =
-        STATIC_SHJ_CACHE.get_or_init(|| Mutex::new(BoundedCache::new(MAX_FRAME_CACHE_ENTRIES)));
-    let key = format!(
-        "shj|{}|{}|{}|{}|{}",
-        beast.as_str(),
-        u8::from(asleep),
-        u8::from(notify),
-        u8::from(failed),
-        pixel_size
-    );
-    if let Some(hit) = cache.lock().get(&key) {
-        return Some(hit);
-    }
-    let mut input = fabushi_ui_specs::avatar::shanhaijing::ShanhaijingMotionInput::calm(
-        beast,
-        0.0,
-        pixel_size >= 112,
-    );
-    input.asleep = asleep;
-    input.notify = notify;
-    input.failed = failed;
-    input.reduced_motion = true;
-    let rgba = super::shanhaijing_renderer::composite_shanhaijing_live(&input, pixel_size, 1.0)?;
-    let rendered = rgba_to_gpui_render_image(rgba);
-    let evicted = cache
-        .lock()
-        .insert_returning_evicted(key, rendered.clone());
-    crate::ui::enqueue_evicted_render_images(evicted);
-    Some(rendered)
-}
 
-pub fn cached_static_plush_render_image(
-    sample: &PlushFrameSample,
-    pixel_size: u32,
-) -> Arc<gpui::RenderImage> {
-    let head_case = fabushi_ui_specs::avatar::head_cases::HeadCaseId::resolve(
-        sample.character,
-        sample.shape,
-    );
-    cached_static_head_case_render_image(
-        head_case,
-        sample.state == PlushState::Asleep,
-        sample.state == PlushState::Notify || sample.notif_ball.is_some(),
-        sample.state == PlushState::Failed,
-        sample.state == PlushState::Idle && sample.expression == BloubExpression::Heureux,
-        pixel_size,
-    )
-}
 
 /// Bounded periodic phase quantization for Head Cases &《山海经》frames routed through
 /// `cached_animated_plush_render_image`: `Winged` uses its exact `4.6s` wing cycle (`55` buckets

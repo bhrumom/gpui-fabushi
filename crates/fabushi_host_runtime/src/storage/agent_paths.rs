@@ -21,13 +21,3 @@ pub fn assert_valid_sand_agent_id(agent_id: &str) -> Result<(), SandInvalidAgent
     Ok(())
 }
 
-pub fn resolve_sand_agent_dir(agent_id: &str, home_dir: Option<&Path>) -> Result<PathBuf, SandInvalidAgentIdError> {
-    assert_valid_sand_agent_id(agent_id)?;
-    let root = get_sand_agents_root_dir(home_dir);
-    let target = root.join(agent_id);
-    let relative = target.strip_prefix(&root).map_err(|_| SandInvalidAgentIdError(agent_id.to_owned()))?;
-    if relative.as_os_str().is_empty() || relative.components().count() != 1 {
-        return Err(SandInvalidAgentIdError(agent_id.to_owned()));
-    }
-    Ok(target)
-}

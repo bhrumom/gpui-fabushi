@@ -11,7 +11,6 @@
 /// Preview media loading states
 /// Upstream: `history_view_pinned_bar.cpp:L136-L146`
 pub const K_FULL_LOADED: usize = 2;
-pub const K_SOME_LOADED: usize = 1;
 pub const K_NOT_LOADED: usize = 0;
 
 /// Tracker limits

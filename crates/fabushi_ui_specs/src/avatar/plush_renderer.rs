@@ -120,14 +120,6 @@ impl PlushFeltRenderer {
         renderer
     }
 
-    pub fn for_seed(
-        seed: &str,
-        hue: Option<AvatarHue>,
-        color: Option<&str>,
-        mood: AvatarMood,
-    ) -> Self {
-        Self::for_seed_with_activity(seed, None, hue, color, mood, None)
-    }
 
     /// Resolves a deterministic 3D `PlushFeltRenderer` from `seed` with optional explicit
     /// `shape_override`, `hue`/`color`, `mood`, and tool `activity` (`activity_mood_presentation`).
@@ -275,10 +267,6 @@ impl PlushFeltRenderer {
         self.sync_engine_face(Some(now_sec));
     }
 
-    pub fn clear_expression_override(&mut self) {
-        self.expression_override = None;
-        self.sync_engine_face(None);
-    }
 
     /// Clears the expression override and smoothly morphs back to the resting face at `now_sec`.
     pub fn clear_expression_override_at(&mut self, now_sec: f64) {

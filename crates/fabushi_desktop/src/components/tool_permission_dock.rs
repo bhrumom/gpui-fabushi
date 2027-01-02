@@ -113,20 +113,8 @@ impl PendingToolApproval {
         self
     }
 
-    pub fn with_cwd(mut self, cwd: impl Into<String>) -> Self {
-        self.cwd = cwd.into();
-        self
-    }
 
-    pub fn with_policy_tier(mut self, tier: ToolApprovalPolicyTier) -> Self {
-        self.policy_tier = tier;
-        self
-    }
 
-    pub fn with_risk_level(mut self, risk: impl Into<String>) -> Self {
-        self.risk_level = risk.into();
-        self
-    }
 
     pub fn effective_target(&self) -> &str {
         if !self.target.trim().is_empty() {
@@ -188,9 +176,6 @@ impl ToolPermissionDock {
         self.engine.active_permission().map(|u| &u.base)
     }
 
-    pub fn active_upgraded_request(&self) -> Option<&UpgradedToolPermissionRequest> {
-        self.engine.active_permission()
-    }
 
     pub fn step_prev(&mut self) {
         self.engine.step_prev();
@@ -214,14 +199,6 @@ impl ToolPermissionDock {
         self.sync_pending_count();
     }
 
-    pub fn push_upgraded_request(
-        &mut self,
-        req: UpgradedToolPermissionRequest,
-    ) -> Option<RoutedWrite<ControlLanePayload>> {
-        let auto = self.engine.push_permission(req);
-        self.sync_pending_count();
-        auto
-    }
 
     pub fn toggle_auto_accept(&mut self) -> Vec<RoutedWrite<ControlLanePayload>> {
         let writes = self.engine.toggle_auto_accept();
@@ -276,9 +253,6 @@ impl ToolPermissionDock {
         self.engine.cancel_active_form()
     }
 
-    pub fn take_last_decision(&mut self) -> Option<(String, ToolApprovalDecision)> {
-        self.last_decision.take()
-    }
 }
 
 /// Renders Fabushi's single unified upgraded permission & multi-field form/question dock

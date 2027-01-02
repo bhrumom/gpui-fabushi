@@ -23,8 +23,6 @@ pub const ANALYTICS_BUFFER_LIMIT: usize = 200;
 pub const ANALYTICS_FLUSH_INTERVAL_MS: u64 = 3_000;
 pub const ANALYTICS_NORMAL_FLUSH_TIMEOUT_MS: u64 = 2_500;
 pub const ANALYTICS_TRACK_EVENTS_PATH: &str = "aiserver.v1.AnalyticsService/TrackEvents";
-pub const FROZEN_ANALYTICS_SERVICE_BLOB: &str =
-    "4ea2919cfcc54b1c549f856188538ae032c5a522";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProductAnalyticsEvent {
@@ -50,15 +48,6 @@ pub fn product_analytics_event(name: &str, properties: &Value) -> ProductAnalyti
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct AutomationRunAnalyticsReport {
-    pub conversation_id: String,
-    pub automation_id: String,
-    pub trigger: String,
-    pub outcome: String,
-    pub is_group: bool,
-    pub sent_message_count: Option<i64>,
-}
 
 pub trait AnalyticsClient: Send + Sync {
     fn track_event(&self, name: &str, properties: &Value);

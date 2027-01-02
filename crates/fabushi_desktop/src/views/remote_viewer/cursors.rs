@@ -210,18 +210,6 @@ pub fn replace_render_image_slot(
     }
 }
 
-/// Parses an optional hex color string (`"#5288C1"`, `"5288c1"`) into `0xRRGGBB`.
-pub fn parse_cursor_hex_color(raw: Option<&str>, fallback: u32) -> u32 {
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return fallback;
-    };
-    let clean = s.strip_prefix('#').unwrap_or(s);
-    if clean.len() == 6 {
-        u32::from_str_radix(clean, 16).unwrap_or(fallback)
-    } else {
-        fallback
-    }
-}
 
 /// Returns the deterministic crisp glyph representing any of the 14 semantic [`CursorShape`]s.
 pub fn cursor_shape_glyph(shape: Option<CursorShape>, raw_shape: &str) -> &'static str {

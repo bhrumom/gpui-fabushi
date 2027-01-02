@@ -46,13 +46,6 @@ impl SandAgentDb {
         self.delete_kv(KV_PROFILE_SNAPSHOT)
     }
 
-    pub fn get_agent_origin(&self) -> Result<String, AgentDbProjectionError> {
-        Ok(if self.read_kv(KV_ORIGIN)?.as_deref() == Some("dev") {
-            "dev".to_string()
-        } else {
-            "user".to_string()
-        })
-    }
 
     pub fn set_agent_origin(&self, origin: &str) -> Result<bool, AgentDbProjectionError> {
         self.write_kv(KV_ORIGIN, if origin == "dev" { "dev" } else { "user" })
@@ -64,9 +57,6 @@ impl SandAgentDb {
             .filter(|value| valid_agent_purpose(value)))
     }
 
-    pub fn set_agent_purpose(&self, purpose: &str) -> Result<bool, AgentDbProjectionError> {
-        self.write_kv(KV_PURPOSE, purpose)
-    }
 
     pub fn clear_agent_purpose(&self) -> Result<bool, AgentDbProjectionError> {
         self.delete_kv(KV_PURPOSE)
@@ -246,21 +236,6 @@ impl SandAgentDb {
         Ok(read_transcript_entry_from_db(db, entry_id)?)
     }
 
-    pub fn get_branched_entries(
-        &self,
-    ) -> Result<Vec<serde_json::Value>, AgentDbProjectionError> {
-        if self.is_closed() {
-            return Ok(Vec::new());
-        }
-        let guard = self
-            .connection
-            .lock()
-            .map_err(|_| AgentDbProjectionError::OwnerPoisoned)?;
-        let Some(db) = guard.as_ref() else {
-            return Ok(Vec::new());
-        };
-        Ok(read_branched_entries_from_db(db)?)
-    }
 
     pub fn get_thread_entries(
         &self,
@@ -285,12 +260,6 @@ impl SandAgentDb {
         Ok(entries)
     }
 
-    pub fn get_main_transcript_entries(
-        &self,
-    ) -> Result<Vec<serde_json::Value>, AgentDbProjectionError> {
-        let entries = self.get_transcript_entries()?;
-        Ok(main_transcript_entries_from_entries(&entries))
-    }
 
     pub fn close(&self, checkpoint: bool) {
         if self
@@ -511,24 +480,4 @@ pub fn read_persisted_transcript_entries(
     Ok(entries)
 }
 
-pub fn append_persisted_transcript_entries(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    entries: &[serde_json::Value],
-) -> Result<usize, AgentDbProjectionError> {
-    let mut options = SandAgentDbOptions::default();
-    options.recovery.busy_timeout_ms = busy_timeout_ms;
-    let owner = SandAgentDb::open_with_options_and_seed(db_path, options, false)?;
-    owner.append_transcript_entries(entries)
-}
 
-pub fn delete_persisted_transcript_entry(
-    db_path: &Path,
-    busy_timeout_ms: u64,
-    entry_id: &str,
-) -> Result<bool, AgentDbProjectionError> {
-    let mut options = SandAgentDbOptions::default();
-    options.recovery.busy_timeout_ms = busy_timeout_ms;
-    let owner = SandAgentDb::open_with_options_and_seed(db_path, options, false)?;
-    owner.delete_transcript_entry(entry_id)
-}

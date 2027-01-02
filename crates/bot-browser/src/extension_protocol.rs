@@ -198,38 +198,6 @@ impl ExtBrowserCommand {
         }
     }
 
-    pub fn with_tab_id(&self, tab_id: u64) -> Self {
-        match self.clone() {
-            Self::Navigate { url, direction, .. } => Self::Navigate { tab_id, url, direction },
-            Self::Snapshot { scope, all_frames, .. } => Self::Snapshot { tab_id, scope, all_frames },
-            Self::Screenshot { full_page, .. } => Self::Screenshot { tab_id, full_page },
-            Self::Click { target, .. } => Self::Click { tab_id, target },
-            Self::DblClick { target, .. } => Self::DblClick { tab_id, target },
-            Self::RightClick { target, .. } => Self::RightClick { tab_id, target },
-            Self::Hover { target, .. } => Self::Hover { tab_id, target },
-            Self::Type { target, text, submit, clear_first, .. } => {
-                Self::Type { tab_id, target, text, submit, clear_first }
-            }
-            Self::SelectOption { target, value, label, index, values, .. } => {
-                Self::SelectOption { tab_id, target, value, label, index, values }
-            }
-            Self::Drag { source, target, .. } => Self::Drag { tab_id, source, target },
-            Self::HandleDialog { accept, prompt_text, .. } => {
-                Self::HandleDialog { tab_id, accept, prompt_text }
-            }
-            Self::PasteRich { target, text, html, .. } => {
-                Self::PasteRich { tab_id, target, text, html }
-            }
-            Self::WaitForSelector { target, state, timeout_ms, .. } => {
-                Self::WaitForSelector { tab_id, target, state, timeout_ms }
-            }
-            Self::Press { key, .. } => Self::Press { tab_id, key },
-            Self::Scroll { delta_x, delta_y, .. } => Self::Scroll { tab_id, delta_x, delta_y },
-            Self::WaitFor { text, ms, .. } => Self::WaitFor { tab_id, text, ms },
-            Self::CloseTab { .. } => Self::CloseTab { tab_id },
-            other => other,
-        }
-    }
 }
 
 /// First-frame authentication proof inside [`ExtWireFrame::AuthHello`].

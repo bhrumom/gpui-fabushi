@@ -874,12 +874,6 @@ impl FabushiBotHost {
         )
     }
 
-    /// Returns the canonical per-user isolated bot workspace root directory:
-    /// `<agents_root>/users/<user_id>/<agent_id>/workspace`.
-    pub fn user_bot_workspace_path(&self, user_id: u64, bot_user_id: i64) -> Option<PathBuf> {
-        self.user_bot_agent_dir(user_id, bot_user_id)
-            .map(|dir| dir.join("workspace"))
-    }
 
     /// Resolves (or lazily constructs with bounded LRU caching) a strictly per-`(user_id, bot_user_id)`
     /// isolated [`HermesEngine`] rooted at `<agents_root>/users/<user_id>/<agent_id>/` with

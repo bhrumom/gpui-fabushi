@@ -19,6 +19,3 @@ pub fn routine_notice_lines_for_ids(ids:&[String])->Vec<String>{
     }
     lines
 }
-pub fn routine_notice_wake_lines(created_at:f64,trigger:&Value,raised:&[String])->Vec<String>{
-    routine_notice_lines_for_ids(&routine_notice_ids_to_raise(created_at,trigger,raised))
-}

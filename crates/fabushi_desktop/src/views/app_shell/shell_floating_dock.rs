@@ -829,16 +829,6 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Renders the active Global 3-State Floating Dock layer with default layout metrics.
-    pub fn render_global_floating_dock_overlay(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        self.render_global_floating_dock_overlay_in_host(
-            compute_floating_dock_layout_metrics(0.0, false),
-            cx,
-        )
-    }
 
     /// Renders the active 3-State Floating Dock layer (State 1 `EdgeButton`, State 2
     /// `ExpandedBar`, or State 3 `FullView`) scoped to its tab-page host container.

@@ -562,15 +562,6 @@ impl BrowserSubagentManager {
         Ok(managed)
     }
 
-    /// Lists built-in CEF tabs merged with the requester's shared personal Chrome tabs,
-    /// enforcing `only_requester` isolation (multi-requester group chats never see Chrome tabs).
-    pub fn list_visible_tabs_for_requesters(
-        &self,
-        registry: &BrowserSessionRegistry,
-        requesters: &[String],
-    ) -> Vec<MergedBrowserTabEntry> {
-        registry.list_merged_tabs_for_requesters(requesters)
-    }
 
     /// Lists built-in tabs authorized for `caller_chat_id` merged with requester-eligible Chrome tabs.
     pub fn list_visible_tabs_for_chat(

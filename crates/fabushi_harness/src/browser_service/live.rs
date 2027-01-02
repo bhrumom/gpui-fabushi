@@ -86,20 +86,8 @@ impl LiveBrowserRpcService {
         self
     }
 
-    pub fn with_proxy_bridge_manager(self, bridges: Arc<ProxyBridgeManager>) -> Self {
-        self.profiles.set_proxy_bridges(bridges);
-        self
-    }
 
-    pub fn with_cef_host_pool(self, pool: Arc<CefEngineHostPool>) -> Self {
-        self.profiles.set_host_pool(pool);
-        self
-    }
 
-    pub fn with_code_runner(mut self, runner: Arc<BrowserCodeRunner>) -> Self {
-        self.code_runner = runner;
-        self
-    }
 
     pub fn with_default_member_id(mut self, member_id: impl Into<String>) -> Self {
         self.config = self.config.with_default_member_id(member_id);

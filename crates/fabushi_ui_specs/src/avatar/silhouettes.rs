@@ -18,8 +18,6 @@ pub const VIEW_BOX_STR: &str = "-158 -158 316 316";
 pub const DEFAULT_PAPER: &str = "#f9f9f9";
 /// Canonical `notify` badge accent blue.
 pub const NOTIF_BLUE: &str = "#2496e8";
-/// Polar sample count around `[0, 2*PI)`.
-pub const SILHOUETTE_RAYS: usize = 64;
 
 /// Exclamation bar vertical center offset (`$e = -0.1875`).
 pub const EXCLAIM_CY: f64 = -0.1875;
@@ -169,18 +167,6 @@ pub fn wrap_pi(mut angle: f64) -> f64 {
     angle
 }
 
-/// Scales `radii` so its maximum element equals `target_max` (`q(radii, target_max)`).
-pub fn normalize_radii(mut radii: [f64; 64], target_max: f64) -> [f64; 64] {
-    let max_r = radii.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if max_r <= 0.0 || !max_r.is_finite() {
-        return radii;
-    }
-    let scale = target_max / max_r;
-    for r in &mut radii {
-        *r *= scale;
-    }
-    radii
-}
 
 /// Ray-polygon intersection from `(ox, oy)` across all 64 polar directions (`W(poly, ox, oy)`).
 pub fn ray_polygon(poly: &[(f64, f64)], ox: f64, oy: f64) -> [f64; 64] {
@@ -247,39 +233,7 @@ pub fn tangent_stadium(
     pts
 }
 
-/// Superellipse polar profile (`Me(exp, rx, ry)`).
-pub fn superellipse_radii(exp: f64, rx: f64, ry: f64) -> [f64; 64] {
-    let basis = &*POLAR_BASIS;
-    let mut out = [0.0; 64];
-    for i in 0..64 {
-        let term = (basis.cos[i] / rx).abs().powf(exp) + (basis.sin[i] / ry).abs().powf(exp);
-        out[i] = term.powf(-1.0 / exp);
-    }
-    out
-}
 
-/// Ray-circle union from origin across `(cx, cy, r)` circles (`K`).
-pub fn ray_circle_union(circles: &[(f64, f64, f64)]) -> [f64; 64] {
-    let basis = &*POLAR_BASIS;
-    let mut out = [0.0; 64];
-    for a in 0..64 {
-        let bx = basis.cos[a];
-        let vy = basis.sin[a];
-        let mut best = 0.0;
-        for &(cx, cy, cr) in circles {
-            let e = bx * cx + vy * cy;
-            let disc = e * e - (cx * cx + cy * cy - cr * cr);
-            if disc >= 0.0 {
-                let cand = e + disc.sqrt();
-                if cand > best {
-                    best = cand;
-                }
-            }
-        }
-        out[a] = best;
-    }
-    out
-}
 
 /// Rounded polygon ray-cast from inner corner centers (`Ne`).
 pub fn rounded_polygon_radii(verts: &[(f64, f64)], corner_r: f64, arc_steps: usize) -> [f64; 64] {
@@ -316,60 +270,9 @@ pub fn rounded_polygon_radii(verts: &[(f64, f64)], corner_r: f64, arc_steps: usi
     ray_polygon(&pts, 0.0, 0.0)
 }
 
-/// Regular `n`-gon with rounded corners (`Pe(n, R, corner_r, rot_deg)`).
-pub fn regular_rounded_polygon_radii(
-    n: usize,
-    radius: f64,
-    corner_r: f64,
-    rot_deg: f64,
-) -> [f64; 64] {
-    let rot_rad = rot_deg.to_radians();
-    let inner = radius - corner_r;
-    let verts: Vec<(f64, f64)> = (0..n)
-        .map(|k| {
-            let a = rot_rad + (TAU * (k as f64)) / (n as f64);
-            (inner * a.cos(), inner * a.sin())
-        })
-        .collect();
-    rounded_polygon_radii(&verts, corner_r, 10)
-}
 
-/// Per-ray maximum across multiple 64-ray profiles (`Be`).
-pub fn union_radii(slices: &[[f64; 64]]) -> [f64; 64] {
-    let mut out = [0.0; 64];
-    for slice in slices {
-        for i in 0..64 {
-            if slice[i] > out[i] {
-                out[i] = slice[i];
-            }
-        }
-    }
-    out
-}
 
-/// Axis-aligned rectangle ray profile (`Ve(x1, y1, x2, y2)`).
-pub fn rect_radii(x1: f64, y1: f64, x2: f64, y2: f64) -> [f64; 64] {
-    ray_polygon(&[(x1, y1), (x2, y1), (x2, y2), (x1, y2)], 0.0, 0.0)
-}
 
-/// Arch of `count` circles for `fantome` / `meduse` / `poulpe` (`He`).
-pub fn arch_circles(
-    count: usize,
-    half_span: f64,
-    y0: f64,
-    r: f64,
-    arch: f64,
-) -> Vec<(f64, f64, f64)> {
-    if count <= 1 {
-        return vec![(0.0, y0, r)];
-    }
-    (0..count)
-        .map(|o| {
-            let s = ((o as f64) / ((count - 1) as f64)) * 2.0 - 1.0;
-            (s * half_span, y0 - arch * s * s, r)
-        })
-        .collect()
-}
 
 /// Closed linear polygon SVG path (`Fe(pts, scale)` -> `M...L...Z`).
 pub fn polygon_svg_path(pts: &[(f64, f64)], scale: f64) -> String {
@@ -637,11 +540,6 @@ pub fn engine_shape_radii(shape: EngineShapeId) -> [f64; 64] {
     ENGINE_SHAPES_TABLE[engine_shape_index(shape)]
 }
 
-/// Returns the precomputed 64-ray silhouette profile for any of the 13 `BloubShape`s.
-#[inline]
-pub fn bloub_shape_radii(shape: BloubShape) -> [f64; 64] {
-    engine_shape_radii(bloub_to_engine_shape(shape))
-}
 
 /// Parses an engine shape identifier (`"cercle".."poulpe"`, `"goutte"`, or original semantic aliases).
 pub fn parse_engine_shape(raw: &str) -> Option<EngineShapeId> {

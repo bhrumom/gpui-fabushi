@@ -40,15 +40,6 @@ impl AutomationSpendGuardRuntime {
         Self { sessions }
     }
 
-    pub fn evaluate_with_store(
-        &self,
-        agent_id: &str,
-        store: &FileAutomationStore,
-        now_ms: f64,
-    ) -> Result<SpendGuardEvaluationSnapshot, String> {
-        let owner = self.sessions.open_agent_db_owner(agent_id)?;
-        Self::evaluate_with_owner(&owner, store, now_ms)
-    }
 
     fn evaluate_with_owner(
         owner: &SandAgentDb,

@@ -59,12 +59,6 @@ fn login_shell_cache() -> &'static Mutex<Option<(Instant, LoginShellSnapshot)>> 
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Clears the 60-second login shell snapshot cache so the next lookup re-probes immediately.
-pub fn invalidate_login_shell_cache() {
-    if let Ok(mut guard) = login_shell_cache().lock() {
-        *guard = None;
-    }
-}
 
 /// Returns the user's home directory (`HOME` on Unix, `USERPROFILE` / `HOME` on Windows).
 pub fn user_home_dir() -> Option<PathBuf> {

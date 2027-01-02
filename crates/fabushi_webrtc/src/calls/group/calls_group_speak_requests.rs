@@ -37,23 +37,7 @@ impl CallsGroupSpeakRequestsQueue {
         }
     }
 
-    pub fn lower_hand(&mut self, user_id: u64) -> bool {
-        if let Some(pos) = self.requests.iter().position(|r| r.user_id == user_id) {
-            self.requests.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
 
-    pub fn approve_request(&mut self, user_id: u64) -> bool {
-        if let Some(req) = self.requests.iter_mut().find(|r| r.user_id == user_id) {
-            req.is_approved = true;
-            true
-        } else {
-            false
-        }
-    }
 
     pub fn pending_requests(&self) -> Vec<SpeakRequest> {
         let mut list: Vec<SpeakRequest> = self.requests.iter().filter(|r| !r.is_approved).cloned().collect();
@@ -61,7 +45,4 @@ impl CallsGroupSpeakRequestsQueue {
         list
     }
 
-    pub fn count_pending(&self) -> usize {
-        self.requests.iter().filter(|r| !r.is_approved).count()
-    }
 }

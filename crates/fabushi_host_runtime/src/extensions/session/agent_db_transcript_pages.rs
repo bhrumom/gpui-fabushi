@@ -462,9 +462,6 @@ pub fn conversation_snapshot_scope(
     }
 }
 
-pub fn human_snapshot_scope(metadata: &Value) -> Result<String, rusqlite::Error> {
-    conversation_snapshot_scope(metadata, None)
-}
 
 fn conversation_snapshot_registry_key(metadata: &Value, topic_id: Option<&str>) -> String {
     let kind = metadata.get("conversationKind").and_then(Value::as_str);

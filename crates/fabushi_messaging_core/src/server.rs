@@ -120,9 +120,6 @@ impl MessagingTcpServer {
         &self.config.database_path
     }
 
-    pub fn snapshot_path(&self) -> &Path {
-        self.database_path()
-    }
 
     pub fn serve(self) -> Result<(), MessagingServerError> {
         let listener = TcpListener::bind(&self.config.bind_address)?;

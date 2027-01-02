@@ -675,11 +675,6 @@ impl SkillsManager {
     /// Minimum multi-step tool call count in a turn before self-learning distillation is encouraged.
     pub const SELF_LEARNING_TOOL_CALL_THRESHOLD: usize = 5;
 
-    /// Returns `true` when a multi-step turn executed enough tool calls (`>= 5`) to check whether
-    /// durable facts or reusable procedures should be persisted to `memory` / `skill_manage`.
-    pub fn should_consider_self_learning(tool_calls_count: usize) -> bool {
-        tool_calls_count >= Self::SELF_LEARNING_TOOL_CALL_THRESHOLD
-    }
 
     // =========================================================================
     // Untrusted Skill Write-Approval Queue

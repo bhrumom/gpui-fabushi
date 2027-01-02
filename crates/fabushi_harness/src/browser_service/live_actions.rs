@@ -138,15 +138,11 @@ impl LiveBrowserRpcService {
                         NO_BROWSER_REMEDIATION,
                     ));
                 };
-                let space_id = match parsed.space_id.or_else(|| self.spaces.active_space_id()) {
-                    Some(id) => id,
-                    None => {
-                        self.spaces
-                            .create_space_with_profile(None, None, effective_profile_id.clone())?
-                            .numeric_id
-                    }
+                let existing_space_id = parsed.space_id.or_else(|| self.spaces.active_space_id());
+                let target_id = match existing_space_id {
+                    Some(id) => format!("space-{id}-tab-{}", uuid::Uuid::new_v4().simple()),
+                    None => format!("space-tab-{}", uuid::Uuid::new_v4().simple()),
                 };
-                let target_id = format!("space-{space_id}-tab-{}", uuid::Uuid::new_v4().simple());
                 if let Some(ref pid) = effective_profile_id {
                     self.profiles
                         .prepare_profile_session(ctx, pid, Some(orch), &target_id)
@@ -156,9 +152,34 @@ impl LiveBrowserRpcService {
                     .browser_navigate(&target_id, &canonical)
                     .await
                     .map_err(Self::map_bot_error)?;
-                let tab = self
-                    .spaces
-                    .add_tab(space_id, &target_id, PageOrigin::Agent)?;
+                let (space_id, tab) = match existing_space_id {
+                    Some(id) => {
+                        let tab = self.spaces.add_tab(id, &target_id, PageOrigin::Agent)?;
+                        (id, tab)
+                    }
+                    None => {
+                        let created = self.spaces.create_space_with_profile(
+                            None,
+                            Some(&target_id),
+                            effective_profile_id.clone(),
+                        )?;
+                        let space_id = created.numeric_id;
+                        let tab = created
+                            .tabs
+                            .into_iter()
+                            .find(|t| t.target_id == target_id)
+                            .unwrap_or_else(|| super::types::SpaceTabSummary {
+                                label: "p1".to_string(),
+                                target_id: target_id.clone(),
+                                opened_by: "agent".to_string(),
+                                url: None,
+                                title: None,
+                                active: true,
+                                source: "cef".to_string(),
+                            });
+                        (space_id, tab)
+                    }
+                };
                 Ok(json!({
                     "ok": true,
                     "action": "open",

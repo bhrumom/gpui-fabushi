@@ -45,6 +45,7 @@ mod tests {
 
     use bot_browser::{
         ExtResultFacts, ExtTabInfo, ExtWireFrame, ExtensionHub, ExtensionSessionRegistration,
+        page_ledger::PageOrigin,
     };
     use serde_json::json;
 
@@ -143,6 +144,55 @@ mod tests {
         assert_eq!(finished["keep"], true);
         assert_eq!(finished["finish_plan"]["close_targets"].as_array().map(Vec::len), Some(0));
         assert_eq!(finished["finish_plan"]["retain_targets"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn resolve_orchestrator_session_id_tracks_active_tab_and_target_ids() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let reg = SpaceRegistry::open(tmp.path().join("browser_service"), None);
+
+        assert_eq!(
+            reg.resolve_orchestrator_session_id(None, None),
+            "fabushi-browser-default"
+        );
+
+        let created = reg
+            .create_space_with_profile(None, Some("space-tab-init"), None)
+            .expect("create space with initial target");
+        assert_eq!(created.numeric_id, 1);
+        assert_eq!(
+            reg.resolve_orchestrator_session_id(None, None),
+            "space-tab-init"
+        );
+
+        let second = reg
+            .add_tab(1, "space-1-tab-second", PageOrigin::Agent)
+            .expect("add second tab");
+        assert_eq!(second.label, "p2");
+
+        // Omitting space_id and tab_id must follow active_tab_label (p2), never a ghost p1.
+        assert_eq!(
+            reg.resolve_orchestrator_session_id(None, None),
+            "space-1-tab-second"
+        );
+        // Passing a tab label without space_id must resolve against the active space's ledger.
+        assert_eq!(
+            reg.resolve_orchestrator_session_id(None, Some("p1")),
+            "space-tab-init"
+        );
+        assert_eq!(
+            reg.resolve_orchestrator_session_id(None, Some("p2")),
+            "space-1-tab-second"
+        );
+        // Passing a raw target_id with or without space_id must not double-prefix it.
+        assert_eq!(
+            reg.resolve_orchestrator_session_id(Some(1), Some("space-1-tab-second")),
+            "space-1-tab-second"
+        );
+        assert_eq!(
+            reg.resolve_orchestrator_session_id(None, Some("space-1-tab-second")),
+            "space-1-tab-second"
+        );
     }
 
     #[tokio::test]

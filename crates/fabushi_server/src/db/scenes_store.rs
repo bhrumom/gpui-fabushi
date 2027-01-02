@@ -802,13 +802,6 @@ impl ServerDatabase {
         })
     }
 
-    /// Lists comments for a public code scene newest-first.
-    pub fn list_code_scene_comments(
-        &self,
-        id_or_slug: &str,
-    ) -> Result<Option<(Vec<CodeSceneCommentDto>, usize)>> {
-        self.list_code_scene_comments_for_viewer(id_or_slug, None)
-    }
 
     /// Lists comments for a code scene newest-first, enforcing private-owner and taken-down isolation.
     pub fn list_code_scene_comments_for_viewer(

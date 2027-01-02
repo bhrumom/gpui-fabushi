@@ -168,12 +168,6 @@ impl PointAndChatMachine {
         self.hierarchy_level
     }
 
-    pub fn hierarchy_depth_count(&self) -> usize {
-        self.hovered
-            .as_ref()
-            .map(|h| 1 + h.ancestor_chain.len())
-            .unwrap_or(0)
-    }
 
     pub fn drag_rect(&self) -> Option<ScreenRect> {
         self.drag_rect
@@ -187,9 +181,6 @@ impl PointAndChatMachine {
         self.pinned
     }
 
-    pub fn has_pending_approval(&self) -> bool {
-        self.pending_approval
-    }
 
     pub fn error_message(&self) -> Option<&str> {
         self.error_message.as_deref()

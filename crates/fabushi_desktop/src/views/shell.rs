@@ -2537,22 +2537,6 @@ impl AppShell {
         &self.inspector
     }
 
-    fn attach_overlay_close_observer<V: 'static>(
-        &self,
-        overlay: &Entity<V>,
-        is_closed: impl Fn(&V) -> bool + 'static,
-        on_close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        cx.observe(overlay, move |shell: &mut AppShell, ov: Entity<V>, cx| {
-            if is_closed(ov.read(cx)) {
-                on_close(shell, cx);
-                cx.notify();
-            }
-        })
-        .detach();
-    }
-
     pub(crate) fn nav_destination_for_active_panel(&self, cx: &App) -> NavDestination {
         match self.active_panel {
             ActiveWorkspacePanel::Chats | ActiveWorkspacePanel::ContentHub(_) => {
@@ -2625,9 +2609,6 @@ impl AppShell {
         self.reset_nav_destination_if(&[NavDestination::TalkMode, NavDestination::Calls], cx);
     }
 
-    pub fn show_remote_computer(&mut self, cx: &mut Context<Self>) {
-        self.open_remote_computers_hub(cx);
-    }
 
     pub fn hide_remote_computer(&mut self, cx: &mut Context<Self>) {
         if !self.overlays.is_passcode_locked {
@@ -2673,20 +2654,12 @@ impl AppShell {
         );
     }
 
-    pub fn hide_media_viewer(&mut self) {
-        self.ime.clear_ime_state();
-        self.overlays.media_viewer_overlay = None;
-    }
 
     pub(crate) fn close_media_viewer(&mut self, cx: &mut Context<Self>) {
         self.overlays.media_viewer_overlay = None;
         self.clear_ime_if_below_z5_unoccluded(cx);
     }
 
-    /// Returns the active section currently displayed inside `SettingsRouter`.
-    pub fn current_settings_section(&self, cx: &App) -> SettingsSectionType {
-        self.settings_router.read(cx).settings_section
-    }
 
     /// Opens or navigates within the lazy `SettingsRouter` modal and dismisses conflicting popovers.
     pub fn navigate_settings_to(&mut self, target: SettingsSectionType, cx: &mut Context<Self>) {
@@ -5803,6 +5776,7 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _frame_probe = super::FrameProbe::start("app_shell");
         if !self.window_activation_observed {
             self.window_activation_observed = true;
             cx.observe_window_activation(window, |this, win, cx| {
@@ -9663,20 +9637,7 @@ impl AppShell {
         self.overlay_stack.active_top_escape_target()
     }
 
-    /// Starts the 400ms `Mod`-hold `1..=9` tab hint timer (`MOD_HOLD_TAB_HINT_DELAY_MS = 400`).
-    pub fn begin_mod_hold_tab_hints(&mut self, now_ms: u64) {
-        self.tab_hint_state.threshold_ms = MOD_HOLD_TAB_HINT_DELAY_MS;
-        self.tab_hint_state.on_mod_pressed(now_ms);
-    }
 
-    /// Advances the 400ms `Mod`-hold clock and reveals `tab_hints_visible` once 400ms elapses.
-    pub fn tick_mod_hold_tab_hints(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
-        let changed = self.tab_hint_state.tick(now_ms);
-        if changed {
-            cx.notify();
-        }
-        changed
-    }
 
     /// Cancels `Mod`-hold tab hints immediately on modifier release (including before 400ms).
     pub fn cancel_tab_hints(&mut self, cx: &mut Context<Self>) -> bool {
@@ -9687,34 +9648,8 @@ impl AppShell {
         changed
     }
 
-    /// Marks streaming/animation activity started on `MemorySweepMachine` (30s active cadence).
-    pub fn notify_memory_sweep_activity_started(&mut self, now_ms: u64) -> Option<u64> {
-        let _ = self
-            .memory_sweep
-            .step(MemorySweepEvent::ActivityStarted { now_ms });
-        self.memory_sweep.next_wake_at_ms()
-    }
 
-    /// Marks activity stopped on `MemorySweepMachine`; rested state schedules zero idle wakes.
-    pub fn notify_memory_sweep_activity_stopped(&mut self, settle_reclaim: bool) {
-        let effect = self
-            .memory_sweep
-            .step(MemorySweepEvent::ActivityStopped { settle_reclaim });
-        if effect == MemorySweepEffect::ReclaimQuiet {
-            self.reclaim_quiet();
-        }
-        debug_assert_eq!(self.memory_sweep.state(), &MemorySweepState::Rested);
-    }
 
-    /// Advances the 30s quiet `MemorySweepMachine` timer and runs quiet reclamation when due.
-    pub fn tick_memory_sweep(&mut self, now_ms: u64) -> bool {
-        let effect = self.memory_sweep.step(MemorySweepEvent::Tick { now_ms });
-        if effect == MemorySweepEffect::ReclaimQuiet {
-            self.reclaim_quiet();
-            return true;
-        }
-        false
-    }
 
     /// Runs immediate lightweight resource reclamation on tab switch or tab close (`OC-F35`).
     pub fn reclaim_on_tab_switch_or_close(&mut self) {
@@ -9785,21 +9720,6 @@ impl AppShell {
         true
     }
 
-    /// Applies a named Fabushi lazy multi-theme preset from `views::theme::ThemeRegistry`.
-    pub fn apply_theme_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) {
-        let reg = global_theme_registry();
-        let prefer_dark = self.theme_state.theme_mode.is_dark();
-        let preset = reg.get_or_default(preset_id, prefer_dark);
-        let pal = preset.to_tdesktop_palette(
-            self.preferences.appearance.font_size.max(11),
-            self.theme_state.bubble_radius_px,
-        );
-        self.active_theme_preset_id = preset.id;
-        self.theme_state.palette = pal;
-        self.theme_state.theme_mode = pal.mode;
-        self.sync_theme_and_locale_to_views(cx);
-        cx.notify();
-    }
 
     fn handle_global_search_activation(
         &mut self,

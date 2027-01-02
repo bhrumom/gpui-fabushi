@@ -574,24 +574,6 @@ pub fn generate_and_store_protected_p256_credential(
     Ok((rec, register_body))
 }
 
-/// Legacy convenience wrapper kept for compatibility; seals via OS Keyring when available.
-pub fn generate_and_store_p256_credential(
-    app_root_dir: &Path,
-    server_url: &str,
-    user_id: u64,
-    username: &str,
-    device_name: &str,
-) -> Result<(LocalPasskeyRecord, serde_json::Value), String> {
-    generate_and_store_protected_p256_credential(
-        app_root_dir,
-        server_url,
-        user_id,
-        username,
-        device_name,
-        PasskeyProtectionMode::OsDeviceAuth,
-        None,
-    )
-}
 
 /// Upgrades a `LegacyUnprotected` local passkey in-place to encrypted storage (`OsDeviceAuth`, `PasskeyPin`, or `OsAndPin`).
 pub fn upgrade_legacy_credential_protection(

@@ -164,22 +164,6 @@ impl PendingConversationTurnRegistry {
         inner.turns.get(&key).map(|turn| turn.snapshot.clone())
     }
 
-    pub fn find_pending(&self, agent_id: &str, conversation_ref: &str) -> Vec<PendingConversationTurnSnapshot> {
-        let agent_id = agent_id.trim();
-        let conversation_ref = conversation_ref.trim();
-        let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.prune_expired_locked(&mut inner);
-        inner
-            .turns
-            .values()
-            .filter(|turn| {
-                !turn.snapshot.claimed
-                    && turn.snapshot.agent_id == agent_id
-                    && turn.snapshot.conversation_ref == conversation_ref
-            })
-            .map(|turn| turn.snapshot.clone())
-            .collect()
-    }
 
     pub fn claim_reply(
         &self,

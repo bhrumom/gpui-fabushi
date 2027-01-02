@@ -245,12 +245,6 @@ impl HostTracingInitializer {
         Some(tracing)
     }
 
-    pub fn reset_for_tests(&self) {
-        self.initialized
-            .lock()
-            .expect("host tracing init poisoned")
-            .take();
-    }
 }
 
 

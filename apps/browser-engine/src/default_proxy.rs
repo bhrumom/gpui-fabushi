@@ -283,6 +283,10 @@ fn file_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
     Some((meta.modified().ok(), meta.len()))
 }
 
+pub(crate) fn discover_app_dir(profile_root: &Path) -> Option<PathBuf> {
+    discover_app_dir_with(profile_root, |k| std::env::var(k).ok())
+}
+
 fn discover_app_dir_with<F>(profile_root: &Path, mut get_env: F) -> Option<PathBuf>
 where
     F: FnMut(&str) -> Option<String>,

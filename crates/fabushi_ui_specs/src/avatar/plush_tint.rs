@@ -508,9 +508,6 @@ pub struct PlushPiece {
 }
 
 impl PlushPiece {
-    pub fn view_box_str(&self) -> String {
-        format!("{} {} {} {}", self.sx, self.sy, self.sw, self.sh)
-    }
 }
 
 /// Rest capsule unprojection (`lt`, `plush.js:L605-L615`, `plush-felt.ts:L218-L226`).

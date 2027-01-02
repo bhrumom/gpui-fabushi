@@ -11,14 +11,7 @@ impl ProductionSessionWorkers {
         self.has_valid_native_credential.load(Ordering::SeqCst)
     }
 
-    pub fn with_valid_native_credential(self, valid: bool) -> Self {
-        self.set_has_valid_native_credential(valid);
-        self
-    }
 
-    pub fn set_account_data_root(&self, path: impl Into<PathBuf>) {
-        *self.account_data_root.lock().expect("account_data_root lock") = Some(path.into());
-    }
 
     pub fn account_data_root(&self) -> PathBuf {
         if let Some(ref path) = *self.account_data_root.lock().expect("account_data_root lock") {
@@ -38,13 +31,6 @@ impl ProductionSessionWorkers {
         self.agents_root.clone()
     }
 
-    pub fn set_telegram_key_clear_callback<F>(&self, callback: F)
-    where
-        F: Fn() -> Result<(), String> + Send + Sync + 'static,
-    {
-        *self.telegram_key_clear_callback.lock().expect("telegram_key_clear_callback lock") =
-            Some(Arc::new(callback));
-    }
 
     pub fn retire_legacy_telegram_data(
         &self,

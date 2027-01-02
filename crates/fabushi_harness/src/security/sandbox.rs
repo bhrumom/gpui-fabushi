@@ -243,14 +243,6 @@ fn find_executable(absolute_candidates: &[&str], path_name: &str) -> Option<Path
     None
 }
 
-/// Builds a macOS Seatbelt profile string for `ReadOnly` or `WorkspaceWrite`.
-pub fn build_seatbelt_profile(
-    profile: SandboxProfile,
-    workspace_root: &Path,
-    isolated_home: &Path,
-) -> Option<String> {
-    build_seatbelt_profile_with_denied_reads(profile, workspace_root, isolated_home, &[])
-}
 
 /// Builds a macOS Seatbelt profile string with explicit kernel-level `file-read*` denials
 /// (used to block subprocess reads of protected installed `.fapp` plugins and entitlement stores).

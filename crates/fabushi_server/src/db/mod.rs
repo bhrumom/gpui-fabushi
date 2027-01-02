@@ -204,6 +204,55 @@ impl ServerDatabase {
         })
     }
 
+    pub fn get_users_by_ids(
+        &self,
+        user_ids: &[UserId],
+    ) -> Result<std::collections::HashMap<u64, UserRecord>> {
+        let mut out = std::collections::HashMap::new();
+        if user_ids.is_empty() {
+            return Ok(out);
+        }
+        self.pool.with_reader(|conn| {
+            let placeholders = (1..=user_ids.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT user_id, username, phone, first_name, last_name, bio,
+                        password_hash, is_bot, is_verified, is_support, is_scam, is_fake,
+                        profile_photo_file_id, account_generation, created_at_ms, updated_at_ms
+                 FROM users WHERE user_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_db()?;
+            let ids: Vec<i64> = user_ids.iter().map(|u| u.0 as i64).collect();
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(ids.iter().copied()))
+                .map_db()?;
+            while let Some(row) = rows.next().map_db()? {
+                let rec = UserRecord {
+                    user_id: UserId(row.get::<_, i64>(0).map_db()? as u64),
+                    username: row.get(1).map_db()?,
+                    phone: row.get(2).map_db()?,
+                    first_name: row.get(3).map_db()?,
+                    last_name: row.get(4).map_db()?,
+                    bio: row.get(5).map_db()?,
+                    password_hash: row.get(6).map_db()?,
+                    is_bot: row.get::<_, i64>(7).map_db()? != 0,
+                    is_verified: row.get::<_, i64>(8).map_db()? != 0,
+                    is_support: row.get::<_, i64>(9).map_db()? != 0,
+                    is_scam: row.get::<_, i64>(10).map_db()? != 0,
+                    is_fake: row.get::<_, i64>(11).map_db()? != 0,
+                    profile_photo_file_id: row.get(12).map_db()?,
+                    account_generation: row.get::<_, i64>(13).map_db()? as u64,
+                    created_at_ms: row.get(14).map_db()?,
+                    updated_at_ms: row.get(15).map_db()?,
+                };
+                out.insert(rec.user_id.0, rec);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn get_user(&self, user_id: UserId) -> Result<Option<UserRecord>> {
         self.pool.with_reader(|conn| {
             let mut stmt = conn
@@ -576,16 +625,6 @@ impl ServerDatabase {
         })
     }
 
-    pub fn update_oauth_attempt_status(&self, attempt_id: &str, status: &str) -> Result<()> {
-        self.pool.with_conn(|conn| {
-            conn.execute(
-                "UPDATE account_oauth_attempts SET status = ?1 WHERE attempt_id = ?2",
-                params![status, attempt_id],
-            )
-            .map_db()?;
-            Ok(())
-        })
-    }
 
     pub fn update_oauth_attempt_status_if_pending(
         &self,
@@ -2251,14 +2290,6 @@ impl ServerDatabase {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UseRedeemCodeResult {
-    pub success: bool,
-    pub message: String,
-    pub days_added: u32,
-    pub expires_at_ms: i64,
-    pub plan_type: String,
-}
 
 /// Cross-platform conversation dialog summary matching Swift `FabushiChatSummary`
 /// and Desktop 4-pane dialog rows.

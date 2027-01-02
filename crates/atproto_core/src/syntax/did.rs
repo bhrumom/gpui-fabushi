@@ -122,10 +122,6 @@ impl Did {
         self.web_resolution_url(allow_localhost_port).is_ok()
     }
 
-    /// Returns `true` if the DID method is `key`.
-    pub fn is_key(&self) -> bool {
-        self.method() == "key"
-    }
 
     /// Returns `true` if the DID uses an ATProto blessed account DID method (`plc` or `web`).
     pub fn is_blessed_method(&self) -> bool {

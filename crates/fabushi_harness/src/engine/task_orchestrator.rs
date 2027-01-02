@@ -134,48 +134,6 @@ impl FabushiTaskOrchestrator {
         Ok(out)
     }
 
-    /// Pre-dispatch atomic model request reservation (reserving 1 slot for assessment when
-    /// `reserve_for_assessment` is true). Returns `true` when remaining budget <= 15%.
-    pub fn reserve_model_request(
-        &self,
-        task_id: &str,
-        reserve_for_assessment: bool,
-    ) -> Result<bool, TaskOrchestratorError> {
-        let _guard = self.lock.lock();
-        let mut task = self.load(task_id)?;
-        if task.status.is_terminal() {
-            return Err(TaskOrchestratorError::TerminalTask {
-                task_id: task.task_id,
-                state: task.status,
-            });
-        }
-        if let Some(cap) = task.limits.max_model_requests {
-            let effective_cap = if reserve_for_assessment {
-                cap.saturating_sub(1)
-            } else {
-                cap
-            };
-            if task.used_requests >= effective_cap {
-                return Err(TaskOrchestratorError::BudgetExceeded {
-                    dimension: "max_model_requests".to_string(),
-                    message: format!("used {} of cap {}", task.used_requests, effective_cap),
-                });
-            }
-        }
-        task.used_requests = task.used_requests.saturating_add(1);
-        let used_requests = task.used_requests;
-        push_task_event(
-            &mut task,
-            "model_request_started",
-            json!({ "used_requests": used_requests }),
-        );
-        self.save(&mut task)?;
-        let low_budget = task.limits.max_model_requests.is_some_and(|cap| {
-            let rem = cap.saturating_sub(task.used_requests) as f64;
-            rem <= (cap as f64) * LOW_BUDGET_FRACTION
-        });
-        Ok(low_budget)
-    }
 
     /// Validates and atomically activates a planner-proposed DAG plan (with completed-step reuse).
     pub fn activate_plan(

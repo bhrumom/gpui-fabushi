@@ -25,8 +25,6 @@ pub use text_entity::*;
 pub mod text_word;
 pub use text_word::*;
 
-pub mod text_isolated_emoji;
-pub use text_isolated_emoji::*;
 
 pub mod text_parser;
 pub use text_parser::*;

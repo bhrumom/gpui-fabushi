@@ -178,32 +178,6 @@ impl McpDispatchLedger {
         Ok(recovered)
     }
 
-    /// Registers a `Pending` call awaiting approval (or verifies identical binding on repeat).
-    pub fn register_pending(
-        &self,
-        binding: McpCallBinding,
-    ) -> Result<McpDispatchRecord, McpDispatchError> {
-        let _guard = self.lock.lock();
-        if let Some(existing) = self.load(&binding.scope, &binding.task_id, &binding.call_id)? {
-            if existing.binding != binding {
-                return Err(McpDispatchError::BindingMismatch {
-                    call_id: binding.call_id,
-                });
-            }
-            return Ok(existing);
-        }
-        let now = Utc::now().timestamp_millis();
-        let rec = McpDispatchRecord {
-            binding,
-            state: McpCallDispatchState::Pending,
-            cached_outcome: None,
-            created_at_ms: now,
-            updated_at_ms: now,
-            expires_at_ms: now.saturating_add(self.ttl_ms),
-        };
-        self.save(&rec)?;
-        Ok(rec)
-    }
 
     /// Authorizes a `Pending` call strictly bound to `binding`.
     pub fn authorize(&self, binding: &McpCallBinding) -> Result<McpDispatchRecord, McpDispatchError> {

@@ -653,19 +653,6 @@ impl VoiceRecorder {
         self.shared.level.load(Ordering::Acquire)
     }
 
-    pub fn poll_update(&self) -> CaptureUpdate {
-        let len = self
-            .shared
-            .samples
-            .lock()
-            .map(|g| g.len() as i32)
-            .unwrap_or(0);
-        CaptureUpdate {
-            samples: len,
-            level: self.current_level(),
-            finished: !self.recording,
-        }
-    }
 
     pub fn stop(&mut self) -> Result<RecordedVoiceNote> {
         self.stop_os_capture();

@@ -232,17 +232,7 @@ pub fn touch_sand_monitor_busy_lease<Ctx, Accessor>(
     );
 }
 
-pub fn sand_box_window_key(agent_id: &str, window_index: u32) -> String {
-    format!("{agent_id}#{window_index}")
-}
 
-pub fn clear_agent_window_connections<T>(
-    connections: &mut HashMap<String, T>,
-    agent_id: &str,
-) {
-    let prefix = format!("{agent_id}#");
-    connections.retain(|key, _| !key.starts_with(&prefix));
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxConnection<Accessor> {

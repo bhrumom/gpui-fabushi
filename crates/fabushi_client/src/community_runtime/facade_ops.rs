@@ -1262,23 +1262,4 @@ impl CommunityClientFacade {
         .await
     }
 
-    pub async fn get_actor_profile_as(
-        &self,
-        actor_id: &str,
-        handle_or_id: &str,
-    ) -> Result<ActorProfileResponse> {
-        let normalized = Self::normalize_explicit_actor(actor_id)?;
-        let h_remote = handle_or_id.to_string();
-        let h_local = handle_or_id.to_string();
-        self.execute_with_fallback(
-            false,
-            Some(normalized),
-            move |http, tok, act| async move {
-                http.community_get_actor_profile(tok.as_deref(), act.as_deref(), &h_remote)
-                    .await
-            },
-            move |local, act| local.get_actor_profile(act.as_deref(), &h_local),
-        )
-        .await
-    }
 }

@@ -249,46 +249,7 @@ pub fn watched_profile_path_agent_id(agents_root: &Path, path: &Path) -> Option<
     agent_dir.file_name()?.to_str().map(ToOwned::to_owned)
 }
 
-pub fn get_agent_display_profile(
-    sessions: &Arc<ProductionSessionWorkers>,
-    agent_id: &str,
-) -> Option<AgentDisplayProfile> {
-    let dir = sessions.agents_root().join(agent_id);
-    if !dir.is_dir() {
-        return None;
-    }
-    let profile = read_sand_profile_file(get_sand_profile_path(&dir));
-    Some(AgentDisplayProfile {
-        name: profile
-            .as_ref()
-            .map(|profile| profile.name.trim())
-            .filter(|name| !name.is_empty())
-            .unwrap_or(SAND_DEFAULT_AGENT_NAME)
-            .to_string(),
-        description: profile
-            .map(|profile| profile.description)
-            .unwrap_or_default(),
-    })
-}
 
-pub fn resolve_agent_profile(db_path: &Path) -> ResolvedAgentProfile {
-    let dir = db_path.parent().unwrap_or_else(|| Path::new("."));
-    let file_path = get_sand_profile_path(dir);
-    let profile = read_sand_profile_file(&file_path);
-    ResolvedAgentProfile {
-        name: profile
-            .as_ref()
-            .map(|profile| profile.name.trim())
-            .filter(|name| !name.is_empty())
-            .unwrap_or(SAND_DEFAULT_AGENT_NAME)
-            .to_string(),
-        description: profile
-            .map(|profile| profile.description)
-            .unwrap_or_default(),
-        file_path,
-        settings_file_path: get_sand_settings_path(dir),
-    }
-}
 
 pub fn read_profile_watch_name(
     sessions: &Arc<ProductionSessionWorkers>,

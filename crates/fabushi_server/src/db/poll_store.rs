@@ -229,6 +229,46 @@ impl ServerDatabase {
         })
     }
 
+    pub fn get_message_extras_for_page(
+        &self,
+        chat_id: ChatId,
+        message_ids: &[MsgId],
+    ) -> Result<std::collections::HashMap<i64, (Option<String>, Option<i64>, u32)>> {
+        let mut out = std::collections::HashMap::new();
+        if message_ids.is_empty() {
+            return Ok(out);
+        }
+        self.pool.with_reader(|conn| {
+            let placeholders = (2..=message_ids.len() + 1)
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT message_id, inline_keyboard_json, scheduled_at_ms, view_count
+                 FROM messages WHERE chat_id = ?1 AND message_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql).map_db()?;
+            let mut params_vec: Vec<i64> = Vec::with_capacity(message_ids.len() + 1);
+            params_vec.push(chat_id.0);
+            params_vec.extend(message_ids.iter().map(|m| m.0));
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(params_vec.iter().copied()))
+                .map_db()?;
+            while let Some(r) = rows.next().map_db()? {
+                let mid: i64 = r.get(0).map_db()?;
+                out.insert(
+                    mid,
+                    (
+                        r.get(1).map_db()?,
+                        r.get(2).map_db()?,
+                        r.get::<_, i64>(3).map_db()? as u32,
+                    ),
+                );
+            }
+            Ok(out)
+        })
+    }
+
     pub fn get_message_extras(
         &self,
         chat_id: ChatId,

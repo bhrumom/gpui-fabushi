@@ -115,25 +115,6 @@ impl Default for GatewayBridgeHub {
 }
 
 impl GatewayBridgeHub {
-    pub fn with_handlers<Subscribe, Response>(
-        on_request_subscribe: Subscribe,
-        on_response: Response,
-    ) -> Self
-    where
-        Subscribe: Fn(Sender<Value>) -> GatewayBridgeClose + Send + Sync + 'static,
-        Response: Fn(Value) + Send + Sync + 'static,
-    {
-        Self {
-            on_request_subscribe: Some(Arc::new(on_request_subscribe)),
-            on_response: Some(Arc::new(on_response)),
-            ..Self::default()
-        }
-    }
-    pub fn publish_request(&self, frame: Value) {
-        if let Ok(mut subscribers) = self.request_subscribers.lock() {
-            subscribers.retain(|subscriber| subscriber.send(frame.clone()).is_ok());
-        }
-    }
 
     pub fn subscribe_requests(&self) -> GatewayBridgeSubscription {
         let (sender, receiver) = mpsc::channel();
@@ -156,27 +137,8 @@ impl GatewayBridgeHub {
         }
     }
 
-    pub fn subscribe_responses(&self) -> Receiver<Value> {
-        let (sender, receiver) = mpsc::channel();
-        if let Ok(mut subscribers) = self.response_subscribers.lock() {
-            subscribers.push(sender);
-        }
-        receiver
-    }
 
-    pub fn request_subscriber_count(&self) -> usize {
-        self.request_subscribers
-            .lock()
-            .map(|subscribers| subscribers.len())
-            .unwrap_or_default()
-    }
 
-    pub fn response_subscriber_count(&self) -> usize {
-        self.response_subscribers
-            .lock()
-            .map(|subscribers| subscribers.len())
-            .unwrap_or_default()
-    }
 }
 
 pub type GatewayEventHub = crate::host_event_bus::SandHostEventBus;

@@ -31,11 +31,5 @@ impl IvFontManager {
         Self::default()
     }
 
-    pub fn set_family(&mut self, family: IvFontFamily) {
-        self.current_family = family;
-    }
 
-    pub fn set_base_size(&mut self, size: f32) {
-        self.base_size = size.clamp(12.0, 28.0);
-    }
 }

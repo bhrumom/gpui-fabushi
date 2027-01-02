@@ -38,13 +38,6 @@ fn classifier_measurement_reporter(
     CLASSIFIER_MEASUREMENT_REPORTER.get_or_init(|| Mutex::new(None))
 }
 
-pub fn pin_sand_auto_review_classifier_measurement_reporter(
-    reporter: Option<SmartModeClassifierMeasurementReporter>,
-) {
-    *classifier_measurement_reporter()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = reporter;
-}
 
 fn report_classifier_measurement(measurement: SmartModeClassifierMeasurement) {
     let reporter = classifier_measurement_reporter()
@@ -218,21 +211,7 @@ impl SandBackendSmartModeClassifierExecutor {
     }
 }
 
-pub fn create_sand_backend_smart_mode_classifier_executor(
-    auth: Arc<HostAuthExtension>,
-) -> Result<SandBackendSmartModeClassifierExecutor, SandSmartModeClassifierError> {
-    SandBackendSmartModeClassifierExecutor::production(auth)
-}
 
-pub fn create_sand_backend_smart_mode_classifier_executor_with_cancellation(
-    auth: Arc<HostAuthExtension>,
-    cancellation: CursorRequestCancellation,
-) -> Result<SandBackendSmartModeClassifierExecutor, SandSmartModeClassifierError> {
-    SandBackendSmartModeClassifierExecutor::production_with_cancellation(
-        auth,
-        cancellation,
-    )
-}
 
 impl<Target, ConversationMessage>
     SandAutoReviewClassifierExecutor<Target, ConversationMessage>

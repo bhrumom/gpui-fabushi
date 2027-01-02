@@ -42,44 +42,7 @@ pub fn is_valid_iana_time_zone(value: &str) -> bool {
     value.parse::<Tz>().is_ok()
 }
 
-/// Traverses a nested JSON Value along a dot-separated path (e.g. "foo.bar"),
-/// blocking prototype-bearing keys like "__proto__", "prototype", and "constructor".
-pub fn get_json_value_at_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
-    let mut cursor = root;
-    for part in path.split('.') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() || trimmed == "__proto__" || trimmed == "prototype" || trimmed == "constructor" {
-            return None;
-        }
-        cursor = cursor.as_object()?.get(trimmed)?;
-    }
-    Some(cursor)
-}
 
-/// Mutates a nested JSON Object along a dot-separated path, creating intermediate objects
-/// and rejecting unsafe prototype keys.
-pub fn set_json_value_at_path(root: &mut Value, path: &str, val: Value) -> Result<(), &'static str> {
-    let parts: Vec<&str> = path.split('.').map(str::trim).collect();
-    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
-        return Err("Invalid path. Use non-empty dot notation (e.g. foo.bar)");
-    }
-    if parts.iter().any(|p| *p == "__proto__" || *p == "prototype" || *p == "constructor") {
-        return Err("Unsafe path segment: prototype pollution prevented");
-    }
-    if !root.is_object() {
-        *root = Value::Object(Map::new());
-    }
-    let mut cursor = root.as_object_mut().unwrap();
-    let (leaf, ancestors) = parts.split_last().unwrap();
-    for ancestor in ancestors {
-        if !cursor.contains_key(*ancestor) || !cursor[*ancestor].is_object() {
-            cursor.insert((*ancestor).to_string(), Value::Object(Map::new()));
-        }
-        cursor = cursor.get_mut(*ancestor).unwrap().as_object_mut().unwrap();
-    }
-    cursor.insert((*leaf).to_string(), val);
-    Ok(())
-}
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,33 +202,7 @@ impl SettingsService {
             write_lock: Mutex::new(()),
         }
     }
-    pub fn get_settings_path(&self) -> &Path {
-        &self.settings_path
-    }
 
-    /// Returns secret-free provenance for the persisted settings source.
-    pub fn get_config_source_metadata(&self) -> Value {
-        let path = self.settings_path.to_string_lossy().into_owned();
-        let Ok(raw) = fs::read(&self.settings_path) else {
-            return json!({
-                "path": path,
-                "exists": self.settings_path.exists(),
-                "valid": false,
-                "rawHash": Value::Null,
-            });
-        };
-        let valid = serde_json::from_slice::<Value>(&raw)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-            .and_then(|object| object.get("version").and_then(Value::as_i64))
-            == Some(1);
-        json!({
-            "path": path,
-            "exists": true,
-            "valid": valid,
-            "rawHash": crate::sha256::sha256_hex(raw),
-        })
-    }
     pub(crate) fn empty_settings() -> Map<String, Value> {
         Map::from_iter([
             ("version".into(), Value::from(1)),
@@ -393,15 +330,6 @@ impl SettingsService {
         self.get_user_time_zone_override()
             .or_else(|| self.get_detected_user_time_zone())
     }
-    pub fn set_user_time_zone(&self, value: Option<&str>) -> Result<bool, String> {
-        self.set_zone_field("userTimeZone", value)
-    }
-    pub fn set_user_time_zone_override(
-        &self,
-        value: Option<&str>,
-    ) -> Result<bool, String> {
-        self.set_zone_field("userTimeZoneOverride", value)
-    }
     fn set_zone_field(
         &self,
         field: &str,
@@ -449,40 +377,6 @@ impl SettingsService {
         let settings = self.load();
         normalize_sand_auto_review_instructions(settings.get("autoReviewInstructions"))
     }
-    pub fn set_auto_review_instructions(
-        &self,
-        value: &SandAutoReviewInstructions,
-    ) -> Result<bool, String> {
-        let normalized = SandAutoReviewInstructions {
-            is_enabled: value.is_enabled,
-            allow_instructions: normalize_auto_review_instruction_list(Some(&Value::Array(
-                value
-                    .allow_instructions
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect(),
-            ))),
-            block_instructions: normalize_auto_review_instruction_list(Some(&Value::Array(
-                value
-                    .block_instructions
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect(),
-            ))),
-        };
-        if normalized == SandAutoReviewInstructions::default() {
-            self.set_json_field("autoReviewInstructions", None)
-        } else {
-            let next = json!({
-                "isEnabled": normalized.is_enabled,
-                "allowInstructions": normalized.allow_instructions,
-                "blockInstructions": normalized.block_instructions
-            });
-            self.set_json_field("autoReviewInstructions", Some(next))
-        }
-    }
 
     pub fn get_local_tool_permission_choice(&self) -> SandLocalToolPermission {
         normalize_sand_local_tool_permission(
@@ -512,24 +406,12 @@ impl SettingsService {
             Some(Value::String(value.as_str().into())),
         )
     }
-    pub fn set_local_tool_permission_ceiling(
-        &self,
-        value: Option<SandLocalToolPermission>,
-    ) -> Result<bool, String> {
-        self.set_json_field(
-            "localToolPermissionCeiling",
-            value.map(|value| Value::String(value.as_str().into())),
-        )
-    }
 
     pub fn get_webauthn_proxy_enabled(&self) -> bool {
         self.load()
             .get("webauthnProxyEnabled")
             .and_then(Value::as_bool)
             != Some(false)
-    }
-    pub fn set_webauthn_proxy_enabled(&self, value: bool) -> Result<bool, String> {
-        self.set_json_field("webauthnProxyEnabled", Some(Value::Bool(value)))
     }
 
     pub fn get_agent_default_model(&self) -> Option<Value> {
@@ -539,70 +421,18 @@ impl SettingsService {
             .cloned()
             .map(force_model_max_mode)
     }
-    pub fn set_agent_default_model(
-        &self,
-        value: Option<&Value>,
-    ) -> Result<bool, String> {
-        if value.is_some_and(|value| !is_model_selection(value)) {
-            return Ok(false);
-        }
-        self.set_json_field(
-            "agentDefaultModel",
-            value.cloned().map(force_model_max_mode),
-        )
-    }
     pub fn get_computer_use_model(&self) -> Option<Value> {
         self.load()
             .get("computerUseModel")
             .filter(|value| is_model_selection(value))
             .cloned()
     }
-    pub fn set_computer_use_model(
-        &self,
-        value: Option<&Value>,
-    ) -> Result<bool, String> {
-        if value.is_some_and(|value| !is_model_selection(value)) {
-            return Ok(false);
-        }
-        self.set_json_field("computerUseModel", value.cloned())
-    }
 
     pub fn get_mcp_box_servers(&self) -> Vec<String> {
         unique_strings(self.load().get("mcpBoxServers"))
     }
-    pub fn set_mcp_box_servers(&self, names: &[String]) -> Result<bool, String> {
-        self.set_json_field(
-            "mcpBoxServers",
-            Some(Value::Array(
-                dedupe_non_empty(names.iter().cloned())
-                    .into_iter()
-                    .map(Value::String)
-                    .collect(),
-            )),
-        )
-    }
     pub fn get_mcp_custom_instructions(&self) -> BTreeMap<String, String> {
         normalize_legacy_instructions(self.load().get("mcpCustomInstructions"))
-    }
-    pub fn set_mcp_custom_instructions(
-        &self,
-        value: BTreeMap<String, String>,
-    ) -> Result<bool, String> {
-        let normalized = value
-            .into_iter()
-            .filter_map(|(name, value)| {
-                let value = clamp_mcp_custom_instruction(&value);
-                if value.trim().is_empty() && default_mcp_custom_instruction(&name).is_empty() {
-                    None
-                } else {
-                    Some((name, Value::String(value)))
-                }
-            })
-            .collect::<Map<String, Value>>();
-        self.set_json_field(
-            "mcpCustomInstructions",
-            Some(Value::Object(normalized)),
-        )
     }
 
     pub fn get_pinned_agent_ids(&self) -> Option<Vec<String>> {
@@ -612,58 +442,13 @@ impl SettingsService {
             .and_then(Value::as_array)
             .map(|_| unique_strings(settings.get("pinnedAgentIds")))
     }
-    pub fn set_pinned_agent_ids(&self, ids: &[String]) -> Result<bool, String> {
-        self.set_json_field(
-            "pinnedAgentIds",
-            Some(Value::Array(
-                dedupe_non_empty(ids.iter().cloned())
-                    .into_iter()
-                    .map(Value::String)
-                    .collect(),
-            )),
-        )
-    }
     pub fn get_sidebar_sections(&self) -> Option<Vec<Value>> {
         let settings = self.load();
         let raw = settings.get("sidebarSections")?.as_array()?;
         Some(normalize_sidebar_sections(raw, None))
     }
-    pub fn set_sidebar_sections(&self, sections: &[Value]) -> Result<bool, String> {
-        let stored = self.get_sidebar_sections();
-        self.set_json_field(
-            "sidebarSections",
-            Some(Value::Array(normalize_sidebar_sections(
-                sections,
-                stored.as_deref(),
-            ))),
-        )
-    }
     pub fn get_has_seen_onboarding(&self) -> Option<bool> {
         self.load().get("hasSeenOnboarding").and_then(Value::as_bool)
-    }
-    pub fn set_has_seen_onboarding(&self, value: bool) -> Result<bool, String> {
-        let mut settings = self.load();
-        let scope = settings
-            .get("mcpCustomInstructionsAccountScope")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let mut changed =
-            settings.get("hasSeenOnboarding").and_then(Value::as_bool) != Some(value);
-        settings.insert("hasSeenOnboarding".into(), Value::Bool(value));
-        settings.remove("hasSeenOnboardingAccountScope");
-        if let Some(scope) = scope {
-            settings.insert(
-                "hasSeenOnboardingAccountScope".into(),
-                Value::String(scope),
-            );
-            changed = true;
-        }
-        if !changed {
-            return Ok(false);
-        }
-        self.persist(&settings).map_err(|error| error.to_string())?;
-        self.notify_changes(vec!["hasSeenOnboarding".into()]);
-        Ok(true)
     }
 
     pub fn get_inference_provider(&self) -> String {
@@ -673,15 +458,6 @@ impl SettingsService {
             .filter(|provider| INFERENCE_PROVIDERS.contains(provider))
             .unwrap_or("cursor")
             .to_string()
-    }
-    pub fn set_inference_provider(&self, value: &str) -> Result<bool, String> {
-        if !INFERENCE_PROVIDERS.contains(&value) {
-            return Ok(false);
-        }
-        self.set_json_field(
-            "inferenceProvider",
-            Some(Value::String(value.into())),
-        )
     }
     pub fn get_inference_router_usage(&self) -> Value {
         normalize_inference_usage(self.load().get("inferenceRouterUsage"))
@@ -727,56 +503,5 @@ impl SettingsService {
         }
         disabled_notification_config()
     }
-    pub fn set_notification_config(&self, _input: &Value) -> Result<bool, String> {
-        self.set_json_field(
-            "notifications",
-            Some(json!({ "isEnabled": false })),
-        )
-    }
 
-    pub fn subscribe_to_user_time_zone(
-        &self,
-        listener: UserTimeZoneListener,
-    ) -> SettingsSubscription<dyn Fn(Option<String>) + Send + Sync + 'static> {
-        let id = self.next_listener_id.fetch_add(1, Ordering::Relaxed);
-        self.user_time_zone_listeners
-            .lock()
-            .expect("settings timezone listeners poisoned")
-            .insert(id, listener);
-        SettingsSubscription {
-            id,
-            listeners: Arc::clone(&self.user_time_zone_listeners),
-            active: true,
-        }
-    }
-    pub fn subscribe_to_changes(
-        &self,
-        listener: SettingsChangeListener,
-    ) -> SettingsSubscription<dyn Fn(Vec<String>) + Send + Sync + 'static> {
-        let id = self.next_listener_id.fetch_add(1, Ordering::Relaxed);
-        self.change_listeners
-            .lock()
-            .expect("settings change listeners poisoned")
-            .insert(id, listener);
-        SettingsSubscription {
-            id,
-            listeners: Arc::clone(&self.change_listeners),
-            active: true,
-        }
-    }
-    pub fn subscribe_to_feature_flag_overrides(
-        &self,
-        listener: FeatureFlagOverrideListener,
-    ) -> SettingsSubscription<dyn Fn(BTreeMap<String, bool>) + Send + Sync + 'static> {
-        let id = self.next_listener_id.fetch_add(1, Ordering::Relaxed);
-        self.feature_flag_override_listeners
-            .lock()
-            .expect("settings feature override listeners poisoned")
-            .insert(id, listener);
-        SettingsSubscription {
-            id,
-            listeners: Arc::clone(&self.feature_flag_override_listeners),
-            active: true,
-        }
-    }
 }

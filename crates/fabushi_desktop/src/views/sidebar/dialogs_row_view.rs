@@ -1267,64 +1267,7 @@ pub(crate) fn render_openbot_dialog_avatar_with_badge_interactive(
         })
 }
 
-/// Renders an OpenBot avatar with bottom-right felt status badge (`Working3Balls`, `UnreadPlum`,
-/// `WaitingAmber`, `ErrorRaspberry`, `RespondedGreen`).
-#[allow(dead_code)]
-pub(crate) fn render_openbot_dialog_avatar_with_badge(
-    item: &DialogItemModel,
-    meta: &SidebarDialogMeta,
-    palette: &TdesktopThemePalette,
-    avatar_size_px: f32,
-    surface_bg_hex: u32,
-    is_selected: bool,
-    badge_state: Option<FeltStatusBadgeState>,
-) -> Div {
-    render_openbot_dialog_avatar_with_badge_interactive(
-        item,
-        meta,
-        palette,
-        avatar_size_px,
-        surface_bg_hex,
-        is_selected,
-        badge_state,
-        "sidebar-dialog",
-        None,
-        false,
-        true,
-    )
-}
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_dialog_row_item<V: 'static>(
-    item: &DialogItemModel,
-    index: usize,
-    is_selected: bool,
-    is_narrow: bool,
-    meta: &SidebarDialogMeta,
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    cx: &mut Context<V>,
-    on_select: impl Fn(&mut V, &mut Context<V>) + 'static,
-    on_context: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
-    on_toggle_topics: impl Fn(&mut V, &mut Context<V>) + 'static,
-    on_open_miniapp: impl Fn(&mut V, String, &mut Context<V>) + 'static,
-) -> AnyElement {
-    let width_px = if is_narrow { 200.0 } else { 280.0 };
-    render_dialog_row_item_with_width(
-        item,
-        index,
-        is_selected,
-        width_px,
-        meta,
-        palette,
-        lang_id,
-        cx,
-        on_select,
-        on_context,
-        on_toggle_topics,
-        on_open_miniapp,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_dialog_row_item_with_width<V: 'static>(

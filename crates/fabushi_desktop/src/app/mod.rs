@@ -31,7 +31,7 @@ pub use preferences::{
     NotificationPreferences, ThemeMode,
 };
 pub use updater::{
-    compare_semver, is_newer_version, parse_binary_version_output, parse_github_release_json,
+    compare_semver, is_newer_version, is_prerelease_version, parse_binary_version_output, parse_github_release_json,
     parse_github_releases_list_json, parse_release_manifest, AvailableUpdateInfo,
     DesktopUpdateSnapshot, DesktopUpdateState, DesktopUpdater, PlatformAssetEntry,
     UpdateReleaseManifest, UpdaterNetworkOptions, CURRENT_APP_VERSION,
@@ -93,10 +93,6 @@ impl TelegramApp {
         self.window_runtime.apply_viewport_width(width_px);
     }
 
-    /// Computes responsive column widths for NavRail, ChatSidebar, Stage, and ContextInspector.
-    pub fn column_metrics(&self, viewport_width_px: f32, inspector_open: bool, has_active_chat: bool) -> ShellColumnMetrics {
-        compute_shell_column_metrics(viewport_width_px, inspector_open, has_active_chat)
-    }
 
     /// Binds an authenticated user session into the domain and window controllers.
     pub fn bind_authenticated_session(

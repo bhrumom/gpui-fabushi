@@ -287,9 +287,6 @@ impl UserMemoryStore {
         get_user_memory_dir(&self.sand_root)
     }
 
-    pub fn get_own_shard_location(&self) -> PathBuf {
-        get_user_memory_shard_dir(&self.sand_root, &self.own_agent_id)
-    }
 
     pub fn recall(&self, profile_limit: usize, recent_limit: usize) -> UserMemoryRecall {
         let mut profile = Vec::new();
@@ -394,83 +391,6 @@ impl ProjectMemoryStore {
         output
     }
 
-    pub fn recall_for_prompt(
-        &self,
-        profile_limit: usize,
-        recent_limit: usize,
-        injected_cap: usize,
-    ) -> ProjectMemoryPromptRecall {
-        let mut blocks = Vec::new();
-        for slug in self.membership.read() {
-            let mut profile = Vec::new();
-            let mut recent = Vec::new();
-            let mut agent_ids =
-                read_child_directory_names(&get_project_memory_shards_dir(&self.sand_root, &slug));
-            agent_ids.sort();
-            for agent_id in agent_ids {
-                let store = FileMemoryStore::new(get_project_memory_shard_dir(
-                    &self.sand_root,
-                    &slug,
-                    &agent_id,
-                ));
-                let recalled = store.recall(usize::MAX);
-                let agent_name = (self.resolve_agent_name)(&agent_id);
-                profile.extend(recalled.profile.into_iter().map(|memory| ScopedMemoryRecord {
-                    agent_id: agent_id.clone(),
-                    agent_name: agent_name.clone(),
-                    memory,
-                }));
-                recent.extend(recalled.recent.into_iter().map(|memory| ScopedMemoryRecord {
-                    agent_id: agent_id.clone(),
-                    agent_name: agent_name.clone(),
-                    memory,
-                }));
-            }
-            let profile = merge_scoped_memory_records(profile, profile_limit, false);
-            let recent = merge_scoped_memory_records(recent, recent_limit, true);
-            blocks.push(ProjectMemoryBlock {
-                name: read_project_name(&self.sand_root, &slug),
-                own_shard_dir: get_project_memory_shard_dir(
-                    &self.sand_root,
-                    &slug,
-                    &self.own_agent_id,
-                ),
-                slug,
-                recall: UserMemoryRecall { profile, recent },
-            });
-        }
-        blocks.sort_by(|left, right| {
-            let left_has = !left.recall.profile.is_empty() || !left.recall.recent.is_empty();
-            let right_has = !right.recall.profile.is_empty() || !right.recall.recent.is_empty();
-            let newest = |block: &ProjectMemoryBlock| {
-                block
-                    .recall
-                    .profile
-                    .iter()
-                    .chain(block.recall.recent.iter())
-                    .map(|record| record.memory.created_at)
-                    .max()
-                    .unwrap_or(0)
-            };
-            right_has
-                .cmp(&left_has)
-                .then_with(|| newest(right).cmp(&newest(left)))
-                .then_with(|| left.slug.cmp(&right.slug))
-        });
-        let injected_count = injected_cap.min(blocks.len());
-        let also_member_of = blocks[injected_count..]
-            .iter()
-            .map(|block| ProjectMemoryMembership {
-                slug: block.slug.clone(),
-                name: block.name.clone(),
-            })
-            .collect();
-        let injected = blocks.into_iter().take(injected_count).collect();
-        ProjectMemoryPromptRecall {
-            injected,
-            also_member_of,
-        }
-    }
 }
 
 fn read_project_name(sand_root: &Path, slug: &str) -> String {
@@ -606,27 +526,7 @@ impl MemoryService {
         })
     }
 
-    pub fn user_memory_store(
-        &self,
-        own_agent_id: impl Into<String>,
-        resolve_agent_name: Arc<dyn Fn(&str) -> String + Send + Sync>,
-    ) -> UserMemoryStore {
-        UserMemoryStore::new(&self.sand_root, own_agent_id, resolve_agent_name)
-    }
 
-    pub fn project_memory_store(
-        &self,
-        own_agent_id: impl Into<String>,
-        membership: AgentProjectMembership,
-        resolve_agent_name: Arc<dyn Fn(&str) -> String + Send + Sync>,
-    ) -> ProjectMemoryStore {
-        ProjectMemoryStore::new(
-            &self.sand_root,
-            own_agent_id,
-            membership,
-            resolve_agent_name,
-        )
-    }
 
     pub fn list(&self, agent_id: &str) -> Vec<MemoryRecord> {
         self.store_for_agent(agent_id).list_memories(100)
@@ -732,32 +632,6 @@ impl MemoryService {
             .is_some_and(|bridge| bridge.is_enabled())
     }
 
-    pub fn record_memory_evidence(
-        &self,
-        agent_id: &str,
-        evidence_id: Option<String>,
-        user: &str,
-        assistant: &str,
-        occurred_at: i64,
-    ) -> bool {
-        let bridge = self
-            .synthesis_bridge
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .and_then(Weak::upgrade);
-        let Some(bridge) = bridge.filter(|bridge| bridge.is_enabled()) else {
-            return false;
-        };
-        bridge.record_turn(
-            agent_id,
-            evidence_id,
-            user,
-            assistant,
-            occurred_at,
-        );
-        true
-    }
 
     pub fn synthesis_target_for_agent(&self, agent_id: &str) -> Option<FileMemoryStore> {
         let agent_dir = self.agents_root_dir.join(agent_id);

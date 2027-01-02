@@ -1156,7 +1156,3 @@ async fn guest_auth_rotate(
     }
 }
 
-/// Helper resolving canonical teleport root path for external callers/tests.
-pub fn guest_teleport_root(workspace_dir: &Path) -> PathBuf {
-    workspace_dir.join("teleports")
-}

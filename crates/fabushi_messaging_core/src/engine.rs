@@ -790,9 +790,6 @@ impl MessagingEngine {
     pub fn state(&self) -> &MessagingState {
         &self.state
     }
-    pub fn into_state(self) -> MessagingState {
-        self.state
-    }
 
     pub fn execute(&mut self, command: Command) -> Result<Vec<Event>, EngineError> {
         let events = self.decide(command)?;

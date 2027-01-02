@@ -12,12 +12,6 @@ pub type HostEventFailureReporter = Arc<dyn Fn(&Value) + Send + Sync + 'static>;
 
 static HOST_EVENT_FAILURE_REPORTER: OnceLock<Mutex<Option<HostEventFailureReporter>>> = OnceLock::new();
 
-pub fn pin_host_event_failure_reporter(reporter: Option<HostEventFailureReporter>) {
-    let slot = HOST_EVENT_FAILURE_REPORTER.get_or_init(|| Mutex::new(None));
-    if let Ok(mut current) = slot.lock() {
-        *current = reporter;
-    }
-}
 
 fn report_pinned_host_event_failure(report: &Value) {
     let reporter = HOST_EVENT_FAILURE_REPORTER

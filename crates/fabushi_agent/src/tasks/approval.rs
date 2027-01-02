@@ -45,11 +45,6 @@ impl ApprovalGate {
         }
     }
 
-    pub fn with_custom_ttl(mut self, ttl_ms: u64) -> Self {
-        self.ttl_ms = ttl_ms;
-        self.expires_at_ms = self.created_at_ms.saturating_add(ttl_ms);
-        self
-    }
 
     pub fn decide(&mut self, decision: ApprovalDecision) -> Result<()> {
         if self.decision.is_some() {

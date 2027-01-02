@@ -13,15 +13,7 @@ use super::local_tool_permission_resolution::{
     resolve_local_tool_permission_ask,
 };
 
-pub const LOCAL_TOOL_PERMISSION_DEPENDENCIES: &[HostExtensionId] = &[
-    HostExtensionId::Settings,
-    HostExtensionId::Telemetry,
-    HostExtensionId::Transcript,
-];
 
-pub fn local_tool_permission_extension_id() -> HostExtensionId {
-    HostExtensionId::LocalToolPermission
-}
 
 #[derive(Clone)]
 struct TranscriptBinding {
@@ -97,63 +89,8 @@ impl HostLocalToolPermissionExtension {
         self.controller.subscribe(listener)
     }
 
-    pub fn bind_transcript(
-        &self,
-        widget_responses: Arc<WidgetResponses>,
-        boot_sweep_started_at_ms: u64,
-        on_stranded_retirement: Option<Arc<dyn Fn() + Send + Sync>>,
-        log: Option<Arc<dyn Fn(&str) + Send + Sync>>,
-    ) {
-        *self
-            .transcript
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(TranscriptBinding {
-            widget_responses,
-            boot_sweep_started_at_ms,
-            on_stranded_retirement,
-            log,
-        });
-    }
 
-    pub fn background_work_ready(&self) -> usize {
-        let binding = self
-            .transcript
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let Some(binding) = binding else {
-            return 0;
-        };
-        binding
-            .widget_responses
-            .expire_all_pending_local_tool_permission_cards(Some(
-                binding.boot_sweep_started_at_ms,
-            ))
-    }
 
-    pub fn resolve_ask(
-        &self,
-        args: &LocalToolPermissionResolutionArgs,
-    ) -> Result<(), SandLocalToolPermissionResolutionError> {
-        let binding = self
-            .transcript
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-            .ok_or_else(|| SandLocalToolPermissionResolutionError::Transcript(
-                "local-tool permission transcript is not bound".into(),
-            ))?;
-        let stranded = binding
-            .on_stranded_retirement
-            .as_deref()
-            .map(|callback| callback as &dyn Fn());
-        resolve_local_tool_permission_ask(
-            self.controller.as_ref(),
-            binding.widget_responses.as_ref(),
-            args,
-            stranded,
-        )
-    }
 
     pub fn note_permission_changed(&self) {
         self.controller.note_permission_changed();
@@ -163,23 +100,5 @@ impl HostLocalToolPermissionExtension {
         self.controller.forget_agent(agent_id);
     }
 
-    pub fn log_boot_sweep_failure(&self, message: &str) {
-        let binding = self
-            .transcript
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(log) = binding.and_then(|binding| binding.log) {
-            log(message);
-        }
-    }
 }
 
-pub fn start_local_tool_permission_extension(
-    settings: Arc<SettingsService>,
-) -> HostLocalToolPermissionExtension {
-    HostLocalToolPermissionExtension {
-        controller: Arc::new(SandLocalToolPermissionController::production(settings)),
-        transcript: Arc::new(Mutex::new(None)),
-    }
-}

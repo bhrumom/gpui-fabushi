@@ -878,9 +878,6 @@ impl<Projection> GeneratedTranscriptOccurrenceCodec<Projection> {
         Self { tool_json }
     }
 
-    pub fn tool_json_projection(&self) -> &Projection {
-        &self.tool_json
-    }
 }
 
 impl<Projection> TranscriptOccurrenceCodec

@@ -288,9 +288,6 @@ pub struct DesignModeChatHandoff {
 }
 
 impl DesignModeCapture {
-    pub fn to_contract(&self) -> DesignCaptureContract {
-        self.contract.clone()
-    }
 
     pub fn to_orca_capture_contract(&self) -> DesignCaptureContract {
         self.contract.clone()

@@ -542,10 +542,6 @@ impl FingerprintStudioState {
         self.profiles.iter().find(|p| p.id == sel)
     }
 
-    pub fn selected_profile_mut(&mut self) -> Option<&mut FingerprintProfileUiItem> {
-        let sel = self.selected_profile_id.as_deref()?.to_string();
-        self.profiles.iter_mut().find(|p| p.id == sel)
-    }
 
     /// Updates proxy health for `profile_id` both in the list and active Studio indicator.
     pub fn set_profile_proxy_health(&mut self, profile_id: &str, health: ProxyHealthUi) {

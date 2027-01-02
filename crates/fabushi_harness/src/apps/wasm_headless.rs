@@ -163,24 +163,6 @@ impl HostBridgeDispatcher {
         })
     }
 
-    /// Convenience wrapper invoking a `/slash` command headlessly via `fabushi_app_invoke` / `fabushi_wasm_handle_slash`.
-    pub fn invoke_headless_slash(
-        &self,
-        app_id: &str,
-        command: &str,
-        args: &str,
-    ) -> HeadlessWasmOutcome {
-        self.invoke_headless_request(HeadlessWasmToolRequest {
-            app_id: app_id.to_string(),
-            op: HeadlessWasmOp::SlashCommand {
-                command: command.to_string(),
-            },
-            tool_name: String::new(),
-            args: Value::String(args.to_string()),
-            staged_files: Vec::new(),
-            limits: None,
-        })
-    }
 
     /// Convenience wrapper executing a cross-platform 0-Token scheduled automation headlessly
     /// inside zero-JIT `wasmi` via `fabushi_app_invoke` (`op = "scheduled_run"`) or

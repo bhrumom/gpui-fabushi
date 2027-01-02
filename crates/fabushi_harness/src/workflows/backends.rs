@@ -37,9 +37,6 @@ impl SafeWorkflowHttpClient {
         })
     }
 
-    pub fn from_client(client: SafeHttpClient) -> Self {
-        Self { client }
-    }
 
     pub fn default_client() -> Result<Self, HttpPolicyError> {
         Ok(Self {

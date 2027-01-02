@@ -643,41 +643,6 @@ impl WorkflowCanvasState {
             && self.dismissed_starter_for.as_deref() != Some(self.workflow_id.as_str())
     }
 
-    /// Creates a representative 5-node workflow graph with trigger, agent, condition, approval, and output.
-    pub fn with_sample_pipeline() -> Self {
-        let mut state = Self::new("Release Triage Pipeline");
-        let make_node = |id: &str, kind: WorkflowNodeKind, x: f64, y: f64, fields: &[(&str, &str)]| {
-            let mut map = BTreeMap::new();
-            for &(k, v) in fields {
-                map.insert(k.to_string(), WorkflowFieldValue::Text(v.to_string()));
-            }
-            WorkflowNode {
-                id: id.to_string(),
-                kind,
-                at: WorkflowPoint { x, y },
-                size: None,
-                locked: None,
-                fields: map,
-                schedule: None,
-            }
-        };
-        state.graph.nodes = vec![
-            make_node("n-trig", WorkflowNodeKind::Trigger, 60.0, 120.0, &[("trigger", "github"), ("event", "pr.opened")]),
-            make_node("n-agent", WorkflowNodeKind::Agent, 380.0, 120.0, &[("agentId", "triage-bot"), ("task", "Audit diff & tests")]),
-            make_node("n-cond", WorkflowNodeKind::Condition, 700.0, 120.0, &[("rule", "risk == high")]),
-            make_node("n-appr", WorkflowNodeKind::Approval, 1020.0, 40.0, &[("question", "Approve production deploy?")]),
-            make_node("n-out", WorkflowNodeKind::Output, 1340.0, 120.0, &[("target", "telegram"), ("message", "Deploy status updated")]),
-            make_node("n-note", WorkflowNodeKind::Note, 60.0, 320.0, &[("text", "Human approval required for high-risk PRs")]),
-        ];
-        state.graph.edges = vec![
-            WorkflowEdge { id: "e1".into(), from: "n-trig".into(), to: "n-agent".into(), port_type: WorkflowPortType::Text, branch: None },
-            WorkflowEdge { id: "e2".into(), from: "n-agent".into(), to: "n-cond".into(), port_type: WorkflowPortType::Text, branch: None },
-            WorkflowEdge { id: "e3".into(), from: "n-cond".into(), to: "n-appr".into(), port_type: WorkflowPortType::Text, branch: Some(WorkflowBranch::Yes) },
-            WorkflowEdge { id: "e4".into(), from: "n-cond".into(), to: "n-out".into(), port_type: WorkflowPortType::Text, branch: Some(WorkflowBranch::No) },
-            WorkflowEdge { id: "e5".into(), from: "n-appr".into(), to: "n-out".into(), port_type: WorkflowPortType::Text, branch: None },
-        ];
-        state
-    }
 
     pub fn set_zoom(&mut self, zoom: f32) {
         if zoom.is_finite() {
@@ -862,13 +827,6 @@ impl WorkflowCanvasState {
             .collect()
     }
 
-    /// Parses a JSON workflow graph payload (tolerating omitted `strokes`/`fields`) and returns SCC loop edge IDs.
-    pub fn detect_loop_edges_from_json(graph_json: &serde_json::Value) -> Result<Vec<String>, String> {
-        let parsed = parse_workflow_graph_json(graph_json)?;
-        Ok(workflow_loop_edges(&parsed.nodes, &parsed.edges)
-            .into_iter()
-            .collect())
-    }
 
     /// Replaces the current canvas graph from a JSON workflow graph object.
     pub fn load_graph_json(&mut self, graph_json: &serde_json::Value) -> Result<(), String> {

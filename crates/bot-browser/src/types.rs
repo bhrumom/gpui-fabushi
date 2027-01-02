@@ -2079,20 +2079,12 @@ impl ClickOptions {
         }
     }
 
-    pub fn with_force(mut self, force: bool) -> Self {
-        self.force = force;
-        self
-    }
 
     pub fn with_position(mut self, x: f64, y: f64) -> Self {
         self.position = Some(ClickPosition { x, y });
         self
     }
 
-    pub fn with_delay_ms(mut self, delay_ms: u64) -> Self {
-        self.delay_ms = delay_ms;
-        self
-    }
 }
 
 fn default_true_bool() -> bool {

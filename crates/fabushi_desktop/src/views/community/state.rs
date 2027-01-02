@@ -3311,15 +3311,6 @@ impl CommunityWorkspaceState {
         snap
     }
 
-    pub fn apply_optimistic_comment_like(&mut self, comment_id: &str) -> Option<(bool, u64)> {
-        let baseline_liked = self
-            .comment_like_pending_liked
-            .get(comment_id)
-            .copied()
-            .or_else(|| self.find_comment(comment_id).map(|c| c.viewer_liked))
-            .unwrap_or(false);
-        self.apply_optimistic_comment_like_target(comment_id, !baseline_liked)
-    }
 
     pub fn rollback_comment_like(&mut self, comment_id: &str, snap: (bool, u64)) {
         self.visit_comment_mut(comment_id, |c| {

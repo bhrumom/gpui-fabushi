@@ -15,12 +15,6 @@ impl IvShareDialog {
         Self::default()
     }
 
-    pub fn open_share(&mut self, url: impl Into<String>, title: impl Into<String>) {
-        self.article_url = url.into();
-        self.article_title = title.into();
-        self.is_open = true;
-        self.link_copied = false;
-    }
 
     pub fn copy_link(&mut self) {
         self.link_copied = true;

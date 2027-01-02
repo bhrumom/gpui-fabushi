@@ -71,13 +71,6 @@ impl BoxStoreBackendPolicyCache {
     }
 }
 
-pub fn get_box_store_backend_policy() -> &'static BoxStoreBackendPolicy {
-    static POLICY: OnceLock<BoxStoreBackendPolicy> = OnceLock::new();
-    POLICY.get_or_init(|| {
-        let environment = env::vars().collect::<BTreeMap<_, _>>();
-        resolve_box_store_backend_policy(&environment)
-    })
-}
 
 fn enabled(value: Option<&String>) -> bool {
     matches!(

@@ -1,4 +1,3 @@
-pub const SAND_BROWSER_DRIVER_VERSION: u32 = 2;
 pub const SAND_BROWSER_DRIVER_BOX_DIR: &str = "/workspace/.sand-browser";
 pub const SAND_BROWSER_DRIVER_BOX_PATH: &str = "/workspace/.sand-browser/driver-v2.mjs";
 pub const SAND_BROWSER_RESULT_MARKER: &str = "__SAND_BROWSER_RESULT__";

@@ -525,37 +525,6 @@ pub fn build_contact_profile_layout(
     }
 }
 
-/// Renders the Muse-inspired Profile panel (Hero & segmented bar live in `ContextInspector::render`):
-/// strictly branched for `Group/Channel` vs `1v1 User`, with collapsible facts rows,
-/// optional 3-column shared media preview, notifications/management rows, and clean destructive row.
-#[allow(clippy::too_many_arguments)]
-pub fn render_contact_profile_panel(
-    model: &ProfileTabModel,
-    members: &MembersTabModel,
-    shared_media: &SharedMediaTabModel,
-    collapsed_sections: &std::collections::HashSet<&'static str>,
-    is_secret_chat_active: bool,
-    is_contact_blocked: bool,
-    copied_feedback: Option<&String>,
-    pal: TdesktopThemePalette,
-    lang: &str,
-    cx: &mut Context<ContextInspector>,
-) -> AnyElement {
-    render_contact_profile_panel_with_secret_chat(
-        model,
-        members,
-        shared_media,
-        collapsed_sections,
-        is_secret_chat_active,
-        None,
-        false,
-        is_contact_blocked,
-        copied_feedback,
-        pal,
-        lang,
-        cx,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_contact_profile_panel_with_secret_chat(
@@ -1015,14 +984,6 @@ pub fn render_contact_profile_panel_with_secret_chat(
         .into_any_element()
 }
 
-pub fn render_members_panel(
-    model: &MembersTabModel,
-    pal: TdesktopThemePalette,
-    lang: &str,
-    cx: &mut Context<ContextInspector>,
-) -> AnyElement {
-    render_members_panel_inner(model, 0, false, false, "", None, &[], pal, lang, cx)
-}
 
 /// Renders the Group Members inspector tab along with Grok Bot's inline searchable
 /// `"+ 添加成员"` picker (contacts + Fabushi AI Bots) when open.

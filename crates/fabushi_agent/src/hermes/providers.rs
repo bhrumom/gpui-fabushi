@@ -2686,21 +2686,29 @@ impl ProviderRouter {
         }
         let state = upstream.snapshot();
         self.sync_from_state(&state);
-        if let (Ok(up_vm), Ok(mut my_vm)) =
-            (upstream.vertex_managers.lock(), self.vertex_managers.lock())
-        {
-            *my_vm = up_vm
-                .iter()
-                .map(|(k, (v, auto))| (k.clone(), (Arc::clone(v), *auto)))
-                .collect();
+        // Clone under a single lock, then apply. Holding both mutexes deadlocks when
+        // `self` and `upstream` are clones that share the same `Arc<Mutex<_>>`.
+        if !Arc::ptr_eq(&upstream.vertex_managers, &self.vertex_managers) {
+            let cloned = upstream.vertex_managers.lock().ok().map(|up_vm| {
+                up_vm
+                    .iter()
+                    .map(|(k, (v, auto))| (k.clone(), (Arc::clone(v), *auto)))
+                    .collect::<HashMap<_, _>>()
+            });
+            if let (Some(cloned), Ok(mut my_vm)) = (cloned, self.vertex_managers.lock()) {
+                *my_vm = cloned;
+            }
         }
-        if let (Ok(up_cm), Ok(mut my_cm)) =
-            (upstream.codex_managers.lock(), self.codex_managers.lock())
-        {
-            *my_cm = up_cm
-                .iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect();
+        if !Arc::ptr_eq(&upstream.codex_managers, &self.codex_managers) {
+            let cloned = upstream.codex_managers.lock().ok().map(|up_cm| {
+                up_cm
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                    .collect::<HashMap<_, _>>()
+            });
+            if let (Some(cloned), Ok(mut my_cm)) = (cloned, self.codex_managers.lock()) {
+                *my_cm = cloned;
+            }
         }
     }
 
@@ -13240,6 +13248,14 @@ impl MoaCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_from_router_clone_of_same_router_does_not_deadlock() {
+        let router = ProviderRouter::new();
+        let clone = router.clone();
+        clone.sync_from_router(&router);
+        router.sync_from_router(&clone);
+    }
 
     #[test]
     fn test_masked_key_handles_ascii_and_multibyte_utf8_safely() {

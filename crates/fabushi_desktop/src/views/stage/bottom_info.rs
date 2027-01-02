@@ -16,18 +16,10 @@ impl BottomInfoFlags {
     pub const EDITED: u16 = 0x0001;
     pub const OUT_LAYOUT: u16 = 0x0002;
     pub const SENDING: u16 = 0x0004;
-    pub const REPLIES_CONTEXT: u16 = 0x0008;
-    pub const SPONSORED: u16 = 0x0010;
     pub const PINNED: u16 = 0x0020;
-    pub const IMPORTED: u16 = 0x0040;
-    pub const SHORTCUT: u16 = 0x0080;
-    pub const ESTIMATE_DATE: u16 = 0x0100;
-    pub const FORWARDED_DATE: u16 = 0x0200;
     pub const SILENT: u16 = 0x0400;
-    pub const EDITED_PRIMARY: u16 = 0x0800;
     pub const EPHEMERAL: u16 = 0x1000;
     pub const UPDATED: u16 = 0x2000;
-    pub const FULL_DATE: u16 = 0x4000;
 
     pub fn new() -> Self {
         Self(0)

@@ -42,17 +42,6 @@ impl ScenesClient {
             .await
     }
 
-    pub async fn get_scene(
-        &self,
-        token: Option<&str>,
-        scene_id: &str,
-    ) -> Result<SceneMutationResponse, HttpClientError> {
-        let sid = validate_scene_id(scene_id)?;
-        let path = format!("/api/v1/fabushi/scenes/{}", percent_encode_rfc3986(sid));
-        self.http
-            .request_json(Method::GET, &path, token, None::<&()>)
-            .await
-    }
 
     pub async fn get_scene_html_bundle(
         &self,
@@ -166,17 +155,6 @@ impl ScenesClient {
             .await
     }
 
-    pub async fn delete_scene(
-        &self,
-        token: &str,
-        scene_id: &str,
-    ) -> Result<DeleteCodeSceneResponse, HttpClientError> {
-        let sid = validate_scene_id(scene_id)?;
-        let path = format!("/api/v1/fabushi/scenes/{}", percent_encode_rfc3986(sid));
-        self.http
-            .request_json(Method::DELETE, &path, Some(token), None::<&()>)
-            .await
-    }
 
     pub async fn update_visibility(
         &self,

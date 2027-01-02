@@ -665,11 +665,14 @@ impl AppShell {
             if !call_fence.preflight_ui(&weak_shell, app).await {
                 return;
             }
-            let (res, rich_res) = futures::join!(
-                call_fence.client.http_client.get_chats(&call_fence.token),
-                call_fence.client.hermes.list_chats_rich(&call_fence.token),
-            );
-            let mut rich_chats = rich_res.ok();
+            let combined = call_fence
+                .client
+                .get_chats_with_rich_for_session(&call_fence.token, call_fence.client_epoch)
+                .await;
+            let (res, mut rich_chats) = match combined {
+                Ok((chats, rich)) => (Ok(chats), rich),
+                Err(err) => (Err(err), None),
+            };
             let _ = weak_shell.update(app, |shell, cx| {
                 if !call_fence.is_valid(shell) {
                     return;
@@ -1027,21 +1030,21 @@ impl AppShell {
                     let peer_init = peer_init.clone();
                     let peer_color = *peer_color;
                     async move {
-                        let (msgs_res, rich_res) = futures::join!(
-                            fence.client.get_chat_messages_for_session(
+                        let combined = fence
+                            .client
+                            .get_chat_messages_in_topic_with_rich_for_session(
                                 &fence.token,
                                 fence.client_epoch,
                                 cid,
                                 Some(50),
-                            ),
-                            fence.client.hermes_messages_history_rich_with_token(
-                                &fence.token,
-                                fence.client_epoch,
-                                cid as i64,
-                                Some(50),
-                            ),
-                        );
-                        (cid, peer_name, peer_init, peer_color, msgs_res.ok(), rich_res.ok())
+                                None,
+                            )
+                            .await;
+                        let (msgs_res, rich_res) = match combined {
+                            Ok((msgs, rich)) => (Ok(msgs), rich),
+                            Err(err) => (Err(err), None),
+                        };
+                        (cid, peer_name, peer_init, peer_color, msgs_res.ok(), rich_res)
                     }
                 });
                 let results = futures::future::join_all(batch_futs).await;
@@ -1189,22 +1192,20 @@ impl AppShell {
             if !call_fence.preflight_ui(&weak_shell, app).await {
                 return;
             }
-            let (res, rich_res) = futures::join!(
-                call_fence.client.get_chat_messages_in_topic_for_session(
+            let combined = call_fence
+                .client
+                .get_chat_messages_in_topic_with_rich_for_session(
                     &call_fence.token,
                     call_fence.client_epoch,
                     chat_id,
                     fetch_limit,
                     active_topic_id,
-                ),
-                call_fence.client.hermes_messages_history_rich_with_token(
-                    &call_fence.token,
-                    call_fence.client_epoch,
-                    chat_id as i64,
-                    fetch_limit,
-                ),
-            );
-            let rich_msgs = rich_res.ok();
+                )
+                .await;
+            let (res, rich_msgs) = match combined {
+                Ok((msgs, rich)) => (Ok(msgs), rich),
+                Err(err) => (Err(err), None),
+            };
             let _ = weak_shell.update(app, |shell, cx| {
                 if !call_fence.is_valid(shell) {
                     return;

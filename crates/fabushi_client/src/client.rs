@@ -371,13 +371,7 @@ impl TelegramClient {
         self.tailnet.status()
     }
 
-    pub fn tailnet_peer_telemetry(&self, node_id: &str) -> Option<PeerTransportTelemetry> {
-        self.tailnet.peer_transport_telemetry(node_id)
-    }
 
-    pub fn set_tailnet_stun_servers(&self, servers: Vec<String>) {
-        self.tailnet.set_stun_servers(servers);
-    }
 
     pub fn tailnet_pending_approvals(&self) -> Vec<PendingComputerCommandDto> {
         self.tailnet.pending_approvals()
@@ -920,48 +914,8 @@ impl TelegramClient {
         self.hermes.fabushi_feed_generate(&token, req).await
     }
 
-    pub async fn fabushi_feed_update_brief_with_active_token(
-        &self,
-        req: &fabushi_proto::fabushi_harness_contracts::FabushiFeedUpdateBriefRequest,
-    ) -> std::result::Result<
-        fabushi_proto::fabushi_harness_contracts::FabushiFeedUpdateBriefResponse,
-        HttpClientError,
-    > {
-        let token = self.token().ok_or_else(|| {
-            HttpClientError::Unauthorized("Not signed in to Fabushi server".to_string())
-        })?;
-        self.hermes.fabushi_feed_update_brief(&token, req).await
-    }
 
-    pub async fn fabushi_feed_toggle_bookmark_with_active_token(
-        &self,
-        post_id: &str,
-    ) -> std::result::Result<
-        fabushi_proto::fabushi_harness_contracts::FabushiFeedPostDto,
-        HttpClientError,
-    > {
-        let token = self.token().ok_or_else(|| {
-            HttpClientError::Unauthorized("Not signed in to Fabushi server".to_string())
-        })?;
-        self.hermes
-            .fabushi_feed_toggle_bookmark(&token, post_id)
-            .await
-    }
 
-    pub async fn fabushi_feed_toggle_repost_with_active_token(
-        &self,
-        post_id: &str,
-    ) -> std::result::Result<
-        fabushi_proto::fabushi_harness_contracts::FabushiFeedPostDto,
-        HttpClientError,
-    > {
-        let token = self.token().ok_or_else(|| {
-            HttpClientError::Unauthorized("Not signed in to Fabushi server".to_string())
-        })?;
-        self.hermes
-            .fabushi_feed_toggle_repost(&token, post_id)
-            .await
-    }
 
     pub async fn fabushi_feed_dismiss_with_active_token(
         &self,
@@ -990,33 +944,7 @@ impl TelegramClient {
         crate::net::MomentsClient::new(self.http_client.clone())
     }
 
-    pub async fn fabushi_moments_list_with_active_token(
-        &self,
-        author_id: Option<&str>,
-        limit: Option<usize>,
-    ) -> std::result::Result<
-        fabushi_proto::fabushi_moments_contracts::FabushiMomentsListResponse,
-        String,
-    > {
-        let token = self
-            .token()
-            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
-        self.moments()
-            .list_moments(&token, author_id, None, limit)
-            .await
-            .map_err(|e| e.to_string())
-    }
 
-    pub async fn fabushi_moments_publish_with_active_token(
-        &self,
-        req: &fabushi_proto::fabushi_moments_contracts::FabushiMomentPublishRequest,
-    ) -> std::result::Result<
-        fabushi_proto::fabushi_moments_contracts::FabushiMomentPublishResponse,
-        String,
-    > {
-        self.fabushi_moments_publish_with_id_with_active_token(None, req)
-            .await
-    }
 
     pub async fn fabushi_moments_publish_with_id_with_active_token(
         &self,
@@ -1169,20 +1097,6 @@ impl TelegramClient {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn fabushi_moments_get_recommendation_profile_with_active_token(
-        &self,
-    ) -> std::result::Result<
-        fabushi_proto::fabushi_moments_contracts::FabushiMomentProfileSummaryDto,
-        String,
-    > {
-        let token = self
-            .token()
-            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
-        self.moments()
-            .get_moment_recommendation_profile(&token)
-            .await
-            .map_err(|e| e.to_string())
-    }
 
     pub fn scenes(&self) -> crate::net::ScenesClient {
         crate::net::ScenesClient::new(self.http_client.clone())
@@ -1209,22 +1123,6 @@ impl TelegramClient {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn fabushi_shop_get_goods_with_active_token(
-        &self,
-        goods_id: &str,
-    ) -> std::result::Result<
-        fabushi_proto::fabushi_shop_contracts::ShopGoodsMutationResponse,
-        String,
-    > {
-        let token = self
-            .token()
-            .filter(|t| !t.trim().is_empty())
-            .ok_or_else(|| "Not signed in to Fabushi server".to_string())?;
-        self.shop()
-            .get_goods(&token, goods_id)
-            .await
-            .map_err(|e| e.to_string())
-    }
 
     pub async fn fabushi_shop_create_goods_with_active_token(
         &self,
@@ -1600,17 +1498,6 @@ impl TelegramClient {
             .await?)
     }
 
-    pub fn test_computer_connection_async<'a>(
-        &'a self,
-        node_id: &'a str,
-    ) -> impl std::future::Future<Output = Result<RemoteComputerCommandResult>> + Send + 'a {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.test_computer_connection_with_token(&token, expected_epoch, node_id)
-                .await
-        }
-    }
 
     /// Executes a remote computer operation synchronously, preferring Tailnet P2P / DERP
     /// before falling back to HTTP `/api/v1/computers/exec` (unified with async path).
@@ -1935,17 +1822,6 @@ impl TelegramClient {
         Ok(self.http_client.notify_device_offline(token, node_id).await?)
     }
 
-    pub fn notify_device_offline_async<'a>(
-        &'a self,
-        node_id: &'a str,
-    ) -> impl std::future::Future<Output = Result<()>> + Send + 'a {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.notify_device_offline_with_token(&token, expected_epoch, node_id)
-                .await
-        }
-    }
 
     pub fn respond_remote_assist(
         &self,
@@ -1971,18 +1847,6 @@ impl TelegramClient {
             .await?)
     }
 
-    pub fn respond_remote_assist_async<'a>(
-        &'a self,
-        session_id: &'a str,
-        req: &'a RemoteAssistRespondRequest,
-    ) -> impl std::future::Future<Output = Result<serde_json::Value>> + Send + 'a {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.respond_remote_assist_with_token(&token, expected_epoch, session_id, req)
-                .await
-        }
-    }
 
     pub fn report_remote_session_telemetry(
         &self,
@@ -2011,23 +1875,6 @@ impl TelegramClient {
             .await?)
     }
 
-    pub fn report_remote_session_telemetry_async<'a>(
-        &'a self,
-        session_id: &'a str,
-        telemetry: &'a RemoteSessionTelemetryDto,
-    ) -> impl std::future::Future<Output = Result<()>> + Send + 'a {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.report_remote_session_telemetry_with_token(
-                &token,
-                expected_epoch,
-                session_id,
-                telemetry,
-            )
-            .await
-        }
-    }
 
     pub fn send_remote_webrtc_signal(
         &self,
@@ -2051,29 +1898,7 @@ impl TelegramClient {
             .await?)
     }
 
-    /// Sends a WebRTC signaling frame using an explicit Bearer or Assist `fbrelay_*` token.
-    pub async fn send_remote_webrtc_signal_with_bearer_token(
-        &self,
-        bearer_or_relay_token: &str,
-        req: &RemoteWebRtcSignalRequest,
-    ) -> Result<serde_json::Value> {
-        Ok(self
-            .http_client
-            .send_remote_webrtc_signal(bearer_or_relay_token, req)
-            .await?)
-    }
 
-    pub fn send_remote_webrtc_signal_async<'a>(
-        &'a self,
-        req: &'a RemoteWebRtcSignalRequest,
-    ) -> impl std::future::Future<Output = Result<serde_json::Value>> + Send + 'a {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.send_remote_webrtc_signal_with_token(&token, expected_epoch, req)
-                .await
-        }
-    }
 
     pub fn get_webrtc_ice_servers(&self) -> Result<serde_json::Value> {
         let token = self.require_token()?;
@@ -2090,26 +1915,7 @@ impl TelegramClient {
         Ok(self.http_client.get_webrtc_ice_servers(token).await?)
     }
 
-    pub async fn get_webrtc_ice_servers_with_bearer_token(
-        &self,
-        bearer_or_relay_token: &str,
-    ) -> Result<serde_json::Value> {
-        Ok(self
-            .http_client
-            .get_webrtc_ice_servers(bearer_or_relay_token)
-            .await?)
-    }
 
-    pub fn get_webrtc_ice_servers_async(
-        &self,
-    ) -> impl std::future::Future<Output = Result<serde_json::Value>> + Send + '_ {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.get_webrtc_ice_servers_with_token(&token, expected_epoch)
-                .await
-        }
-    }
 
     pub fn list_remote_audit(&self, limit: Option<usize>) -> Result<RemoteAuditListResponse> {
         let token = self.require_token()?;
@@ -2127,17 +1933,6 @@ impl TelegramClient {
         Ok(self.http_client.list_remote_audit(token, limit).await?)
     }
 
-    pub fn list_remote_audit_async(
-        &self,
-        limit: Option<usize>,
-    ) -> impl std::future::Future<Output = Result<RemoteAuditListResponse>> + Send + '_ {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.list_remote_audit_with_token(&token, expected_epoch, limit)
-                .await
-        }
-    }
 
     pub fn fetch_device_thumbnail(&self, node_id: &str) -> Result<Option<String>> {
         let token = self.require_token()?;
@@ -2155,17 +1950,6 @@ impl TelegramClient {
         Ok(self.http_client.fetch_device_thumbnail(token, node_id).await?)
     }
 
-    pub fn fetch_device_thumbnail_async<'a>(
-        &'a self,
-        node_id: &'a str,
-    ) -> impl std::future::Future<Output = Result<Option<String>>> + Send + 'a {
-        let pinned = self.snapshot_pinned_session();
-        async move {
-            let (expected_epoch, token) = pinned?;
-            self.fetch_device_thumbnail_with_token(&token, expected_epoch, node_id)
-                .await
-        }
-    }
 
     pub fn list_mcp_grants(&self) -> Result<McpOAuthGrantsResponse> {
         let token = self.require_token()?;
@@ -2428,31 +2212,6 @@ impl TelegramClient {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn archive_local_bot_reply_with_options(
-        &self,
-        token: &str,
-        expected_epoch: u64,
-        chat_id: i64,
-        bot_user_id: i64,
-        text: impl Into<String>,
-        reply_to_msg_id: Option<i64>,
-        topic_id: Option<i64>,
-        silent: bool,
-        generative_card: Option<serde_json::Value>,
-    ) -> std::result::Result<ArchiveLocalBotReplyResponse, HttpClientError> {
-        let req = ArchiveLocalBotReplyRequest {
-            bot_user_id,
-            text: text.into(),
-            reply_to_msg_id,
-            client_nonce: Some(self.next_client_nonce()),
-            topic_id,
-            silent,
-            generative_card,
-        };
-        self.archive_local_bot_reply_with_token(token, expected_epoch, chat_id, &req)
-            .await
-    }
 
     pub fn device_sync_request<'a>(
         &'a self,

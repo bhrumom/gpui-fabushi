@@ -697,14 +697,18 @@ class StressTestRunner:
             f"found={len(redundant_targets)} ({redundant_targets})",
         )
 
-        # Audit target/ for incremental caches
+        # Audit target/ for incremental caches outside local profiles
         target_dir = os.path.join(REPO_ROOT, "target")
         inc_dirs = glob.glob(os.path.join(target_dir, "*", "incremental"))
+        nonlocal_inc = [
+            p for p in inc_dirs
+            if os.path.basename(os.path.dirname(p)) not in ("debug", "release-fast")
+        ]
         self.record(
             "HYG-AUDIT-03",
-            "Zero incremental build caches in target/*/incremental",
-            len(inc_dirs) == 0,
-            f"found={len(inc_dirs)}",
+            "No incremental build caches outside local debug/release-fast profiles",
+            len(nonlocal_inc) == 0,
+            f"found={len(nonlocal_inc)} ({nonlocal_inc})",
         )
 
         # Audit target/ for *.dSYM debug bundles

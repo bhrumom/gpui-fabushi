@@ -336,11 +336,6 @@ impl BookReaderState {
         }
     }
 
-    pub fn remove_bookmark(&mut self, bookmark_id: &str) -> bool {
-        let before = self.bookmarks.len();
-        self.bookmarks.retain(|b| b.bookmark_id != bookmark_id);
-        self.bookmarks.len() != before
-    }
 
     fn sync_finished_flag(&mut self) {
         if self.current_global_page_index() + 1 >= self.total_page_slots() {

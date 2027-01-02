@@ -114,22 +114,6 @@ pub fn resolve_playback_mode(
     None
 }
 
-pub fn resolve_playback_input_format(
-    policy: &PlaybackPolicyEntry,
-    mime_type: &str,
-) -> Option<&'static str> {
-    let norm = normalize_mime(mime_type);
-    if norm.is_empty() {
-        return None;
-    }
-    if let Some(&(_, fmt)) = policy.transcode_input_formats.iter().find(|&&(m, _)| m == norm) {
-        return Some(fmt);
-    }
-    if let Some(&(_, fmt)) = policy.codec_probe_input_formats.iter().find(|&&(m, _)| m == norm) {
-        return Some(fmt);
-    }
-    None
-}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MediaProbeResult {
@@ -212,35 +196,6 @@ pub fn resolve_native_playback_codec_compatibility(
     }
 }
 
-pub fn to_media_probe_result(result: Option<&PlaybackMediaProbeResult>) -> MediaProbeResult {
-    let Some(res) = result else {
-        return MediaProbeResult::default();
-    };
-
-    let swaps_axes = (res.video_rotation.unwrap_or(0).abs() % 180) == 90;
-    let sar = res.video_sample_aspect_ratio.unwrap_or(1.0);
-    let calculated_width = res
-        .width
-        .map(|w| ((w as f64) * sar).round() as u32)
-        .or(res.width);
-
-    let (final_w, final_h) = match (calculated_width, res.height) {
-        (Some(w), Some(h)) => {
-            if swaps_axes {
-                (Some(h), Some(w))
-            } else {
-                (Some(w), Some(h))
-            }
-        }
-        _ => (None, None),
-    };
-
-    MediaProbeResult {
-        duration_ms: res.duration_ms,
-        width: final_w,
-        height: final_h,
-    }
-}
 
 fn parse_duration_ms(val: &Value) -> Option<u64> {
     if let Some(n) = val.as_f64() {

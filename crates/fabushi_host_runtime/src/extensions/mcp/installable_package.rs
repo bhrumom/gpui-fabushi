@@ -127,13 +127,6 @@ impl VerifiedPackage {
             self.manifest.files.get(name)?.mime.as_str(),
         ))
     }
-    pub fn resource_entries(&self) -> impl Iterator<Item = (&str, &[u8], &str)> {
-        self.manifest.files.iter().filter_map(|(name, metadata)| {
-            self.resources
-                .get(name)
-                .map(|bytes| (name.as_str(), bytes.as_slice(), metadata.mime.as_str()))
-        })
-    }
 }
 
 #[derive(Deserialize)]

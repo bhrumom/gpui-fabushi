@@ -72,17 +72,6 @@ impl Default for RetrySqliteBusyOptions {
     }
 }
 
-pub fn retry_sqlite_busy<T, F>(
-    operation: F,
-    options: RetrySqliteBusyOptions,
-) -> Result<T, SqliteError>
-where
-    F: FnMut() -> Result<T, SqliteError>,
-{
-    retry_sqlite_busy_with_delay(operation, options, |delay_ms| {
-        thread::sleep(Duration::from_millis(delay_ms));
-    })
-}
 
 pub fn retry_sqlite_busy_with_delay<T, F, D>(
     mut operation: F,

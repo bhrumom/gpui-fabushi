@@ -32,16 +32,7 @@ pub fn to_local_channel_attachment_path(raw: &str) -> Option<PathBuf> {
     crate::extensions::attachments::media_file_context::resolve_local_media_path(raw)
 }
 
-pub fn is_voice_message_attachment(raw_url: &str) -> bool {
-    let filename = Path::new(raw_url).file_name().and_then(|s| s.to_str());
-    let mime = crate::media_mime::audio_mime_from_path(Path::new(raw_url));
-    crate::extensions::attachments::media_audio_transcode::is_voice_message_compatible_audio(mime, filename)
-}
 
-pub fn url_looks_like_image(raw: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw) else { return false; };
-    image_mime_from_path(Path::new(parsed.path())).is_some()
-}
 
 pub fn resolve_channel_attachment(raw_url: Option<&str>) -> Option<ResolvedChannelAttachment> {
     let raw_url = raw_url?;

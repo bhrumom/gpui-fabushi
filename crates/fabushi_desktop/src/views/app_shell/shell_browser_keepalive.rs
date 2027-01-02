@@ -524,7 +524,7 @@ impl AppShell {
             .bot_browser_dir(Some(user_id));
         let default_host = self.ensure_cef_host();
         let fp_pool = self
-            .ensure_fingerprint_runtime()
+            .ensure_fingerprint_runtime(cx)
             .map(|(_, _, pool)| pool);
         let mut known_urls: Vec<String> = Vec::new();
         if let Some(ref bw) = self.browser_workspace {

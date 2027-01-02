@@ -552,6 +552,7 @@ fn test_desktop_local_ipc_handler_roundtrip() {
 #[test]
 fn test_desktop_local_ipc_cli_contract_and_fallback() {
     let _engine_lock = lock_shared_remote_engine_for_test();
+    fabushi_remote_engine::set_headless_test_mode(true);
     shared_remote_engine().reset_kill_switch();
     let temp = tempfile::TempDir::new().unwrap();
     let sock_path = temp.path().join("desktop-ipc-contract.sock");

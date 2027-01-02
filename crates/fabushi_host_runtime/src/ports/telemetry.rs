@@ -5,7 +5,6 @@ use std::fmt;
 pub const SAND_BOX_BOOT_STAGES: &[&str] =
     &["entrypoint_started", "daemon_listening", "desktop_up", "ready"];
 pub const SAND_BOX_BOOT_ID_ENV: &str = "SAND_BOX_BOOT_ID";
-pub const SAND_BOX_BOOT_STARTED_AT_MS_ENV: &str = "SAND_BOX_BOOT_STARTED_AT_MS";
 pub const SAND_BOX_AUTH_ID_ENV: &str = "SAND_BOX_AUTH_ID";
 pub const SAND_BOX_TENANT_ID_ENV: &str = "SAND_BOX_TENANT_ID";
 pub const SAND_BOX_STORE_ID_ENV: &str = "SAND_BOX_STORE_ID";
@@ -45,22 +44,7 @@ pub struct SandErrorDetail {
     pub stack: Option<String>,
 }
 
-pub fn sand_error_detail(error: impl fmt::Display) -> SandErrorDetail {
-    SandErrorDetail {
-        message: error.to_string(),
-        stack: None,
-    }
-}
 
-pub fn sand_error_detail_with_stack(
-    message: impl Into<String>,
-    stack: Option<impl Into<String>>,
-) -> SandErrorDetail {
-    SandErrorDetail {
-        message: message.into(),
-        stack: stack.map(Into::into),
-    }
-}
 
 pub fn resolve_sand_box_identity_tags_from(
     environment: &BTreeMap<String, String>,
@@ -148,6 +132,3 @@ impl NoopSandTelemetry {
     );
 }
 
-pub fn create_noop_sand_telemetry() -> NoopSandTelemetry {
-    NoopSandTelemetry
-}

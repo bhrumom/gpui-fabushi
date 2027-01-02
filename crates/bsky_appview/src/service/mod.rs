@@ -200,14 +200,6 @@ impl AppViewService {
         providers.push(Arc::new(self.inner.memory_blobs.clone()));
     }
 
-    /// Prepends a custom [`BlobProvider`] implementation for thumbnail proxy lookups.
-    pub fn add_blob_provider(&self, provider: Arc<dyn BlobProvider>) {
-        self.inner
-            .blob_providers
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(0, provider);
-    }
 
     /// Registers a DID as a trusted verifier whose `app.bsky.graph.verification` records confer `"valid"` status.
     pub fn add_trusted_verifier(&self, did: Did) {

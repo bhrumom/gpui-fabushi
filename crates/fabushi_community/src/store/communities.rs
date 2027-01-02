@@ -1086,9 +1086,6 @@ impl CommunityStore {
     pub fn list_wiki_revisions(&self, slug_or_id: &str, limit: usize) -> Result<Vec<CommunityWikiRevisionDto>> {
         self.with_conn(|conn| list_wiki_revisions_conn(conn, slug_or_id, limit))
     }
-    pub fn enqueue_mod_item(&self, community_id: &str, target_kind: &str, target_id: &str, reporter_actor_id: Option<&str>, source: &str, reason: &str, rule_triggered: Option<&str>, now_ms: i64) -> Result<ModQueueItemDto> {
-        self.with_transaction(|tx| enqueue_mod_item_tx(tx, community_id, target_kind, target_id, reporter_actor_id, source, reason, rule_triggered, now_ms))
-    }
     pub fn list_mod_queue(&self, slug_or_id: &str, status: Option<ModQueueStatus>, limit: usize) -> Result<Vec<ModQueueItemDto>> {
         self.with_conn(|conn| list_mod_queue_conn(conn, slug_or_id, status, limit))
     }

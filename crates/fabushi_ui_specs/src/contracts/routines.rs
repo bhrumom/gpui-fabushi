@@ -3,8 +3,6 @@
 use super::limits::{INPUT_LIMITS, is_bounded_string, is_calendar_date, is_iso_timestamp};
 use serde::{Deserialize, Serialize};
 
-pub const ROUTINE_MINIMUM_INTERVAL_MINUTES: u32 = 3;
-pub const ROUTINE_MINIMUM_INTERVAL_SECONDS: u64 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -145,9 +143,6 @@ impl RoutineSchedule {
         }
     }
 
-    pub fn is_released_schedule(&self) -> bool {
-        self.is_valid() && !matches!(self, Self::Once { .. })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -151,15 +151,6 @@ impl Drop for OwnedBoxExecDaemon {
     }
 }
 
-pub fn start_managed_box_exec_daemon_from_process_env(
-    app_data_dir: &Path,
-) -> Result<Option<OwnedBoxExecDaemon>, String> {
-    if !managed_box_exec_daemon_enabled() {
-        return Ok(None);
-    }
-    let options = BoxExecDaemonProcessOptions::from_process_env(app_data_dir)?;
-    start_box_exec_daemon_process(options).map(Some)
-}
 
 pub fn start_box_exec_daemon_process(
     options: BoxExecDaemonProcessOptions,

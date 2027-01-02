@@ -115,6 +115,8 @@ pub struct EngineManager {
     /// `TabCommandHandler` and `TabLifeSpanHandler` so non-agent, non-preview human tabs can use
     /// bookmarks/DevTools/print/save/view-source/autofill while agent/preview tabs stay hardened.
     daily_driver: Arc<AtomicBool>,
+    /// Discovered custom/egress CA trust store (fail-closed fallback for `ERR_CERT_AUTHORITY_INVALID`).
+    custom_ca: Arc<crate::custom_ca::CustomCaStore>,
     /// Shared factory for managed windowless OSR popups preserving `window.opener`.
     pub(super) popup_factory: Arc<popups::PopupFactory>,
     /// The user's home directory, for filtering overly broad workspace `file_roots`.
@@ -161,6 +163,7 @@ impl EngineManager {
         extensions: Option<crate::extensions::ExtensionHost>,
         rejected_exts: Vec<String>,
         cli_daily_driver: bool,
+        custom_ca: Arc<crate::custom_ca::CustomCaStore>,
         profile_fallback_reason: Option<String>,
     ) -> Self {
         if let Some(global) = cef::request_context_get_global_context() {
@@ -184,6 +187,7 @@ impl EngineManager {
         let downloads_mgr = crate::downloads::Downloads::open(&downloads);
         let prompt_shared = crate::prompts::PromptShared::default();
         let permissions = Arc::new(crate::permissions::PermissionTracker::default());
+        let has_custom_ca = !custom_ca.is_empty();
         let popup_factory = popups::PopupFactory::new(
             mach_port.clone(),
             out_tx.clone(),
@@ -193,6 +197,7 @@ impl EngineManager {
             downloads_mgr.clone(),
             next_cdp_id.clone(),
             daily_driver.clone(),
+            custom_ca.clone(),
             #[cfg(windows)]
             gpu.clone(),
         );
@@ -224,6 +229,7 @@ impl EngineManager {
             host_passkeys: false,
             cli_daily_driver,
             daily_driver,
+            custom_ca,
             popup_factory,
             home: crate::profile::home_dir(),
             downloads: downloads_mgr,
@@ -232,7 +238,7 @@ impl EngineManager {
             prompt_shared,
             permissions,
             previews,
-            contexts: crate::context::ContextPool::new(events.clone(), downloads.profile.clone()),
+            contexts: crate::context::ContextPool::new(events.clone(), downloads.profile.clone(), has_custom_ca),
             cookies: crate::cookies::CookieController::new(events),
             profile_cache: downloads.profile.join("Default").to_string_lossy().into_owned(),
             profile_fallback_reason,
@@ -520,10 +526,23 @@ impl EngineManager {
                                 if self.gate_remote_sign_in_nav(tab_id, &url) {
                                     self.mark_tab_waiting_sign_in(tab_id);
                                 } else if let Some(t) = self.tabs.get(&tab_id) {
-                                    t.deferred_initial.store(false, Ordering::Release);
-                                    if !t.clipboard_gate.replace_held_first_load(&url) && let Some(frame) = t.browser.main_frame() {
+                                    let non_blank = !url.trim().eq_ignore_ascii_case("about:blank");
+                                    if t.clipboard_gate.replace_held_first_load(&url) {
+                                        t.deferred_initial.store(non_blank, Ordering::Release);
+                                        let mut s = t.snap.lock().unwrap();
+                                        s.url = url.clone();
+                                        s.loading = non_blank;
+                                        let _ = self.out_tx.send(EngineMsg::TabUpdate { tab: s.clone() });
+                                    } else if let Some(frame) = t.browser.main_frame() {
+                                        t.deferred_initial.store(false, Ordering::Release);
                                         t.prompts.set_pending_top_url(Some(url.clone()));
                                         frame.load_url(Some(&CefString::from(url.as_str())));
+                                    } else if non_blank && t.clipboard_gate.hold_until_root_armed(true, &url) {
+                                        t.deferred_initial.store(true, Ordering::Release);
+                                        let mut s = t.snap.lock().unwrap();
+                                        s.url = url.clone();
+                                        s.loading = true;
+                                        let _ = self.out_tx.send(EngineMsg::TabUpdate { tab: s.clone() });
                                     }
                                 }
                             }
@@ -700,8 +719,8 @@ impl EngineManager {
                     send_key(&t.host, down, text.as_deref(), named.as_deref(), cef_mods(mods));
                 }
             }
-            HostMsg::EditCmd { tab_id, cmd } => if let Some(t) = self.tabs.get(&tab_id) { crate::menu_extras::run_edit_cmd(t, &cmd); }
-            HostMsg::CopySelection { tab_id, cut } => if let Some(t) = self.tabs.get(&tab_id) { crate::menu_extras::start_copy_selection(t, &self.next_cdp_id, cut); }
+            HostMsg::EditCmd { tab_id, cmd } => if let Some(t) = self.tabs.get(&tab_id) { crate::menu_extras::run_edit_cmd(t, &cmd); },
+            HostMsg::CopySelection { tab_id, cut } => if let Some(t) = self.tabs.get(&tab_id) { crate::menu_extras::start_copy_selection(t, &self.next_cdp_id, cut); },
             HostMsg::PasteText { tab_id, text } => {
                 if !text.is_empty() {
                     self.focused_tab = Some(tab_id);
@@ -1663,6 +1682,7 @@ impl EngineManager {
             self.downloads.clone(),
             scope_id,
             diagnostics,
+            self.custom_ca.clone(),
             self.out_tx.clone(),
             self.events.clone(),
         );

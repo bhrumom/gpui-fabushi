@@ -40,44 +40,8 @@ impl TextBlock {
         }
     }
 
-    pub fn new_emoji(glyph: impl Into<String>, offset: usize, size: f32) -> Self {
-        let text = glyph.into();
-        let length = text.len();
-        Self {
-            kind: TextBlockKind::Emoji,
-            text,
-            offset,
-            length,
-            width: size,
-            height: size,
-            entity_data: None,
-        }
-    }
 
-    pub fn new_custom_emoji(entity_data: impl Into<String>, offset: usize, size: f32) -> Self {
-        let data = entity_data.into();
-        Self {
-            kind: TextBlockKind::CustomEmoji,
-            text: "\u{FFFC}".to_string(), // Object replacement char
-            offset,
-            length: 1,
-            width: size,
-            height: size,
-            entity_data: Some(data),
-        }
-    }
 
-    pub fn new_newline(offset: usize, line_height: f32) -> Self {
-        Self {
-            kind: TextBlockKind::Newline,
-            text: "\n".to_string(),
-            offset,
-            length: 1,
-            width: 0.0,
-            height: line_height,
-            entity_data: None,
-        }
-    }
 
     pub fn is_newline(&self) -> bool {
         self.kind == TextBlockKind::Newline

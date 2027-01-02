@@ -578,17 +578,6 @@ impl WellKnownRegistry {
         Ok(entry)
     }
 
-    /// Attempts a live refresh of `origin`, falling back to the cached in-memory or
-    /// `0600` disk entry if the remote origin is temporarily unreachable.
-    pub async fn load_origin_with_offline_fallback(
-        &self,
-        client: &reqwest::Client,
-        origin: &str,
-        env_lookup: &(dyn Fn(&str) -> Option<String> + Sync),
-    ) -> Result<WellKnownEntry, WellKnownError> {
-        self.load_origin_with_offline_fallback_with_policy(client, origin, env_lookup, false)
-            .await
-    }
 
     /// Attempts a live refresh of `origin` with explicit `remote_config.url` policy control,
     /// falling back to the cached entry only on transient fetch errors (never on unsafe URLs).

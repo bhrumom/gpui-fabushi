@@ -14,7 +14,6 @@ use super::transcript_manager::TranscriptTurnExecutionPort;
 
 pub const RUN_WATCHDOG_INTERRUPT_REASON: &str =
     "run-queue watchdog: releasing a wedged predecessor";
-pub const RUN_DIRECT_USER_INTERRUPT_REASON: &str = "superseded by a new user message";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RoutedSupersedeState {
@@ -96,13 +95,6 @@ impl TranscriptRunnerRegistry {
             .create_group_member_runner(session, hooks, overrides)
     }
 
-    pub fn register_routed_provider(
-        &self,
-        agent_id: &str,
-        stream_id: &str,
-    ) -> Result<RoutedProviderCancellation, ProviderSessionError> {
-        self.register_routed_provider_with_recovery_shape(agent_id, stream_id, false)
-    }
 
     pub fn register_routed_provider_with_recovery_shape(
         &self,
@@ -127,46 +119,9 @@ impl TranscriptRunnerRegistry {
         Ok(cancellation)
     }
 
-    pub fn mark_routed_provider_dispatched(&self, stream_id: &str) -> bool {
-        let mut states = self
-            .routed_supersede_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(state) = states.get_mut(stream_id) else {
-            return false;
-        };
-        state.dispatched = true;
-        true
-    }
 
-    pub fn register_group_member(
-        &self,
-        agent_id: &str,
-        stream_id: &str,
-    ) -> Result<RoutedProviderCancellation, ProviderSessionError> {
-        let cancellation = self
-            .group_member_tasks
-            .register_for_agent(agent_id, stream_id)?;
-        self.note_current_stream(&self.current_group_member_streams, agent_id, stream_id);
-        Ok(cancellation)
-    }
 
-    pub fn finish_routed_provider(&self, stream_id: &str) {
-        self.routed_provider_tasks.finish(stream_id);
-        self.group_member_tasks.finish(stream_id);
-        self.clear_current_stream_if_matches(&self.current_routed_streams, stream_id);
-        self.clear_current_stream_if_matches(&self.current_group_member_streams, stream_id);
-        self.routed_supersede_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(stream_id);
-    }
 
-    pub fn cancel_stream(&self, stream_id: &str, reason: impl Into<String>) -> bool {
-        let reason = reason.into();
-        self.routed_provider_tasks.cancel(stream_id, reason.clone())
-            || self.group_member_tasks.cancel(stream_id, reason)
-    }
 
     pub fn agent_id_for_stream(&self, stream_id: &str) -> Option<String> {
         self.routed_provider_tasks
@@ -182,33 +137,12 @@ impl TranscriptRunnerRegistry {
         self.current_stream_for_agent(&self.current_group_member_streams, agent_id)
     }
 
-    pub fn interrupt_wedged_run_for_watchdog(&self, agent_id: &str) -> bool {
-        let routed = self
-            .current_routed_stream_id_for_agent(agent_id)
-            .is_some_and(|stream_id| {
-                self.routed_provider_tasks
-                    .cancel(&stream_id, RUN_WATCHDOG_INTERRUPT_REASON)
-            });
-        let group_member = self
-            .current_group_member_stream_id_for_agent(agent_id)
-            .is_some_and(|stream_id| {
-                self.group_member_tasks
-                    .cancel(&stream_id, RUN_WATCHDOG_INTERRUPT_REASON)
-            });
-        routed || group_member
-    }
 
     pub fn cancel_agent(&self, agent_id: &str, reason: impl Into<String>) -> usize {
         self.routed_provider_tasks.cancel_agent(agent_id, reason)
     }
 
-    pub fn cancel_group_member_agent(&self, agent_id: &str, reason: impl Into<String>) -> usize {
-        self.group_member_tasks.cancel_agent(agent_id, reason)
-    }
 
-    pub fn preempt_routed_agent(&self, agent_id: &str, reason: impl Into<String>) -> usize {
-        self.preempt_routed_agent_for_supersede(agent_id, reason, None)
-    }
 
     pub fn preempt_routed_agent_for_supersede(
         &self,
@@ -233,33 +167,8 @@ impl TranscriptRunnerRegistry {
         usize::from(self.routed_provider_tasks.cancel(&stream_id, reason.into()))
     }
 
-    pub fn preempt_group_member_agent(&self, agent_id: &str, reason: impl Into<String>) -> usize {
-        let Some(stream_id) = self.current_group_member_stream_id_for_agent(agent_id) else {
-            return 0;
-        };
-        if !self.group_member_tasks.cancel(&stream_id, reason.into()) {
-            return 0;
-        }
-        self.dm_preempted_group_members
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(agent_id.to_string());
-        1
-    }
 
-    pub fn take_group_member_preempted(&self, agent_id: &str) -> bool {
-        self.dm_preempted_group_members
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(agent_id)
-    }
 
-    pub fn clear_group_member_preempted(&self, agent_id: &str) {
-        self.dm_preempted_group_members
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(agent_id);
-    }
 
     pub fn active_stream_ids_for_agent(&self, agent_id: &str) -> Vec<String> {
         let mut streams = self
@@ -273,18 +182,11 @@ impl TranscriptRunnerRegistry {
         streams
     }
 
-    pub fn active_group_member_stream_ids_for_agent(&self, agent_id: &str) -> Vec<String> {
-        self.group_member_tasks
-            .active_stream_ids_for_agent(agent_id)
-    }
 
     pub fn active_count(&self) -> usize {
         self.routed_provider_tasks.active_count() + self.group_member_tasks.active_count()
     }
 
-    pub fn upgrade_quiesce_signal(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.quiescing_for_upgrade)
-    }
 
     pub fn request_quiesce_for_upgrade(&self) {
         self.quiescing_for_upgrade.store(true, Ordering::Release);

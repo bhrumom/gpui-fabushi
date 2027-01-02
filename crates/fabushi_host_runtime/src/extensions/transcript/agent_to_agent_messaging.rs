@@ -22,46 +22,7 @@ use super::transcript_entry_ids::{TranscriptEntryIdKind, next_entry_id};
 
 pub const PRIORITY_AGENT_MESSAGE_INTERRUPT_REASON: &str = "superseded by a priority agent message";
 
-pub fn agent_inbound_failure_report(
-    agent_id: &str,
-    request_id: Option<&str>,
-    error_code: &str,
-    detail: &str,
-) -> AgentErrorReport {
-    let error_code = error_code.trim();
-    let error = if error_code.is_empty() {
-        SandErrorValue::new("SAND-E0406")
-    } else {
-        SandErrorValue::new("SAND-E0406").with_string("connectCode", error_code)
-    };
-    AgentErrorReport {
-        source: "agent".into(),
-        conversation_id: agent_id.to_string(),
-        request_id: request_id.map(str::to_string),
-        error,
-        detail: Some(SandErrorDetail {
-            message: detail.to_string(),
-            stack: None,
-        }),
-    }
-}
 
-pub fn agent_inbound_failure_tray(
-    agent_id: &str,
-    request_id: Option<&str>,
-    error_code: &str,
-    detail: &str,
-) -> PushErrorOptions {
-    PushErrorOptions {
-        agent_id: Some(agent_id.to_string()),
-        title: "Message from another agent failed".into(),
-        detail: detail.to_string(),
-        request_id: request_id.map(str::to_string),
-        error_kind: (!error_code.trim().is_empty()).then(|| error_code.to_string()),
-        raw_detail: (!detail.trim().is_empty()).then(|| detail.to_string()),
-        ..PushErrorOptions::default()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,9 +65,6 @@ pub type AgentMessageAnalyticsSink =
 pub type GroupPostSink =
     Arc<dyn Fn(&str, &str, &str, bool) -> Result<String, String> + Send + Sync + 'static>;
 
-pub fn should_interrupt_priority_peer(active_lane: Option<RunLane>) -> bool {
-    active_lane != Some(RunLane::User)
-}
 
 pub fn partition_agent_inbound<T: Clone>(messages: &[T], is_priority: impl Fn(&T) -> bool) -> (Vec<T>, Vec<T>) {
     let mut priority = Vec::new();
@@ -117,16 +75,7 @@ pub fn partition_agent_inbound<T: Clone>(messages: &[T], is_priority: impl Fn(&T
     (priority, rest)
 }
 
-pub fn prioritize_agent_inbound(messages: &[AgentInboundMessage]) -> Vec<AgentInboundMessage> {
-    let (priority, rest) = partition_agent_inbound(messages, |m| m.priority);
-    priority.into_iter().chain(rest).collect()
-}
 
-pub fn merge_agent_inbound_queue(queued: &[AgentInboundMessage], deferred: &[AgentInboundMessage]) -> Vec<AgentInboundMessage> {
-    let (newer_priority, newer_rest) = partition_agent_inbound(queued, |m| m.priority);
-    let (older_priority, older_rest) = partition_agent_inbound(deferred, |m| m.priority);
-    newer_priority.into_iter().chain(older_priority).chain(older_rest).chain(newer_rest).collect()
-}
 
 pub struct ProductionAgentToAgentMessaging {
     sessions: Arc<ProductionSessionWorkers>,
@@ -141,15 +90,7 @@ impl ProductionAgentToAgentMessaging {
         Self { sessions, wake_sink, priority_interrupt, analytics: None, group_post: None }
     }
 
-    pub fn with_analytics(mut self, analytics: AgentMessageAnalyticsSink) -> Self {
-        self.analytics = Some(analytics);
-        self
-    }
 
-    pub fn with_group_post(mut self, group_post: GroupPostSink) -> Self {
-        self.group_post = Some(group_post);
-        self
-    }
 
     pub fn send_to_agent(
         &self,
@@ -411,220 +352,6 @@ impl ProductionAgentToAgentMessaging {
     }
 }
 
-pub fn persist_agent_inbound_message(
-    sessions: &ProductionSessionWorkers,
-    agent_id: &str,
-    inbound: &Value,
-) -> Result<bool, String> {
-    if sessions.is_agent_being_deleted(agent_id) {
-        return Ok(false);
-    }
-    let Some(target) = sessions.summarize_agent_by_id(agent_id, None)? else {
-        return Ok(false);
-    };
-    if target.is_group || target.remote_room.is_some() {
-        return Ok(false);
-    }
-    let from = inbound
-        .get("from")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "agent inbound message is missing from".to_string())?;
-    let from_id = from
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "agent inbound message is missing from.id".to_string())?;
-    if from_id == agent_id || sessions.is_agent_being_deleted(from_id) {
-        return Ok(false);
-    }
-    let Some(source) = sessions.summarize_agent_by_id(from_id, None)? else {
-        return Ok(false);
-    };
-    if source.is_group || source.remote_room.is_some() {
-        return Ok(false);
-    }
-    let source_admission = sessions.read_session_work_admission(from_id)?;
-    let target_admission = sessions.read_session_work_admission(agent_id)?;
-    if let Some(source_admission) = source_admission.as_ref() {
-        sessions.assert_session_work_admission(
-            from_id,
-            Some(&source_admission.session_key),
-        )?;
-    }
-    if source_admission.is_some() || target_admission.is_some() {
-        let source_endpoint = CommunicationEndpoint {
-            agent_id: from_id.to_string(),
-            session_key: source_admission
-                .as_ref()
-                .map(|admission| admission.session_key.clone())
-                .unwrap_or_default(),
-            store_path: sessions.session_db_path(from_id)?.to_string_lossy().into_owned(),
-            session_id: source_admission
-                .as_ref()
-                .map(|admission| admission.session_id.clone()),
-            communication: sessions.read_session_communication_policy(from_id)?,
-        };
-        let target_endpoint = CommunicationEndpoint {
-            agent_id: agent_id.to_string(),
-            session_key: target_admission
-                .as_ref()
-                .map(|admission| admission.session_key.clone())
-                .unwrap_or_default(),
-            store_path: sessions.session_db_path(agent_id)?.to_string_lossy().into_owned(),
-            session_id: target_admission
-                .as_ref()
-                .map(|admission| admission.session_id.clone()),
-            communication: sessions.read_session_communication_policy(agent_id)?,
-        };
-        match plan_session_communication(
-            None,
-            &[source_endpoint],
-            &[target_endpoint],
-            false,
-        ) {
-            SessionCommunicationDecision::Denied { error } => return Err(error),
-            SessionCommunicationDecision::Allowed { approvals } if !approvals.is_empty() => {
-                return Err(format!(
-                    "Session communication requires approval before delivery ({} approval(s)).",
-                    approvals.len()
-                ));
-            }
-            SessionCommunicationDecision::Allowed { .. } => {}
-        }
-        if let Some(target_admission) = target_admission.as_ref() {
-            sessions.assert_session_work_admission(
-                agent_id,
-                Some(&target_admission.session_key),
-            )?;
-        }
-    }
-    let from_name = source.name.trim();
-    let from_name = if from_name.is_empty() { "An agent" } else { from_name };
-    let text = inbound
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "agent inbound message is missing text".to_string())?;
-    let timestamp_ms = inbound
-        .get("timestampMs")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(now_ms);
-    let inbound_message_id = inbound
-        .get("messageId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let reply_to_id = inbound
-        .get("replyToId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let entries = sessions.read_agent_transcript_entries(agent_id)?;
-    if let Some(message_id) = inbound_message_id {
-        if let Some(existing) = entries.iter().find(|entry| {
-            entry.get("kind").and_then(Value::as_str) == Some("message")
-                && entry
-                    .get("fromAgent")
-                    .and_then(Value::as_object)
-                    .and_then(|from| from.get("id"))
-                    .and_then(Value::as_str)
-                    == Some(from_id)
-                && entry.get("messageId").and_then(Value::as_str) == Some(message_id)
-        }) {
-            let same_payload = existing.get("content").and_then(Value::as_str) == Some(text)
-                && existing.get("replyToId").and_then(Value::as_str) == reply_to_id
-                && existing.get("images") == inbound.get("images")
-                && existing.get("replyContext") == inbound.get("replyContext");
-            if !same_payload {
-                return Err(format!(
-                    "agent inbound message identity conflict for {from_id}:{message_id}"
-                ));
-            }
-            return Ok(false);
-        }
-    }
-    let entry_id = inbound_message_id
-        .map(|message_id| format!("agent-inbound:{from_id}:{message_id}"))
-        .unwrap_or_else(|| next_entry_id(&entries, TranscriptEntryIdKind::UserMessage));
-    let mut claimed_turn = None;
-    if reply_to_id.is_some() {
-        let Some(target_admission) = target_admission.as_ref() else { return Ok(false); };
-        let claim = sessions.pending_conversation_turns().claim_reply(
-            agent_id,
-            from_id,
-            None,
-            &target_admission.session_id,
-            &entry_id,
-            reply_to_id,
-            None,
-            text,
-            timestamp_ms,
-        );
-        match claim {
-            PendingConversationTurnClaimResult::Claimed(reply) => claimed_turn = Some(reply),
-            PendingConversationTurnClaimResult::NotFound
-            | PendingConversationTurnClaimResult::NotReady => return Ok(false),
-        }
-    }
-    let mut entry = json!({
-        "kind": "message",
-        "id": entry_id,
-        "role": "user",
-        "content": text,
-        "isStreaming": false,
-        "timestampMs": timestamp_ms,
-        "fromAgent": {"id": from_id, "name": from_name},
-    });
-    if let Some(message_id) = inbound_message_id {
-        entry["messageId"] = Value::String(message_id.to_string());
-    }
-    if let Some(images) = inbound.get("images").filter(|value| {
-        value.as_array().is_some_and(|images| !images.is_empty())
-    }) {
-        entry["images"] = images.clone();
-    }
-    if let Some(reply_context) = inbound.get("replyContext") {
-        entry["replyContext"] = reply_context.clone();
-    }
-    if let Some(reply_to_id) = reply_to_id {
-        entry["replyToId"] = Value::String(reply_to_id.to_string());
-    }
-    let append_result = if let Some(session_key) = sessions
-        .read_session_work_admission(agent_id)?
-        .map(|record| record.session_key)
-        .filter(|value| !value.trim().is_empty())
-    {
-        entry["sessionKey"] = Value::String(session_key.clone());
-        sessions.append_agent_transcript_entries_if_session_admitted(
-            agent_id,
-            &session_key,
-            &[entry],
-        )
-    } else {
-        sessions.append_agent_transcript_entries(agent_id, &[entry])
-    };
-    let inserted = match append_result {
-        Ok(inserted) => inserted,
-        Err(error) => {
-            if let Some(reply) = claimed_turn.as_ref() {
-                let _ = sessions.pending_conversation_turns().release(agent_id, &reply.id);
-            }
-            return Err(error);
-        }
-    };
-    if inserted == 0 {
-        if let Some(reply) = claimed_turn.as_ref() {
-            let _ = sessions.pending_conversation_turns().release(agent_id, &reply.id);
-        }
-        return Ok(false);
-    }
-    if let Some(reply) = claimed_turn.take() {
-        let _ = sessions.pending_conversation_turns().complete(agent_id, &reply.id);
-    }
-    let _ = sessions.add_agent_conversation_partner(agent_id, from_id)?;
-    let _ = sessions.mark_agent_activity(agent_id, timestamp_ms as f64)?;
-    Ok(true)
-}
 
 fn now_ms()->u64{
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128) as u64

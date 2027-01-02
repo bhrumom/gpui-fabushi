@@ -55,28 +55,9 @@ fn normalize_pairing_key(value: &str, kind: &str) -> Result<String, String> {
     Ok(safe)
 }
 
-/// Sanitizes channel key for pairing store.
-pub fn safe_channel_key(channel: &str) -> Result<String, String> {
-    normalize_pairing_key(channel, "channel")
-}
 
-/// Sanitizes account ID key for pairing store.
-pub fn safe_account_key(account_id: &str) -> Result<String, String> {
-    normalize_pairing_key(account_id, "account id")
-}
 
-/// Resolves pairing id label shown in approval prompts.
-pub fn resolve_pairing_id_label(custom_label: Option<&str>) -> &str {
-    custom_label.unwrap_or("userId")
-}
 
-/// Formats the user-facing pairing challenge reply text.
-pub fn build_pairing_reply(channel: &str, id_line: &str, code: &str) -> String {
-    format!(
-        "OpenClaw: access not configured.\n\n{}\nPairing code:\n```\n{}\n```\n\nAsk the bot owner to approve with:\n```\nopenclaw pairing approve {} {}\n```",
-        id_line, code, channel, code
-    )
-}
 
 /// Checks whether a hostname belongs to a private LAN or local domain.
 pub fn is_private_lan_host(host: &str) -> bool {

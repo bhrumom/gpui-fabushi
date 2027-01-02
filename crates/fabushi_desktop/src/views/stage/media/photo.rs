@@ -15,7 +15,6 @@ pub const K_STORY_WIDTH: u32 = STORY_WIDTH;
 pub const K_STORY_HEIGHT: u32 = STORY_HEIGHT;
 pub const PHOTO_MIN_SIZE: f32 = 100.0;
 pub const PHOTO_MAX_SIZE: f32 = 420.0;
-pub const PHOTO_BUBBLE_MIN_WIDTH: f32 = 160.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PhotoAspectRatio {

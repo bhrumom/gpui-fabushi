@@ -808,16 +808,41 @@ impl ServerDatabase {
 
     pub fn purge_expired_ttl_messages(&self, now_ms: i64) -> Result<Vec<(ChatId, Vec<MsgId>)>> {
         let expired_pairs: Vec<(i64, i64)> = self.pool.with_reader(|conn| {
-            let mut stmt = conn.prepare(
-                    r#"SELECT m.chat_id, m.message_id
-                       FROM messages m
-                       JOIN chats c ON c.chat_id = m.chat_id
-                       WHERE COALESCE(NULLIF(m.ttl_seconds, 0), NULLIF(c.message_ttl_seconds, 0), 0) > 0
-                         AND (m.date_ms + (COALESCE(NULLIF(m.ttl_seconds, 0), NULLIF(c.message_ttl_seconds, 0), 0) * 1000)) <= ?1
-                       ORDER BY m.chat_id ASC, m.message_id ASC"#,
+            let mut expired = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    r#"SELECT chat_id, message_id
+                       FROM messages INDEXED BY idx_messages_ttl_expiry
+                       WHERE ttl_seconds > 0
+                         AND (date_ms + (ttl_seconds * 1000)) <= ?1"#,
                 ).map_db()?;
-            let rows = stmt.query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?))).map_db()?;
-            rows.collect::<std::result::Result<Vec<_>, _>>().map_db()
+                let rows = stmt.query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?))).map_db()?;
+                expired.extend(rows.collect::<std::result::Result<Vec<(i64, i64)>, _>>().map_db()?);
+            }
+            let ttl_chats: Vec<(i64, i64)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT chat_id, message_ttl_seconds FROM chats WHERE message_ttl_seconds > 0",
+                ).map_db()?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_db()?;
+                rows.collect::<std::result::Result<Vec<_>, _>>().map_db()?
+            };
+            for (chat_id, ttl_seconds) in ttl_chats {
+                let mut stmt = conn.prepare(
+                    r#"SELECT message_id FROM messages
+                       WHERE chat_id = ?1
+                         AND (ttl_seconds IS NULL OR ttl_seconds = 0)
+                         AND (date_ms + (?2 * 1000)) <= ?3"#,
+                ).map_db()?;
+                let rows = stmt
+                    .query_map(params![chat_id, ttl_seconds, now_ms], |r| r.get::<_, i64>(0))
+                    .map_db()?;
+                for mid in rows {
+                    expired.push((chat_id, mid.map_db()?));
+                }
+            }
+            expired.sort_unstable();
+            expired.dedup();
+            Ok(expired)
         })?;
 
         if expired_pairs.is_empty() {

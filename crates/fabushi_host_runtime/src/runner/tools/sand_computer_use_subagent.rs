@@ -49,20 +49,3 @@ pub fn computer_use_subagent_description(browser_use_offered: bool) -> String {
     parts.join(" ")
 }
 
-pub fn create_sand_computer_use_subagent_config(
-    browser_use_offered: bool,
-) -> SandComputerUseSubagentConfig {
-    SandComputerUseSubagentConfig {
-        subagent_type: SandSubagentType {
-            r#type: SandCustomSubagentType {
-                case: "custom",
-                value: SandSubagentTypeValue {
-                    name: COMPUTER_USE_SUBAGENT_TYPE.to_string(),
-                },
-            },
-        },
-        description: computer_use_subagent_description(browser_use_offered),
-        preserve_task_tool: false,
-        subagent_source: "builtin",
-    }
-}

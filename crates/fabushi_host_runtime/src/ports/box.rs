@@ -66,9 +66,6 @@ impl NoMonitorComputerUseExecutor {
 pub static NO_MONITOR_COMPUTER_USE_EXECUTOR: NoMonitorComputerUseExecutor =
     NoMonitorComputerUseExecutor { identity: 0 };
 
-pub fn is_no_monitor_computer_use_executor(executor: &NoMonitorComputerUseExecutor) -> bool {
-    std::ptr::eq(executor, &NO_MONITOR_COMPUTER_USE_EXECUTOR)
-}
 
 pub const SAND_BOX_PRIMARY_WINDOW_INDEX: u32 = 1;
 pub const SAND_BOX_FIRST_FORK_WINDOW_INDEX: u32 = 2;

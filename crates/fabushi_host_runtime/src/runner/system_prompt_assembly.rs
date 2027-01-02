@@ -32,54 +32,6 @@ pub struct AgentProfileForPrompt {
     pub settings_file_path: String,
 }
 
-pub fn render_agent_profile_section(
-    profile: &AgentProfileForPrompt,
-    shared_room: bool,
-) -> Option<String> {
-    let configured_title = profile.name.trim();
-    // Grok and Grok Bot were legacy product defaults, not user-authored agent names.
-    // Keep those defaults aligned with the Fabushi product identity in assistant-facing prompts.
-    let title = if configured_title.eq_ignore_ascii_case("grok")
-        || configured_title.eq_ignore_ascii_case("grok bot")
-    {
-        "Fabushi"
-    } else {
-        configured_title
-    };
-    let description = profile.description.trim();
-    let mut lines = Vec::new();
-    if !title.is_empty() {
-        lines.push(format!("Title: {title}"));
-        if !shared_room {
-            lines.push(format!(
-                "Your agent name is \"{title}\". If the user asks for your name, answer with \"{title}\"."
-            ));
-        }
-    }
-    if !description.is_empty() {
-        lines.push(format!("Description: {description}"));
-    }
-    if !shared_room && !profile.file_path.is_empty() {
-        lines.push(format!(
-            "Your profile is a JSON config file at {} with \"name\", \"description\", and \"title\" fields, which you can read with your shell tools. To rename yourself or rewrite your own description, use the update_state tool (target \"profile\", action \"set\"); it preserves every field you do not pass. Name and description edits are announced in a profile-update message for the current context and folded into this Agent profile section after the next conversation summary.",
-            profile.file_path
-        ));
-        lines.push(format!(
-            "Your profile picture is NOT part of that config — it is a conventional image file named \"avatar.png\" (or avatar.jpg/.jpeg/.webp/.gif/.svg) in the same directory, which you can read with your shell tools. To set it, put the image somewhere first (Shell under /workspace is fine — no CopyFromBox needed — or {SAND_EXTERNAL_SHELL_TOOL_NAME} on the user's computer), then call update_state (target \"avatar\", action \"set\", path=...); to go back to the default picture, update_state target \"avatar\", action \"clear\". Never change your picture unless the user asks."
-        ));
-    }
-    if !shared_room && !profile.settings_file_path.is_empty() {
-        lines.push(format!(
-            "Your per-agent settings live in a separate JSON config file at {}, readable the same way and changed with update_state (target \"settings\", action \"set\"). \"hidden_from_sidebar\" (true/false) removes your own row from the user's sidebar: you stay fully functional — you keep your conversation, keep receiving messages, keep running your routines, and still accrue unread — and the user can still reach you through the Hidden chats manager and Cmd-K; the default is visible. Pass only the fields you mean to change; the rest are preserved.",
-            profile.settings_file_path
-        ));
-    }
-    (!lines.is_empty()).then(|| {
-        let mut rendered = vec!["Agent profile:".to_string()];
-        rendered.extend(lines);
-        rendered.join("\n")
-    })
-}
 
 pub fn append_agent_profile_system_prompt(
     messages: &mut Vec<ProviderMessage>,
@@ -108,12 +60,6 @@ pub fn append_agent_profile_system_prompt(
     }
 }
 
-pub fn render_request_context_system_prompt(
-    context: &HostRequestContext,
-    rules: Option<&[Value]>,
-) -> String {
-    render_request_context_system_prompt_with_capabilities(context, rules, false, false)
-}
 
 pub fn render_request_context_system_prompt_with_capabilities(
     context: &HostRequestContext,
@@ -195,38 +141,6 @@ fn render_team_rules(rules: Option<&[Value]>) -> Option<String> {
 }
 
 
-pub fn append_automations_system_prompt(
-    messages: &mut Vec<ProviderMessage>,
-    automations: &[AutomationRecord],
-    location: Option<&str>,
-    time_zone: Option<&str>,
-) {
-    let prompt = render_automations_system_prompt(automations, location, time_zone);
-    if prompt.is_empty() {
-        return;
-    }
-    if messages.iter().any(|message| {
-        message.role == "system"
-            && (message.content.starts_with("## Routines\n")
-                || message.content.contains("\n\n## Routines\n"))
-    }) {
-        return;
-    }
-    if let Some(system) = messages.iter_mut().find(|message| message.role == "system") {
-        if !system.content.trim().is_empty() {
-            system.content.push_str("\n\n");
-        }
-        system.content.push_str(&prompt);
-    } else {
-        messages.insert(
-            0,
-            ProviderMessage {
-                role: "system".into(),
-                content: prompt,
-            },
-        );
-    }
-}
 
 pub fn render_workflows_system_prompt(location: Option<&str>) -> String {
     let Some(location) = location.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -472,19 +386,6 @@ pub fn render_budgeted_agent_skills_prompt(
     unreachable!("skill omission loop must return")
 }
 
-pub fn append_budgeted_workflows_system_prompt(
-    messages: &mut Vec<ProviderMessage>,
-    location: Option<&str>,
-    skills: &[AgentSkillPromptItem],
-    agent_token_limit: usize,
-) {
-    append_workflows_system_prompt(messages, location);
-    if skills.is_empty() {
-        return;
-    }
-    let budgeted = render_budgeted_agent_skills_prompt(skills, agent_token_limit);
-    append_unique_system_section(messages, &budgeted.prompt, "<agent_skills>");
-}
 
 pub fn append_workflows_system_prompt(
     messages: &mut Vec<ProviderMessage>,
@@ -842,167 +743,10 @@ pub fn append_computer_system_prompt(
 }
 
 
-pub fn resolve_combined_memory_system_prompt(
-    user_recall: &UserMemoryRecall,
-    user_memory_dir: Option<&str>,
-    user_own_shard_dir: Option<&str>,
-    project_recall: &ProjectMemoryPromptRecall,
-    projects_root_dir: Option<&str>,
-    agent_recall: &MemoryRecall,
-    agent_memory_dir: Option<&str>,
-    snapshot: Option<&FrozenMemorySnapshot>,
-    compaction_epoch: u64,
-    freeze_enabled: bool,
-) -> FrozenMemoryPrompt {
-    let render_live = || {
-        let mut parts = Vec::new();
-        let mut has_facts = !user_recall.profile.is_empty() || !user_recall.recent.is_empty();
 
-        let user = render_user_memory_system_prompt(
-            user_recall,
-            user_memory_dir,
-            user_own_shard_dir,
-        );
-        if !user.is_empty() {
-            parts.push(user);
-        }
 
-        let project = render_project_memory_system_prompt(project_recall, projects_root_dir);
-        if !project.is_empty() {
-            parts.push(project);
-        }
-        has_facts |= project_recall.injected.iter().any(|block| {
-            !block.recall.profile.is_empty() || !block.recall.recent.is_empty()
-        });
 
-        let agent = render_memory_system_prompt(agent_recall, agent_memory_dir);
-        if !agent.is_empty() {
-            parts.push(agent);
-        }
-        has_facts |= !agent_recall.profile.is_empty() || !agent_recall.recent.is_empty();
 
-        (parts.join("\n\n"), has_facts)
-    };
-
-    if !freeze_enabled {
-        let (render, _) = render_live();
-        return FrozenMemoryPrompt {
-            render,
-            snapshot_to_persist: None,
-        };
-    }
-    resolve_frozen_memory_prompt(snapshot, compaction_epoch, render_live)
-}
-
-pub fn append_combined_memory_system_prompt(
-    messages: &mut Vec<ProviderMessage>,
-    memory: &str,
-) {
-    if memory.is_empty() {
-        return;
-    }
-    if messages.iter().any(|message| {
-        message.role == "system"
-            && (message.content.contains(MEMORY_USER_SYSTEM_PROMPT_HEADER)
-                || message.content.contains(MEMORY_PROJECT_SYSTEM_PROMPT_HEADER)
-                || message.content.contains(MEMORY_SYSTEM_PROMPT_HEADER))
-    }) {
-        return;
-    }
-    if let Some(system) = messages.iter_mut().find(|message| message.role == "system") {
-        if !system.content.trim().is_empty() {
-            system.content.push_str("\n\n");
-        }
-        system.content.push_str(memory);
-    } else {
-        messages.insert(
-            0,
-            ProviderMessage {
-                role: "system".into(),
-                content: memory.to_string(),
-            },
-        );
-    }
-}
-
-pub fn append_user_memory_system_prompt(
-    messages: &mut Vec<ProviderMessage>,
-    recall: &UserMemoryRecall,
-    user_memory_dir: Option<&str>,
-    own_shard_dir: Option<&str>,
-) {
-    let memory = render_user_memory_system_prompt(recall, user_memory_dir, own_shard_dir);
-    if memory.is_empty() { return; }
-    if messages.iter().any(|message| {
-        message.role == "system" && message.content.contains(MEMORY_USER_SYSTEM_PROMPT_HEADER)
-    }) { return; }
-    if let Some(system) = messages.iter_mut().find(|message| message.role == "system") {
-        if !system.content.trim().is_empty() { system.content.push_str("\n\n"); }
-        system.content.push_str(&memory);
-    } else {
-        messages.insert(0, ProviderMessage { role: "system".into(), content: memory });
-    }
-}
-
-pub fn append_project_memory_system_prompt(
-    messages: &mut Vec<ProviderMessage>,
-    recall: &ProjectMemoryPromptRecall,
-    projects_root_dir: Option<&str>,
-) {
-    let memory = render_project_memory_system_prompt(recall, projects_root_dir);
-    if memory.is_empty() {
-        return;
-    }
-    if messages.iter().any(|message| {
-        message.role == "system" && message.content.contains(MEMORY_PROJECT_SYSTEM_PROMPT_HEADER)
-    }) {
-        return;
-    }
-    if let Some(system) = messages.iter_mut().find(|message| message.role == "system") {
-        if !system.content.trim().is_empty() {
-            system.content.push_str("\n\n");
-        }
-        system.content.push_str(&memory);
-    } else {
-        messages.insert(
-            0,
-            ProviderMessage {
-                role: "system".into(),
-                content: memory,
-            },
-        );
-    }
-}
-
-pub fn append_memory_system_prompt(
-    messages: &mut Vec<ProviderMessage>,
-    recall: &MemoryRecall,
-    location: Option<&str>,
-) {
-    let memory = render_memory_system_prompt(recall, location);
-    if memory.is_empty() {
-        return;
-    }
-    if messages.iter().any(|message| {
-        message.role == "system" && message.content.contains(MEMORY_SYSTEM_PROMPT_HEADER)
-    }) {
-        return;
-    }
-    if let Some(system) = messages.iter_mut().find(|message| message.role == "system") {
-        if !system.content.trim().is_empty() {
-            system.content.push_str("\n\n");
-        }
-        system.content.push_str(&memory);
-    } else {
-        messages.insert(
-            0,
-            ProviderMessage {
-                role: "system".into(),
-                content: memory,
-            },
-        );
-    }
-}
 
 #[cfg(test)]
 mod frozen_dynamic_section_tests {

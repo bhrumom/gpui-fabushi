@@ -153,15 +153,7 @@ impl FeedGenService {
         )
     }
 
-    /// Registers (or updates) a dynamic custom feed immediately without service restart.
-    pub fn register_custom_feed(&self, spec: CustomFeedSpec) -> FeedGenResult<()> {
-        self.inner.store.upsert_custom_feed(&spec)
-    }
 
-    /// Unregisters a dynamic custom feed immediately.
-    pub fn unregister_custom_feed(&self, uri: &AtUri) -> FeedGenResult<bool> {
-        self.inner.store.delete_custom_feed(uri)
-    }
 
     /// Marks an account's bot status directly (e.g., when Ozone applies or negates `"bot"`).
     pub fn mark_bot_actor(

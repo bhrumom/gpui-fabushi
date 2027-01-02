@@ -19,11 +19,6 @@ impl UserStatus {
         Self::Online { expires_at }
     }
 
-    pub fn online_for_duration(dur: Duration) -> Self {
-        Self::Online {
-            expires_at: Utc::now() + dur,
-        }
-    }
 
     pub fn offline() -> Self {
         Self::Offline { was_online: None }

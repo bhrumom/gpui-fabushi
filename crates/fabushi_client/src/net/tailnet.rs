@@ -906,41 +906,6 @@ pub fn open_tswg_v2_packet(
     res
 }
 
-/// Encrypts a legacy `TSWG` v1 packet:
-/// `b"TSWG" (4B) || src_node_pub (32B) || seq_u64_le (8B) || salt (4B) || ChaCha20Poly1305(plaintext)`
-pub fn seal_tswg_packet(
-    my_secret: &StaticSecret,
-    my_pub: &[u8; 32],
-    peer_pub: &[u8; 32],
-    seq: u64,
-    plaintext: &[u8],
-) -> Result<Vec<u8>, String> {
-    let (mut tx_key, mut rx_key) =
-        derive_peer_cipher_keys(my_secret, my_pub, peer_pub, TSWG_DOMAIN);
-    rx_key.zeroize();
-
-    let cipher = ChaCha20Poly1305::new_from_slice(&tx_key)
-        .map_err(|e| format!("Invalid ChaCha20Poly1305 key: {e}"))?;
-    tx_key.zeroize();
-
-    let salt = try_random_bytes::<4>()?;
-    let seq_le = seq.to_le_bytes();
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[..8].copy_from_slice(&seq_le);
-    nonce_bytes[8..12].copy_from_slice(&salt);
-
-    let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
-        .map_err(|e| format!("TSWG AEAD encrypt failed: {e}"))?;
-
-    let mut out = Vec::with_capacity(TSWG_HEADER_LEN + ciphertext.len());
-    out.extend_from_slice(TSWG_MAGIC);
-    out.extend_from_slice(my_pub);
-    out.extend_from_slice(&seq_le);
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&ciphertext);
-    Ok(out)
-}
 
 fn open_tswg_v1_with_key(
     rx_key: &[u8; 32],
@@ -986,26 +951,6 @@ fn open_tswg_v1_with_key(
     Ok((src_pub_hex, plaintext))
 }
 
-/// Verifies anti-replay and decrypts a legacy `TSWG` v1 packet, returning `(src_node_pub_hex, plaintext)`.
-pub fn open_tswg_packet(
-    my_secret: &StaticSecret,
-    my_pub: &[u8; 32],
-    packet: &[u8],
-    replay_windows: &mut HashMap<String, ReplayWindow>,
-) -> Result<(String, Vec<u8>), String> {
-    if packet.len() < TSWG_HEADER_LEN + 16 || &packet[..4] != TSWG_MAGIC {
-        return Err("Malformed TSWG packet".to_string());
-    }
-    let mut src_pub = [0u8; 32];
-    src_pub.copy_from_slice(&packet[4..36]);
-
-    let (mut tx_key, mut rx_key) =
-        derive_peer_cipher_keys(my_secret, my_pub, &src_pub, TSWG_DOMAIN);
-    tx_key.zeroize();
-    let res = open_tswg_v1_with_key(&rx_key, packet, replay_windows);
-    rx_key.zeroize();
-    res
-}
 
 /// Encrypts a `TSD2` Disco envelope with header + `peer_disco_pub` bound as AEAD AAD.
 pub fn seal_tsdc_v2_with_key(

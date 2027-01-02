@@ -11,9 +11,6 @@ use super::limits::{
 use super::providers::AgentProviderRef;
 
 pub const QUEUE_EDIT_HOLD_MS: u64 = 10 * 60_000;
-pub const QUEUE_EDIT_SWEEP_MS: u64 = QUEUE_EDIT_HOLD_MS + 1_000;
-pub const TEAM_QUEUE_EDIT_CAPABILITY: &str = "queue-edit-v1";
-pub const CONVERSATION_SNAPSHOT_MESSAGE_LIMIT: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,7 +41,6 @@ pub struct AttachmentSummary {
     pub preview_url: Option<String>,
 }
 
-pub type DraftAttachment = AttachmentSummary;
 
 impl AttachmentSummary {
     pub fn is_valid(&self) -> bool {
@@ -193,27 +189,8 @@ impl QueueDelivery {
             && is_bounded_string(&self.created_at, 160)
     }
 
-    pub fn is_queued_agent_reply(&self) -> bool {
-        self.status == QueueDeliveryStatus::Queued
-            && matches!(self.sender, QueueSender::Agent { .. })
-            && self.reply_to_message_id.is_some()
-            && self.expects_reply == Some(false)
-    }
 }
 
-pub fn routine_runs_turn(deliveries: &[QueueDelivery], turn_id: Option<&str>) -> bool {
-    let Some(tid) = turn_id.filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    deliveries.iter().any(|d| {
-        matches!(d.sender, QueueSender::Routine { .. })
-            && matches!(
-                d.status,
-                QueueDeliveryStatus::Starting | QueueDeliveryStatus::Running
-            )
-            && d.turn_id.as_deref() == Some(tid)
-    })
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "kebab-case")]
@@ -250,12 +227,6 @@ impl QueueHold {
         }
     }
 
-    pub fn worker_agent_id(&self) -> Option<&str> {
-        match self {
-            Self::ChannelTask { agent_id, .. } => Some(agent_id.as_str()),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

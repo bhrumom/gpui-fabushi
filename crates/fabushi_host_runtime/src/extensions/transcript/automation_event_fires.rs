@@ -186,21 +186,7 @@ impl AutomationEventFires {
         }
     }
 
-    pub fn pending_batch_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pending
-            .len()
-    }
 
-    pub fn reported_dropped_fire_uuid_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .reported_dropped_fire_uuids
-            .len()
-    }
 
     pub fn dispose(&self) {
         if self.disposed.swap(true, Ordering::AcqRel) {

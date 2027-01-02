@@ -1642,10 +1642,6 @@ impl FloatingComputerStreamState {
         }
     }
 
-    /// Constructs a floating stream state from a `ComputerWindowStreamEventDto`.
-    pub fn from_stream_event(ev: &ComputerWindowStreamEventDto) -> Self {
-        Self::from_stream_event_with_local_device(ev, None, None)
-    }
 
     /// Constructs a floating stream state while matching this machine's local device/host ID.
     pub fn from_stream_event_with_local_device(
@@ -4514,59 +4510,6 @@ impl AppShell {
             .unwrap_or_else(|| window_id.to_string())
     }
 
-    /// Refreshes a floating window's `fusion_ui` snapshot from Layer-1 [`CuaFusionSessionController`]
-    /// (active drawings, kept count, latest Markdown `Answer` card, and Six-Clock latency samples).
-    pub fn refresh_floating_cua_fusion_state(&mut self, window_id: &str) {
-        let sid = self.cua_fusion_session_key_for_window(window_id);
-        let coord = self.ensure_fabushi_harness().computer_use_coordinator();
-        let fusion = coord.fusion();
-        let now_ms = now_unix_ms().max(0) as u64;
-        let snap = fusion.mode_snapshot(&sid);
-        let draw_items = fusion.draw_items(&sid, now_ms);
-        let clocks: Vec<CuaSixClocks> = fusion
-            .clock_history(&sid)
-            .into_iter()
-            .map(|sample| sample.clocks())
-            .collect();
-        let latest_answer = draw_items
-            .iter()
-            .rev()
-            .find(|item| item.spec.verb == DrawVerb::Answer)
-            .map(|item| {
-                ActiveCuaAnswerCard::new(
-                    item.item_id.clone(),
-                    item.spec
-                        .options
-                        .id
-                        .clone()
-                        .unwrap_or_else(|| "Answer".to_string()),
-                    item.spec.text.as_deref().unwrap_or(""),
-                    item.created_ms,
-                )
-            });
-
-        if let Some(st) = self.floating_tabs.cua_stream_state_mut(window_id) {
-            st.fusion_ui.interaction_mode = snap.mode;
-            st.fusion_ui.drive_consent = snap.drive_consent;
-            st.fusion_ui.private_app_scope = snap.capture_scope.is_private();
-            st.fusion_ui.private_app_label = snap
-                .capture_scope
-                .target_app_name()
-                .map(ToString::to_string);
-            st.fusion_ui.draw_visible = snap.draw_visible;
-            st.fusion_ui.active_draw_count = draw_items.len();
-            st.fusion_ui.kept_draw_count = snap.kept_draw_count;
-            st.fusion_ui.recent_clocks = clocks;
-            if let Some(card) = latest_answer {
-                st.fusion_ui.active_answer_card = Some(card);
-            }
-            if !st.fusion_ui.active_vendor.trim().is_empty() {
-                let v = st.fusion_ui.active_vendor.clone();
-                st.fusion_ui.vendor_consented = fusion.check_vendor_disclosure(&sid, &v)
-                    || v.eq_ignore_ascii_case("Fabushi AI");
-            }
-        }
-    }
 
     /// Switches CUA 3.0 interaction mode (`DryRun`/`Background`/`Drive`/`Guide`) from Desktop UI.
     ///
@@ -5003,25 +4946,6 @@ impl AppShell {
         }
     }
 
-    /// Compatibility wrapper delegating to [`Self::dispatch_floating_cua_pointer_event_with_clicks`]
-    /// with `click_count = 1`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_floating_cua_pointer_event(
-        &mut self,
-        window_id: &str,
-        action: String,
-        button: Option<String>,
-        nx: f32,
-        ny: f32,
-        dx: Option<f32>,
-        dy: Option<f32>,
-        modifiers: Vec<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.dispatch_floating_cua_pointer_event_with_clicks(
-            window_id, action, button, 1, nx, ny, dx, dy, modifiers, cx,
-        );
-    }
 
     /// Forwards an interactive keyboard/text event from a focused floating CUA window (or System PiP)
     /// through the ordered single-worker human input pipeline.

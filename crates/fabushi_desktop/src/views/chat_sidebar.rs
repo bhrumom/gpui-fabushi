@@ -198,7 +198,6 @@ pub struct DialogItemModel {
 pub const DEFAULT_WIDTH: f32 = 288.0;
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = DEFAULT_WIDTH;
 pub const COLLAPSED_WIDTH: f32 = 64.0;
-pub const COLLAPSED_SIDEBAR_WIDTH: f32 = COLLAPSED_WIDTH;
 pub const MIN_WIDTH: f32 = 240.0;
 pub const MIN_SIDEBAR_WIDTH: f32 = MIN_WIDTH;
 pub const MAX_WIDTH: f32 = 360.0;

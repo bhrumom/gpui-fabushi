@@ -23,15 +23,6 @@ pub struct TurnUsageReport {
     pub turn_ended_seq: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExclusiveRunRequest {
-    pub agent_id: String,
-    pub task_id: String,
-    pub lane: RunLane,
-    pub source: String,
-    pub accepted_at_ms: Option<u64>,
-    pub ack_token: Option<String>,
-}
 
 #[derive(Debug, Default, Clone)]
 struct SessionRun {
@@ -391,21 +382,6 @@ impl RunLifecycleState {
         self.retrying.contains(agent_id)
     }
 
-    pub fn set_activity(&mut self, agent_id: &str, activity: Option<impl Into<String>>) {
-        match activity {
-            Some(activity) => {
-                let activity = activity.into();
-                if activity.trim().is_empty() {
-                    self.activity.remove(agent_id);
-                } else {
-                    self.activity.insert(agent_id.to_string(), activity);
-                }
-            }
-            None => {
-                self.activity.remove(agent_id);
-            }
-        }
-    }
 
     pub fn activity(&self, agent_id: &str) -> Option<&str> {
         self.activity.get(agent_id).map(String::as_str)

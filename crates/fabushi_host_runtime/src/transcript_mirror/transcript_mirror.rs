@@ -478,15 +478,6 @@ impl<Store> FileTranscriptMirror<Store> {
         })
     }
 
-    pub fn durable_checkpoint(
-        &self,
-        conversation_id: &str,
-    ) -> Option<TranscriptCheckpoint> {
-        self.durable_checkpoints
-            .lock()
-            .ok()
-            .and_then(|checkpoints| checkpoints.get(conversation_id).cloned())
-    }
 
     fn initialize(
         &self,

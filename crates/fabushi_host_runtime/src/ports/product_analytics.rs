@@ -13,6 +13,3 @@ impl SandProductAnalytics for NoopSandProductAnalytics {
     fn track_event(&self, _name: &str, _properties: Option<&BTreeMap<String, Value>>) {}
 }
 
-pub fn create_noop_sand_product_analytics() -> NoopSandProductAnalytics {
-    NoopSandProductAnalytics
-}

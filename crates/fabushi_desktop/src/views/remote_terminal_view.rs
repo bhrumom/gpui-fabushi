@@ -259,14 +259,6 @@ impl TerminalScreen {
         }
     }
 
-    /// Returns plain text of `vis_row` with trailing spaces trimmed.
-    pub fn visible_row_text(&self, vis_row: usize) -> String {
-        let Some(row) = self.visible_row(vis_row) else {
-            return String::new();
-        };
-        let raw: String = row.iter().map(|c| c.ch).collect();
-        raw.trim_end().to_string()
-    }
 
     pub fn extract_text_range(&self, start: (usize, usize), end: (usize, usize)) -> String {
         let ((r0, c0), (r1, c1)) = if start <= end {

@@ -55,9 +55,6 @@ impl DialogsIndexedList {
         &self.list
     }
 
-    pub fn all_mut(&mut self) -> &mut DialogsList {
-        &mut self.list
-    }
 
     pub fn get_row(&self, key: &DialogKey) -> Option<&DialogRowItem> {
         self.list.get_row(key)
@@ -92,26 +89,6 @@ impl DialogsIndexedList {
         }
     }
 
-    /// Add by alphabetical sort name.
-    /// Upstream: `dialogs_indexed_list.cpp:L40-54`
-    pub fn add_by_name(&mut self, entry: DialogEntryData) -> RowsByLetter {
-        let key = DialogKey::History(entry.id);
-        let letters = entry.first_letters();
-        self.list.add_to_end(entry.clone());
-        self.list.adjust_by_name(&key);
-
-        for &ch in &letters {
-            let bucket = self.index
-                .entry(ch)
-                .or_insert_with(|| DialogsList::new(self.sort_mode, self.filter_id));
-            bucket.add_to_end(entry.clone());
-            bucket.adjust_by_name(&key);
-        }
-        RowsByLetter {
-            main_key: key,
-            letters,
-        }
-    }
 
     /// Adjust entry position by date in main list.
     /// Upstream: `dialogs_indexed_list.cpp:L56-59`
@@ -150,62 +127,6 @@ impl DialogsIndexedList {
         }
     }
 
-    /// Multi-word prefix search with minimal bucket selection optimization.
-    /// Upstream: `dialogs_indexed_list.cpp:L234-282`
-    pub fn filtered_words(&mut self, words: &[String]) -> Vec<DialogRowItem> {
-        if self.is_empty() || words.is_empty() {
-            return Vec::new();
-        }
-
-        let non_empty_words: Vec<String> = words
-            .iter()
-            .map(|w| w.trim().to_lowercase())
-            .filter(|w| !w.is_empty())
-            .collect();
-
-        if non_empty_words.is_empty() {
-            return Vec::new();
-        }
-
-        // Minimal bucket selection: find smallest bucket by word[0]
-        let mut minimal_char = None;
-        let mut min_size = usize::MAX;
-
-        for word in &non_empty_words {
-            let ch = word.chars().next().unwrap();
-            let upper = ch.to_uppercase().next().unwrap_or(ch);
-            if let Some(bucket) = self.filtered(upper) {
-                if bucket.is_empty() {
-                    return Vec::new();
-                }
-                if bucket.size() < min_size {
-                    min_size = bucket.size();
-                    minimal_char = Some(upper);
-                }
-            } else {
-                return Vec::new(); // Letter not in index -> 0 results
-            }
-        }
-
-        let Some(min_ch) = minimal_char else {
-            return Vec::new();
-        };
-
-        let bucket_rows = self.index.get(&min_ch).map(|b| b.rows().to_vec()).unwrap_or_default();
-        let mut result = Vec::with_capacity(bucket_rows.len());
-
-        for row in bucket_rows {
-            let name_words = row.entry.name_words();
-            let all_found = non_empty_words.iter().all(|search_word| {
-                name_words.iter().any(|nw| nw.starts_with(search_word))
-            });
-            if all_found {
-                result.push(row);
-            }
-        }
-
-        result
-    }
 
     pub fn freeze(&mut self) {
         self.list.freeze();

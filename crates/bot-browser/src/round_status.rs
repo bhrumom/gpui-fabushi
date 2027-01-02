@@ -249,13 +249,6 @@ impl RoundStatusTracker {
             .retain(|n| !(n.space_id == space_id && n.target_id == target_id));
     }
 
-    /// Drops notice tracking for a page that was closed.
-    pub fn forget_page_notice(&mut self, space_id: u64, target_id: &str) {
-        self.observed_pages
-            .remove(&(space_id, target_id.to_string()));
-        self.pending_notices
-            .retain(|n| !(n.space_id == space_id && n.target_id == target_id));
-    }
 
     /// Clears all pending/observed page notices for a space reaching a terminal state.
     pub fn clear_space_notices(&mut self, space_id: u64) {
@@ -263,9 +256,6 @@ impl RoundStatusTracker {
         self.observed_pages.retain(|(sid, _)| *sid != space_id);
     }
 
-    pub fn peek_unhandled_notices(&self) -> Vec<UnhandledPageNotice> {
-        self.pending_notices.clone()
-    }
 
     pub fn consume_unhandled_notices(&mut self) -> Vec<UnhandledPageNotice> {
         std::mem::take(&mut self.pending_notices)

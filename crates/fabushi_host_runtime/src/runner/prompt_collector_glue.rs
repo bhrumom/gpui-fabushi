@@ -107,43 +107,7 @@ pub struct PromptCollectorAutomationReminderState {
 }
 
 impl PromptCollectorAutomationReminderState {
-    pub fn reminder_for_turn(
-        &self,
-        rendered: Option<&str>,
-        compaction_epoch: u64,
-    ) -> Option<String> {
-        let compaction_advanced = self
-            .last_compaction_epoch
-            .is_some_and(|last| compaction_epoch > last);
-        match rendered {
-            Some(rendered)
-                if self.last_status_reminder.as_deref() == Some(rendered)
-                    && !compaction_advanced =>
-            {
-                None
-            }
-            Some(rendered) => Some(rendered.to_string()),
-            None if self.last_status_reminder.is_none() => None,
-            None => {
-                let clearing = render_automation_cleared_status_reminder();
-                if self.last_status_reminder.as_deref() == Some(clearing.as_str())
-                    && !compaction_advanced
-                {
-                    None
-                } else {
-                    Some(clearing)
-                }
-            }
-        }
-    }
 
-    pub fn note_reminder(&mut self, reminder: Option<&str>, compaction_epoch: u64) {
-        let Some(reminder) = reminder else {
-            return;
-        };
-        self.last_status_reminder = Some(reminder.to_string());
-        self.last_compaction_epoch = Some(compaction_epoch);
-    }
 
     pub fn reset(&mut self) {
         self.last_status_reminder = None;
@@ -151,127 +115,11 @@ impl PromptCollectorAutomationReminderState {
     }
 }
 
-pub fn append_profile_system_section_for_turn(
-    messages: &mut Vec<ProviderMessage>,
-    profile_section: &str,
-) {
-    append_agent_profile_system_prompt(messages, profile_section);
-}
 
-pub fn resolve_profile_update_for_turn(
-    identity: &AgentProfileIdentity,
-    announced_identity: &AgentProfileIdentity,
-) -> Option<String> {
-    (!agent_profile_identities_equal(identity, announced_identity))
-        .then(|| render_agent_profile_update(identity))
-}
 
-pub fn apply_dynamic_user_context_for_turn(
-    messages: &mut [ProviderMessage],
-    context: PromptCollectorDynamicUserContext<'_>,
-) -> bool {
-    let automation = context
-        .automation_status_reminder
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let profile = context
-        .profile_update
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    if automation.is_none() && profile.is_none() {
-        return false;
-    }
 
-    let Some(user) = messages.iter_mut().rfind(|message| message.role == "user") else {
-        return false;
-    };
 
-    let original = user.content.as_str();
-    let mut hidden_prefix = String::new();
-    let mut body = original;
-    if let Some(rest) = body.strip_prefix(SAND_HIDDEN_PROMPT_MARKER) {
-        hidden_prefix.push_str(SAND_HIDDEN_PROMPT_MARKER);
-        body = rest;
-        if let Some(rest) = body.strip_prefix(SAND_TRUSTED_AUTOMATION_PROMPT_MARKER) {
-            hidden_prefix.push_str(SAND_TRUSTED_AUTOMATION_PROMPT_MARKER);
-            body = rest;
-        }
-    }
 
-    let reply_suffix = format!("\n\n{USER_MESSAGE_REPLY_REMINDER}");
-    let mut had_reply_reminder = body.ends_with(&reply_suffix);
-    if had_reply_reminder {
-        body = &body[..body.len() - reply_suffix.len()];
-    } else if body == USER_MESSAGE_REPLY_REMINDER {
-        had_reply_reminder = true;
-        body = "";
-    }
-
-    let mut rendered = body.to_string();
-    for addition in [automation, profile].into_iter().flatten() {
-        rendered = if rendered.is_empty() {
-            addition.to_string()
-        } else if context.is_silence_allowed {
-            format!("{addition}\n\n{rendered}")
-        } else {
-            format!("{rendered}\n\n{addition}")
-        };
-    }
-    if had_reply_reminder {
-        rendered = if rendered.is_empty() {
-            USER_MESSAGE_REPLY_REMINDER.to_string()
-        } else {
-            format!("{rendered}\n\n{USER_MESSAGE_REPLY_REMINDER}")
-        };
-    }
-
-    user.content = format!("{hidden_prefix}{rendered}");
-    true
-}
-
-pub fn append_mcp_runtime_sections_for_turn(
-    messages: &mut Vec<ProviderMessage>,
-    installed: &[Value],
-    discovery_unavailable: bool,
-    is_subagent_runner: bool,
-) {
-    append_mcp_system_prompt_sections(
-        messages,
-        installed,
-        discovery_unavailable,
-        !is_subagent_runner,
-    );
-}
-
-pub fn append_remote_runtime_sections_for_turn(
-    messages: &mut Vec<ProviderMessage>,
-    remote_box: &RemoteBoxPromptState,
-    computer: &ComputerPromptState,
-) {
-    append_remote_box_system_prompt(messages, remote_box);
-    append_computer_system_prompt(messages, computer);
-}
-
-pub fn selected_media_host_paths_for_turn(args: &Value) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for field in ["selectedImages", "selectedVideos"] {
-        for value in args
-            .get(field)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(path) = optional_non_empty(value, "path") else {
-                continue;
-            };
-            let path = PathBuf::from(path);
-            if !paths.iter().any(|known| known == &path) {
-                paths.push(path);
-            }
-        }
-    }
-    paths
-}
 
 pub fn collect_turn_action_for_projection(
     args: &Value,
@@ -478,33 +326,6 @@ fn read_subagent_video_bytes(path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub fn apply_staged_attachment_paths_for_turn(
-    args: &mut Value,
-    staged: &BTreeMap<PathBuf, String>,
-) -> usize {
-    let Some(object) = args.as_object_mut() else {
-        return 0;
-    };
-    if staged.is_empty() {
-        object.remove("boxPathByHostPath");
-        return 0;
-    }
-    object.insert(
-        "boxPathByHostPath".into(),
-        Value::Object(
-            staged
-                .iter()
-                .map(|(host_path, box_path)| {
-                    (
-                        host_path.to_string_lossy().into_owned(),
-                        Value::String(box_path.clone()),
-                    )
-                })
-                .collect(),
-        ),
-    );
-    staged.len()
-}
 
 fn is_confirmed_user_entry(entry: &Value) -> bool {
     entry.get("kind").and_then(Value::as_str) == Some("message")
@@ -580,90 +401,7 @@ pub fn prepend_unconfirmed_user_messages_with_watermark_and_collect_for_turn(
     prepended
 }
 
-pub fn prepend_unconfirmed_user_messages_with_watermark_for_turn(
-    args: &Value,
-    messages: &mut Vec<ProviderMessage>,
-    watermark: &WatermarkResult,
-) -> usize {
-    prepend_unconfirmed_user_messages_with_watermark_and_collect_for_turn(
-        args,
-        messages,
-        watermark,
-    )
-    .len()
-}
 
-pub fn prepend_unconfirmed_user_messages_for_turn(
-    args: &Value,
-    messages: &mut Vec<ProviderMessage>,
-    transcript_entries: &[Value],
-) -> usize {
-    let current_message_id = optional_non_empty(args, "messageId");
-    let recent_user_messages = args
-        .get("recentUserMessages")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|message| {
-            let id = message.get("id")?.as_str()?.trim();
-            if id.is_empty() {
-                return None;
-            }
-            Some(RecentTerminalUserMessage {
-                id: id.to_string(),
-                text: message
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                rich_text: message
-                    .get("richText")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    let last_user_message_id = transcript_entries
-        .iter()
-        .rev()
-        .filter(|entry| is_confirmed_user_entry(entry))
-        .find_map(|entry| {
-            entry
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-        });
-    let has_user_turn = transcript_entries.iter().any(is_confirmed_user_entry);
-    let prepended = collect_prepend_user_messages(
-        &recent_user_messages,
-        current_message_id,
-        &WatermarkResult {
-            last_user_message_id,
-            has_user_turn,
-        },
-    );
-    if prepended.is_empty() {
-        return 0;
-    }
-
-    let Some(current_user_index) = messages.iter().rposition(|message| message.role == "user") else {
-        return 0;
-    };
-    let count = prepended.len();
-    for (offset, message) in prepended.into_iter().enumerate() {
-        messages.insert(
-            current_user_index + offset,
-            ProviderMessage {
-                role: "user".into(),
-                content: message.text,
-            },
-        );
-    }
-    count
-}
 
 pub fn project_provider_messages_for_turn(
     args: &Value,
@@ -821,16 +559,6 @@ fn string_map(value: Option<&Value>) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
-pub fn unanswered_questions_user_message_for_turn(
-    args: &Value,
-) -> Option<MaterializedUserMessage> {
-    let text = unanswered_questions_note(args);
-    (!text.is_empty()).then(|| MaterializedUserMessage {
-        text,
-        message_id: String::new(),
-        rich_text: None,
-    })
-}
 
 fn unanswered_questions_note(args: &Value) -> String {
     let mut questions = string_array(args, "skippedQuestionPrompts").unwrap_or_default();

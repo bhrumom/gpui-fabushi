@@ -1327,13 +1327,6 @@ impl CommunityWorkspace {
         self.state.active_input.is_editorial_input()
     }
 
-    /// Commits text / CJK IME input into the focused Editorial Feed input (used in both Standalone and DockedSidebar modes).
-    pub fn handle_editorial_ime_commit(&mut self, raw_text: &str, cx: &mut Context<Self>) -> bool {
-        if !self.has_active_editorial_input() {
-            return false;
-        }
-        self.insert_text_to_active_input(raw_text, cx)
-    }
 
     /// Handles non-character keystrokes (`backspace`, `enter`, `tab`, `space`, `escape`) for the Editorial Feed.
     pub fn handle_editorial_key_down(
@@ -1651,16 +1644,6 @@ impl CommunityWorkspace {
         cx.notify();
     }
 
-    pub fn open_quick_post_composer(&mut self, cx: &mut Context<Self>) {
-        if self.state.route != CommunityRoute::Feed {
-            self.state.replace_route(CommunityRoute::Feed);
-        }
-        self.state.active_popover = None;
-        self.state.quick_post_expanded = true;
-        self.state.quick_post_validation_error = None;
-        self.state.focus_input(ActiveCommunityInput::QuickPostBody);
-        cx.notify();
-    }
 
     pub fn open_post_detail(&mut self, post_id: String, cx: &mut Context<Self>) {
         self.mirror_community_post_signal(
@@ -1753,10 +1736,6 @@ impl CommunityWorkspace {
         self.set_bsky_theme_variant(next, cx);
     }
 
-    pub fn set_bsky_font_scale(&mut self, scale: BlueskyFontScale, cx: &mut Context<Self>) {
-        self.state.bsky_font_scale = scale;
-        cx.notify();
-    }
 
     /// Selects a pinned Bluesky Home feed tab (Following, Discover, custom feed, or AI-Bot feed).
     pub fn select_bsky_pinned_feed(&mut self, feed_uri: String, cx: &mut Context<Self>) {
@@ -4592,99 +4571,6 @@ impl CommunityWorkspace {
         .detach();
     }
 
-    pub fn execute_mod_decision(
-        &mut self,
-        slug: String,
-        item_id: String,
-        target_kind: String,
-        target_id: String,
-        action: ModActionKind,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.can_moderate_community_slug(&slug) {
-            let lang = self.language_id.clone();
-            self.emit_action(
-                CommunityWorkspaceAction::ShowToast {
-                    text: tr_str(
-                        &lang,
-                        "你当前身份没有该社区的版主权限",
-                        "Active identity does not have moderator permissions for this community",
-                    )
-                    .to_string(),
-                    is_error: true,
-                },
-                cx,
-            );
-            return;
-        }
-        let target_kind_cb = target_kind.clone();
-        let target_id_cb = target_id.clone();
-        let item_id_cb = item_id.clone();
-        let req = ModActionRequest {
-            action,
-            target_kind,
-            target_id,
-            reason: Some("Reviewed in Moderation Queue".to_string()),
-            flair: None,
-            queue_item_id: Some(item_id),
-        };
-        let my_actor_gen = self.state.actor_switch_gen;
-        let submitter_actor_id = self.state.active_actor_id.clone();
-        let facade = self.facade.clone();
-        let handle = facade.runtime_handle().clone();
-        let reload_slug = slug.clone();
-        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-            let res = run_on_community_tokio(&handle, async move {
-                facade.execute_mod_action(&slug, &req).await
-            })
-            .await;
-            let _ = weak.update(app, |this, cx| {
-                if this.state.actor_switch_gen != my_actor_gen
-                    || this.state.active_actor_id != submitter_actor_id
-                {
-                    if res.as_ref().is_ok_and(Result::is_ok) {
-                        let on_mod_queue = matches!(this.state.route, CommunityRoute::ModQueue(_));
-                        this.reconcile_mod_action_caches_and_routes(
-                            &reload_slug,
-                            action,
-                            &target_kind_cb,
-                            &target_id_cb,
-                            None,
-                            Some(item_id_cb.as_str()),
-                            on_mod_queue,
-                            cx,
-                        );
-                    }
-                    return;
-                }
-                match res {
-                    Ok(Ok(_)) => {
-                        this.reconcile_mod_action_caches_and_routes(
-                            &reload_slug,
-                            action,
-                            &target_kind_cb,
-                            &target_id_cb,
-                            None,
-                            Some(item_id_cb.as_str()),
-                            true,
-                            cx,
-                        );
-                    }
-                    Ok(Err(e)) => {
-                        this.emit_action(
-                            CommunityWorkspaceAction::ShowToast {
-                                text: e.to_string(),
-                                is_error: true,
-                            },
-                            cx,
-                        );
-                    }
-                    Err(_) => {}
-                }
-            });
-        })
-        .detach();
-    }
 }
 
 impl CommunityWorkspace {
@@ -6087,27 +5973,8 @@ impl CommunityWorkspace {
         }
     }
 
-    /// Renders the WeChat-Moments-style feed tuned for the Messages right sidebar.
-    pub fn render_docked_editorial_feed(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        render_moments_surface(self, EditorialFeedDisplayMode::DockedSidebar, cx)
-    }
 
-    /// Renders the WeChat-Moments-style feed for an explicit display mode without requiring `&mut Window`.
-    pub fn render_editorial_for_mode(
-        &mut self,
-        mode: EditorialFeedDisplayMode,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        render_moments_surface(self, mode, cx)
-    }
 
-    pub fn editorial_unread_count(&self) -> u32 {
-        self.state.editorial.unread_count()
-    }
 
     pub(super) fn toggle_dock_feed_to_messages(&mut self, cx: &mut Context<Self>) {
         self.state.editorial.open_menu_post_id = None;

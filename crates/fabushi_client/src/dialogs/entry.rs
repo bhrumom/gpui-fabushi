@@ -11,9 +11,6 @@ use serde::{Deserialize, Serialize};
 /// Upstream: `dialogs_entry.cpp:L35` (`DialogsPosToTopShift`)
 static DIALOGS_POS_TO_TOP_SHIFT: AtomicU64 = AtomicU64::new(0);
 
-pub const K_ARCHIVE_FIX_ON_TOP_INDEX: u64 = 1;
-pub const K_TOP_PROMOTION_FIX_ON_TOP_INDEX: u64 = 2;
-pub const K_OPTION_DIALOGS_UNREAD_ON_TOP: &str = "dialogs-unread-on-top";
 
 /// Generate a 64-bit sort position from a unix date and tie-breaker shift.
 /// Upstream: `dialogs_entry.cpp:L37-42`
@@ -195,22 +192,6 @@ pub struct DateTextCache {
 }
 
 impl DateTextCache {
-    pub fn resolve_date_text(&mut self, date: i64, now: i64) -> (&str, i32) {
-        let today_serial = chrono::DateTime::from_timestamp(now, 0)
-            .map(|dt| {
-                chrono::Datelike::num_days_from_ce(
-                    &dt.with_timezone(&chrono::Local).date_naive(),
-                )
-            })
-            .unwrap_or_else(|| (now / 86400) as i32);
-        if self.message_time_id != date || self.today_serial != today_serial {
-            self.text = format_dialog_date(date, now);
-            self.width = (self.text.len() * 7) as i32; // Standard font metric approximation
-            self.message_time_id = date;
-            self.today_serial = today_serial;
-        }
-        (&self.text, self.width)
-    }
 }
 
 /// Format unix timestamp into dialog list short date string in the local timezone.

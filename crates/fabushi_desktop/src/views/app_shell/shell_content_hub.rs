@@ -985,58 +985,7 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Opens `PublishReviewModal` for a cached creation ID if present in `my_creations`.
-    pub fn open_publish_review_modal_for_id(
-        &mut self,
-        creation_id: &str,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
-            return false;
-        }
-        if !self.require_auth_or_prompt_login(
-            "登录后即可管理作品审核状态",
-            "Sign in to manage creation review",
-            cx,
-        ) {
-            return false;
-        }
-        let found = self
-            .content_hub
-            .read(cx)
-            .find_my_creation(creation_id)
-            .cloned();
-        if let Some(creation) = found {
-            self.open_publish_review_modal_for_creation(creation, cx);
-            true
-        } else {
-            false
-        }
-    }
 
-    /// Opens the Reviewer Queue tab inside `PublishReviewModal`.
-    pub fn open_reviewer_queue_modal(&mut self, cx: &mut Context<Self>) {
-        if self.overlays.login_modal_open || self.overlays.is_passcode_locked {
-            return;
-        }
-        if !self.require_auth_or_prompt_login(
-            "登录后即可进入审核队列",
-            "Sign in to open the Reviewer Queue",
-            cx,
-        ) {
-            return;
-        }
-        self.dismiss_transient_popovers_for_hub(cx);
-        self.content_hub.update(cx, |h, hcx| {
-            h.open_reviewer_queue(hcx);
-        });
-        if self.composer.read(cx).is_compose_isolated
-            && !self.is_compose_or_creation_modal_active(cx)
-        {
-            self.exit_compose_or_modal_isolation(true, cx);
-        }
-        cx.notify();
-    }
 
     /// Closes `PublishReviewModal` without altering `self.active_panel`.
     pub fn close_publish_review_modal(&mut self, cx: &mut Context<Self>) {
@@ -2896,10 +2845,6 @@ impl AppShell {
         }
     }
 
-    /// Renders the sidebar-adjacent Quick Creations Drawer sibling pane.
-    pub fn render_quick_creations_drawer_pane(&self, cx: &mut Context<Self>) -> AnyElement {
-        render_quick_creations_drawer(self.content_hub.clone(), cx)
-    }
 
     /// Renders the centered `PublishReviewModal` sheet overlay without forcing `Chats` on backdrop close.
     pub fn render_publish_review_modal_overlay(&self, cx: &mut Context<Self>) -> AnyElement {

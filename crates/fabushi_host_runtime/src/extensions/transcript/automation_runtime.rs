@@ -33,99 +33,6 @@ pub enum AutomationCommandError {
     Internal(String),
 }
 
-pub fn dispatch_automation_command(
-    runtime: &AutomationRuntime,
-    method: &str,
-    args: &Value,
-) -> Option<Result<Value, AutomationCommandError>> {
-    if !matches!(
-        method,
-        "getAgentAutomations"
-            | "createAgentAutomation"
-            | "updateAgentAutomation"
-            | "setAgentAutomationEnabled"
-            | "deleteAgentAutomation"
-    ) {
-        return None;
-    }
-
-    let agent_id = match required_automation_string(args, &["id", "agentId"], "id") {
-        Ok(value) => value,
-        Err(error) => return Some(Err(error)),
-    };
-    let result = match method {
-        "getAgentAutomations" => runtime
-            .get_agent_automations(agent_id)
-            .map(automation_records_value)
-            .map_err(AutomationCommandError::Internal),
-        "createAgentAutomation" => {
-            let spec = match automation_spec(args.get("spec").unwrap_or(args)) {
-                Ok(value) => value,
-                Err(error) => return Some(Err(error)),
-            };
-            runtime
-                .create_agent_automation(agent_id, &spec)
-                .map(|(records, _events)| automation_records_value(records))
-                .map_err(AutomationCommandError::Internal)
-        }
-        "updateAgentAutomation" => {
-            let automation_id = match required_automation_string(
-                args,
-                &["automationId"],
-                "automationId",
-            ) {
-                Ok(value) => value,
-                Err(error) => return Some(Err(error)),
-            };
-            let spec = match automation_spec(args.get("spec").unwrap_or(args)) {
-                Ok(value) => value,
-                Err(error) => return Some(Err(error)),
-            };
-            runtime
-                .update_agent_automation(agent_id, automation_id, &spec)
-                .map(|(records, _events)| automation_records_value(records))
-                .map_err(AutomationCommandError::Internal)
-        }
-        "setAgentAutomationEnabled" => {
-            let automation_id = match required_automation_string(
-                args,
-                &["automationId"],
-                "automationId",
-            ) {
-                Ok(value) => value,
-                Err(error) => return Some(Err(error)),
-            };
-            let is_enabled = match args.get("isEnabled").and_then(Value::as_bool) {
-                Some(value) => value,
-                None => {
-                    return Some(Err(AutomationCommandError::BadRequest(
-                        "setAgentAutomationEnabled requires boolean isEnabled".into(),
-                    )));
-                }
-            };
-            runtime
-                .set_agent_automation_enabled(agent_id, automation_id, is_enabled)
-                .map(|(records, _events)| automation_records_value(records))
-                .map_err(AutomationCommandError::Internal)
-        }
-        "deleteAgentAutomation" => {
-            let automation_id = match required_automation_string(
-                args,
-                &["automationId"],
-                "automationId",
-            ) {
-                Ok(value) => value,
-                Err(error) => return Some(Err(error)),
-            };
-            runtime
-                .delete_agent_automation(agent_id, automation_id)
-                .map(|(records, _events)| automation_records_value(records))
-                .map_err(AutomationCommandError::Internal)
-        }
-        _ => unreachable!(),
-    };
-    Some(result)
-}
 
 fn required_automation_string<'a>(
     value: &'a Value,
@@ -574,9 +481,6 @@ impl AutomationRuntime {
         self.wakes_suspended.store(true, Ordering::Release);
     }
 
-    pub fn resume_wakes(&self) {
-        self.wakes_suspended.store(false, Ordering::Release);
-    }
 
     pub fn wakes_suspended(&self) -> bool {
         self.wakes_suspended.load(Ordering::Acquire)
@@ -624,17 +528,6 @@ impl AutomationRuntime {
         SandAgentSessionStore::new(Arc::clone(&self.sessions)).list_all_automation_definitions()
     }
 
-    pub fn seed_known_automations(&self, agent_id: &str) -> Result<(), String> {
-        self.with_agent_mutation_lock(agent_id, || {
-            let definitions = self.automation_store(agent_id)?.list_definitions();
-            self.last_known
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(agent_id.to_string())
-                .or_insert_with(|| snapshot_automations(&definitions));
-            Ok(())
-        })
-    }
 
     /// Frozen Grok watches the active session's automation directory. The
     /// manager retains the returned store for exactly the active-session
@@ -742,53 +635,6 @@ impl AutomationRuntime {
         )
     }
 
-    pub fn run_agent_automation_now_with<Execute>(
-        &self,
-        agent_id: &str,
-        automation_id: &str,
-        execute: Execute,
-    ) -> Result<Option<FireAutomationOutcome>, String>
-    where
-        Execute: FnOnce(&str) -> Result<AutomationExecutionResult, String>,
-    {
-        let Some((store, automation, before)) = self.with_agent_mutation_lock(agent_id, || {
-            let store = self.automation_store(agent_id)?;
-            let Some(automation) = store.get(automation_id) else {
-                return Ok(None);
-            };
-            let before = store.list_definitions();
-            let _ = self.record_changes(agent_id, &before, &before, AutomationLifecycleSource::Agent);
-            Ok(Some((store, automation, before)))
-        })? else {
-            return Ok(None);
-        };
-
-        let mut args = FireAutomationArgs::manual(agent_id, automation, now_ms());
-        args.is_group = Some(false);
-        let runtime = self.clone();
-        let admitted_store = AdmittedAutomationRunStore {
-            session: SandAgentSessionStore::new(Arc::clone(&self.sessions)),
-            agent_id,
-            store: &store,
-        };
-        let outcome = self.run_path.fire_automation_with_on_duplicate(
-            &admitted_store,
-            args,
-            move |args| runtime.report_fire_dropped(args, "duplicate_in_flight"),
-            execute,
-        )?;
-        self.with_agent_mutation_lock(agent_id, || {
-            let after = store.list_definitions();
-            let _ = self.record_changes(
-                agent_id,
-                &before,
-                &after,
-                AutomationLifecycleSource::Agent,
-            );
-            Ok(())
-        })?;
-        Ok(outcome)
-    }
 
     pub fn run_background_automation_with<Execute>(
         &self,
@@ -887,86 +733,7 @@ impl AutomationRuntime {
         Ok(outcome)
     }
 
-    pub fn enqueue_event_automation_fire_with(
-        &self,
-        agent_id: &str,
-        automation_id: &str,
-        event: Value,
-        run_uuid: Option<String>,
-        execute: Arc<
-            dyn Fn(&str, &str, &str, &str) -> Result<AutomationExecutionResult, String>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    ) -> Result<Option<FireAutomationOutcome>, String> {
-        if self.wakes_suspended() {
-            return Ok(None);
-        }
-        let store = self.automation_store(agent_id)?;
-        let Some(automation) = store.get(automation_id) else {
-            return Ok(None);
-        };
-        let runtime = self.clone();
-        let executor: EventBatchExecutor = Arc::new(move |batch: EventFireBatch| {
-            let execute = Arc::clone(&execute);
-            let agent_id = batch.agent_id.clone();
-            let automation_id = batch.automation.id.clone();
-            let automation_name = batch.automation.name.clone();
-            runtime.run_background_automation_with(
-                &batch.agent_id,
-                &batch.automation.id,
-                AutomationRunTrigger::Event,
-                batch.events,
-                batch.run_uuid,
-                batch.coalesced_run_uuids,
-                now_ms(),
-                None,
-                move |prompt| {
-                    execute(
-                        &agent_id,
-                        &automation_id,
-                        &automation_name,
-                        prompt,
-                    )
-                },
-            )
-        });
-        let receiver = self.event_fires.enqueue_event_automation_fire(
-            agent_id,
-            automation,
-            event,
-            run_uuid,
-            executor,
-        );
-        receiver
-            .recv()
-            .map_err(|_| "automation event batch settled without a result".to_string())
-    }
 
-    pub fn run_server_scheduled_automation_with<Execute>(
-        &self,
-        agent_id: &str,
-        automation_id: &str,
-        run_uuid: String,
-        scheduled_for_ms: Option<f64>,
-        execute: Execute,
-    ) -> Result<Option<FireAutomationOutcome>, String>
-    where
-        Execute: FnOnce(&str) -> Result<AutomationExecutionResult, String>,
-    {
-        self.run_background_automation_with(
-            agent_id,
-            automation_id,
-            AutomationRunTrigger::Schedule,
-            Vec::new(),
-            Some(run_uuid),
-            Vec::new(),
-            now_ms(),
-            scheduled_for_ms,
-            execute,
-        )
-    }
 
     pub fn handle_spend_guard_answer(
         &self,
@@ -1024,15 +791,6 @@ impl AutomationRuntime {
         })
     }
 
-    pub fn record_external_changes(
-        &self,
-        agent_id: &str,
-        before: &[AutomationRecord],
-        after: &[AutomationRecord],
-        source: AutomationLifecycleSource,
-    ) -> Vec<AutomationLifecycleEvent> {
-        self.record_changes(agent_id, before, after, source)
-    }
 
     fn mutate_agent<T, Mutation>(
         &self,
@@ -1140,14 +898,6 @@ impl AutomationRuntime {
             fires_overnight: summary.map(|value| value.fires_overnight),
             source,
         }
-    }
-
-    fn sync_baseline(&self, agent_id: &str, definitions: &[AutomationRecord]) {
-        self.last_known
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(agent_id.to_string())
-            .or_insert_with(|| snapshot_automations(definitions));
     }
 
     fn automation_store(&self, agent_id: &str) -> Result<FileAutomationStore, String> {

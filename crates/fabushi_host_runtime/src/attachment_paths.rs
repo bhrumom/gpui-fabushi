@@ -10,7 +10,6 @@ use crate::sha256::sha256_hex;
 pub const ATTACHMENTS_DIRNAME: &str = "attachments";
 pub const ASSETS_DIRNAME: &str = "assets";
 pub const OUTBOUND_ATTACHMENTS_DIRNAME: &str = "outbound";
-pub const SANDBOX_SUBAGENT_ATTACHMENTS_MOUNT: &str = "/openclaw/attachments";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentMediaKind {
@@ -113,18 +112,6 @@ pub fn resolve_subagent_session_attachment_root_dir(
         .join(session_ref)
 }
 
-pub fn subagent_attachment_root_for_run(
-    state_dir: &Path,
-    agent_id: Option<&str>,
-    child_session_key: Option<&str>,
-) -> Option<PathBuf> {
-    match (agent_id, child_session_key) {
-        (Some(agent_id), Some(child_session_key)) => Some(
-            resolve_subagent_session_attachment_root_dir(state_dir, agent_id, child_session_key),
-        ),
-        _ => None,
-    }
-}
 
 pub fn compute_base64_decoded_size(base64: &str) -> usize {
     let trimmed = base64.trim();
@@ -181,31 +168,6 @@ pub enum OutboundAttachmentError {
     Io(String),
 }
 
-pub fn resolve_outbound_attachment_from_buffer(
-    agent_dir: impl AsRef<Path>,
-    filename: Option<&str>,
-    buffer: &[u8],
-    max_bytes: usize,
-    content_type: Option<&str>,
-) -> Result<OutboundAttachmentResult, OutboundAttachmentError> {
-    if buffer.len() > max_bytes {
-        return Err(OutboundAttachmentError::ExceedsMaxBytes {
-            size: buffer.len(),
-            max_bytes,
-        });
-    }
-    let outbound_dir = get_agent_outbound_attachments_dir(agent_dir);
-    fs::create_dir_all(&outbound_dir)
-        .map_err(|err| OutboundAttachmentError::Io(err.to_string()))?;
-    let safe_leaf = safe_media_leaf(filename.unwrap_or("outbound.bin"));
-    let target = outbound_dir.join(format!("{}-{}", Uuid::new_v4().simple(), safe_leaf));
-    fs::write(&target, buffer)
-        .map_err(|err| OutboundAttachmentError::Io(err.to_string()))?;
-    Ok(OutboundAttachmentResult {
-        path: target,
-        content_type: content_type.map(str::to_string),
-    })
-}
 
 pub fn safe_media_leaf(source_name: &str) -> String {
     let normalized = source_name.replace('\\', "/");
@@ -233,26 +195,6 @@ pub fn safe_media_leaf(source_name: &str) -> String {
     safe
 }
 
-pub fn persist_agent_media_bytes(
-    agent_dir: impl AsRef<Path>,
-    source_name: &str,
-    bytes: &[u8],
-    kind: AgentMediaKind,
-) -> io::Result<PathBuf> {
-    let root = match kind {
-        AgentMediaKind::Image => get_agent_assets_dir(agent_dir),
-        AgentMediaKind::Attachment => get_agent_attachments_dir(agent_dir),
-    };
-    fs::create_dir_all(&root)?;
-    let target = root.join(format!("{}-{}", Uuid::new_v4().simple(), safe_media_leaf(source_name)));
-    let temporary = root.join(format!(".{}.tmp", Uuid::new_v4().simple()));
-    fs::write(&temporary, bytes)?;
-    if let Err(error) = fs::rename(&temporary, &target) {
-        crate::extensions::attachments::media_file_context::unlink_if_exists(Some(&temporary));
-        return Err(error);
-    }
-    Ok(target)
-}
 
 pub fn file_url_for_path(path: impl AsRef<Path>) -> Option<String> {
     Url::from_file_path(path.as_ref()).ok().map(String::from)

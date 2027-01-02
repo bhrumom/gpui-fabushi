@@ -67,17 +67,6 @@ impl WidgetResponses {
         }
     }
 
-    pub fn bind_auto_review(&self, auto_review: Arc<AutoReviewService>) -> Result<(), String> {
-        let mut slot = self
-            .auto_review
-            .lock()
-            .map_err(|_| "widget response auto-review mutex poisoned".to_string())?;
-        if slot.is_some() {
-            return Err("widget response auto-review owner already configured".into());
-        }
-        *slot = Some(auto_review);
-        Ok(())
-    }
 
     pub fn bind_channel_config_changed(
         &self,
@@ -169,43 +158,6 @@ impl WidgetResponses {
         Ok(updated)
     }
 
-    pub fn collect_unanswered_question_prompts(
-        &self,
-        agent_id: &str,
-    ) -> Result<UnansweredQuestionPrompts, String> {
-        let entries = self.workers.read_agent_transcript_entries(agent_id)?;
-        let mut prompts = UnansweredQuestionPrompts::default();
-        for entry in entries {
-            if entry.get("kind").and_then(Value::as_str) != Some("send-message")
-                || entry
-                    .get("respondedValue")
-                    .is_some_and(|value| !value.is_null())
-                || entry.get("widgetSkipped").and_then(Value::as_bool) == Some(true)
-            {
-                continue;
-            }
-            let Some(message) = entry.get("message") else {
-                continue;
-            };
-            let Some(summary) = skippable_prompt_summary(message) else {
-                continue;
-            };
-            if entry.get("widgetDismissed").and_then(Value::as_bool) == Some(true) {
-                prompts.dismissed_question_prompts.push(summary);
-            } else {
-                prompts.skipped_question_prompts.push(summary);
-            }
-            let Some(entry_id) = entry.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let mut next = entry.clone();
-            if let Some(object) = next.as_object_mut() {
-                object.insert("widgetSkipped".into(), Value::Bool(true));
-            }
-            let _ = self.update_entry(agent_id, entry_id, next)?;
-        }
-        Ok(prompts)
-    }
 
     pub fn respond_to_widget_with<Send>(
         &self,

@@ -164,28 +164,6 @@ impl AccessTokenRegistry {
         Ok(())
     }
 
-    pub fn rotate_random(
-        &mut self,
-        grant_id: &str,
-        old_token: impl AsRef<[u8]>,
-    ) -> Result<IssuedAccessToken, AccessError> {
-        validate_token(old_token.as_ref())?;
-        let old_hash = token_hash(old_token.as_ref());
-        let entry = self
-            .grants
-            .iter_mut()
-            .find(|entry| entry.grant.id == grant_id)
-            .ok_or_else(|| AccessError::GrantNotFound(grant_id.to_string()))?;
-        if !constant_time_eq(&entry.token_sha256, &old_hash) {
-            return Err(AccessError::Unauthorized);
-        }
-        let token = random_token()?;
-        entry.token_sha256 = token_hash(token.as_bytes());
-        Ok(IssuedAccessToken {
-            token,
-            grant: entry.grant.clone(),
-        })
-    }
 
     pub fn grant(&self, grant_id: &str) -> Option<&AccessGrant> {
         self.grants
@@ -194,16 +172,6 @@ impl AccessTokenRegistry {
             .map(|entry| &entry.grant)
     }
 
-    pub fn active_grants_for_actor<'a>(
-        &'a self,
-        actor_id: &'a ActorId,
-        now_ms: i64,
-    ) -> impl Iterator<Item = &'a AccessGrant> + 'a {
-        self.grants
-            .iter()
-            .map(|entry| &entry.grant)
-            .filter(move |grant| &grant.actor_id == actor_id && grant.active_at(now_ms))
-    }
 }
 
 #[derive(Debug, Clone)]

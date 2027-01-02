@@ -2149,9 +2149,6 @@ impl CommunityStore {
         self.with_transaction(|tx| update_post_tx(tx, post_id, editor_actor_id, patch, now_ms))
     }
 
-    pub fn list_post_edits(&self, post_id: &str) -> Result<Vec<PostEditRevisionDto>> {
-        self.with_conn(|conn| list_post_edits_conn(conn, post_id))
-    }
 
     pub fn delete_post(&self, post_id: &str, actor_id: &str, now_ms: i64) -> Result<bool> {
         self.with_transaction(|tx| delete_post_tx(tx, post_id, actor_id, now_ms))

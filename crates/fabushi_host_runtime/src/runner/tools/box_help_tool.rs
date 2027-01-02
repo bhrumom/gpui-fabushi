@@ -50,9 +50,6 @@ pub fn normalize_box_help_domain(raw: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
-pub fn connector_card_emission_to_message(connector: &str, server_id: &str, variant: &str) -> Value {
-    json!({"type":"connector","connector":connector,"serverId":server_id,"variant":variant})
-}
 
 pub fn box_help_tool_definition() -> RoutedToolDefinition {
     RoutedToolDefinition {

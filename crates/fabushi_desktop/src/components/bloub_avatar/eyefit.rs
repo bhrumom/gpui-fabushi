@@ -51,19 +51,6 @@ pub fn emit_eye_capsule_gpui(
     builder.close();
 }
 
-/// Builds a filled GPUI `Path<Pixels>` for an affine-transformed eye capsule.
-pub fn eye_capsule_gpui_path(
-    eye: &ComposedEyeTransform,
-    center: Point<Pixels>,
-    px_per_vb: f32,
-) -> Option<Path<Pixels>> {
-    if eye.culled || eye.alpha <= 0.001 || !px_per_vb.is_finite() || px_per_vb <= 0.0 {
-        return None;
-    }
-    let mut builder = PathBuilder::fill();
-    emit_eye_capsule_gpui(&mut builder, eye, center, px_per_vb);
-    builder.build().ok()
-}
 
 /// Local eye capsule SVG path `Ie(W, H)` where `W` and `H` are in viewBox units (`eye.w`, `eye.h`).
 pub fn eye_capsule_svg_path(w: f64, h: f64) -> String {

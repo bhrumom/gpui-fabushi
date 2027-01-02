@@ -211,36 +211,6 @@ impl TelegramClient {
         }
     }
 
-    pub fn send_text_message<'a>(
-        &'a self,
-        chat_id: i64,
-        text: impl Into<String>,
-        reply_to: Option<i64>,
-    ) -> impl std::future::Future<
-        Output = std::result::Result<RichSendMessageResponse, HttpClientError>,
-    > + Send
-    + 'a {
-        let text_str = text.into();
-        let req = RichSendMessageRequest {
-            chat_id,
-            text: Some(text_str.clone()),
-            content: Some(MessageContent::plain_text(text_str)),
-            entities: Vec::new(),
-            reply_to,
-            quote_text: None,
-            topic_id: None,
-            client_nonce: Some(self.next_client_nonce()),
-            forward_from_chat_id: None,
-            forward_from_msg_id: None,
-            silent: false,
-            scheduled_at_ms: None,
-            inline_keyboard: None,
-            send_as_peer_id: None,
-            skip_server_bot_reply: false,
-            ..Default::default()
-        };
-        self.send_message_durable(req)
-    }
 
     pub fn subscribe_chat(&self, chat_id: i64) -> bool {
         self.send_ws_frame(WsClientFrame::SubscribeChat { chat_id })
@@ -340,6 +310,54 @@ impl TelegramClient {
         self.ensure_pinned_session(expected_epoch, token)?;
         self.get_chat_messages_in_topic_inner(token, expected_epoch, chat_id, limit, topic_id)
             .await
+    }
+
+    pub async fn get_chat_messages_in_topic_with_rich_for_session(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        chat_id: u64,
+        limit: Option<usize>,
+        topic_id: Option<i64>,
+    ) -> std::result::Result<
+        (
+            Vec<HistoricalMessage>,
+            Option<Vec<crate::net::hermes_client::HermesRichMessageDto>>,
+        ),
+        HttpClientError,
+    > {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        let (mut msgs, rich) = self
+            .http_client
+            .get_chat_messages_in_topic_with_rich(token, chat_id, limit, topic_id)
+            .await?;
+        if self.ensure_pinned_session(expected_epoch, token).is_err() {
+            return Ok((msgs, rich));
+        }
+        let cid = ChatId(chat_id as i64);
+        for hm in &mut msgs {
+            let mid = MessageId(hm.message_id as i64);
+            if hm.has_authoritative_reactions() {
+                let counts: Vec<ReactionCount> = hm
+                    .reactions
+                    .iter()
+                    .map(|r| ReactionCount::new(r.emoji.clone(), r.count, r.chosen))
+                    .collect();
+                self.local_store.update_reactions(cid, mid, counts);
+            } else if let Some(cached) = self.local_store.get_reactions(cid, mid) {
+                hm.reactions = cached
+                    .into_iter()
+                    .map(|r| HistoricalReaction {
+                        emoji: r.emoji,
+                        count: r.count,
+                        chosen: r.is_chosen_by_me,
+                        user_ids: Vec::new(),
+                    })
+                    .collect();
+                hm.reactions_authoritative = true;
+            }
+        }
+        Ok((msgs, rich))
     }
 
     async fn get_chat_messages_in_topic_inner(

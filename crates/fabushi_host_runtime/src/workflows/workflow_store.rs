@@ -588,17 +588,6 @@ impl FileWorkflowStore {
         Ok(self.get(id))
     }
 
-    pub fn set_trigger_enabled(
-        &self,
-        id: &str,
-        enabled: bool,
-    ) -> Result<Option<WorkflowRecord>, String> {
-        Ok(self
-            .automations
-            .set_enabled(id, enabled)
-            .map_err(|error| error.to_string())?
-            .map(|automation| self.automation_to_workflow(automation)))
-    }
 
     pub fn remove(&self, id: &str) -> Result<bool, String> {
         if let Some(workflow) = self.get(id) {

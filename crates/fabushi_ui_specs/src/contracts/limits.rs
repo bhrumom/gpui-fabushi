@@ -239,8 +239,6 @@ pub const INPUT_LIMITS: InputLimits = InputLimits {
     sessions_per_member: 10,
 };
 
-pub const DEFAULT_TEAM_MEMBER_LIMIT: usize = 3;
-pub const AGENT_INSTRUCTIONS_READ_LIMIT: usize = 256_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttachmentLimits {
@@ -287,10 +285,6 @@ pub fn is_identifier(s: &str) -> bool {
     !s.is_empty() && is_bounded_string(s, INPUT_LIMITS.identifier)
 }
 
-#[inline]
-pub fn integer_in_range(value: i64, minimum: i64, maximum: i64) -> bool {
-    value >= minimum && value <= maximum
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -307,17 +301,8 @@ impl RequestId {
         }
     }
 
-    pub fn display_key(&self) -> String {
-        match self {
-            Self::String(s) => s.clone(),
-            Self::Number(n) => n.to_string(),
-        }
-    }
 }
 
-pub fn is_uuid_v4(value: &str) -> bool {
-    is_canonical_uuid_v4(value)
-}
 
 pub fn is_calendar_date(value: &str) -> bool {
     is_valid_calendar_date(value)
@@ -327,31 +312,7 @@ pub fn is_iso_timestamp(value: &str) -> bool {
     is_valid_iso_timestamp(value)
 }
 
-/// Clips by UTF-16 code units matching JS `text.length <= max ? text : text.slice(0, max - 1) + '…'`.
-pub fn clip_utf16(text: &str, max: usize) -> String {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    if units.len() <= max {
-        return text.to_string();
-    }
-    if max == 0 {
-        return "…".to_string();
-    }
-    let prefix = String::from_utf16_lossy(&units[..max.saturating_sub(1)]);
-    format!("{prefix}…")
-}
 
-/// Clips by Unicode scalar values matching JS `Array.from(text)` truncation.
-pub fn clip_chars(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
-        return text.to_string();
-    }
-    if max == 0 {
-        return "…".to_string();
-    }
-    let prefix: String = chars[..max.saturating_sub(1)].iter().collect();
-    format!("{}…", prefix.trim_end())
-}
 
 /// Serde helper for TypeScript tri-state fields `field?: T | null`:
 /// - Omitted (`undefined`) <-> `None` (pair with `#[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]`)
@@ -393,12 +354,3 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-/// Serde helper that rejects a specific forbidden key if present in a map (even when `null`),
-/// while keeping the surrounding struct permissive of benign unknown keys.
-pub fn forbid_field<'de, D>(deserializer: D) -> Result<(), D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
-    Err(serde::de::Error::custom("forbidden field present"))
-}

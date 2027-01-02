@@ -58,11 +58,6 @@ impl DialogsPinnedList {
             .unwrap_or(0)
     }
 
-    /// Add pinned dialog to the last place if not already pinned.
-    /// Upstream: `dialogs_pinned_list.cpp:L42-52`
-    pub fn add_pinned(&mut self, key: DialogKey) -> usize {
-        self.add_pinned_get_position(key)
-    }
 
     fn add_pinned_get_position(&mut self, key: DialogKey) -> usize {
         if let Some(pos) = self.data.iter().position(|k| k == &key) {

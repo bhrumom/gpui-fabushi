@@ -74,56 +74,6 @@ pub fn create_production_turn_agent_input_projection<'a>(
     })
 }
 
-pub fn create_production_turn_input_projection(
-    args: &Value,
-    stream_id: &str,
-    messages: &[ProviderMessage],
-) -> Result<ProductionTurnInputProjection, String> {
-    let request_id = stream_id.trim();
-    if request_id.is_empty() {
-        return Err("production turn input projection requires streamId".into());
-    }
-
-    let latest_user_text = messages
-        .iter()
-        .rev()
-        .find(|message| message.role == "user" && !message.content.trim().is_empty())
-        .map(|message| message.content.clone());
-    let recent_user_messages = recent_user_messages(args);
-    let message_id = optional_non_empty(args, "messageId").map(ToOwned::to_owned);
-    let current_message_text = message_id.as_deref().and_then(|message_id| {
-        recent_user_messages
-            .iter()
-            .find(|message| message.id == message_id)
-            .map(|message| message.text.clone())
-    });
-
-    let prompt_action = collect_turn_action_for_projection(args, messages)?;
-
-    Ok(ProductionTurnInputProjection {
-        options: TurnRunOptions {
-            inference_request_id: Some(request_id.to_string()),
-            message_id,
-            recent_message_text: optional_non_empty(args, "recentMessageText")
-                .map(ToOwned::to_owned)
-                .or(current_message_text)
-                .or(latest_user_text),
-            recent_message_rich_text: prompt_action.rich_text.clone(),
-            recent_user_messages,
-            turn_started_at_ms: None,
-            is_fork: args.get("isFork").and_then(Value::as_bool).unwrap_or(false),
-            attachment_count: array_len(args, "attachmentPaths"),
-            image_count: array_len(args, "selectedImages"),
-            video_count: array_len(args, "selectedVideos"),
-            has_reply_context: args
-                .get("replyContext")
-                .is_some_and(|value| !value.is_null()),
-        },
-        ack_token: None,
-        prompt_action,
-        typed_replay: None,
-    })
-}
 
 fn recent_user_messages(value: &Value) -> Vec<RecentUserMessage> {
     value

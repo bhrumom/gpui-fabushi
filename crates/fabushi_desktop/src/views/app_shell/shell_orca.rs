@@ -30,8 +30,6 @@ impl AppShell {
         self.open_global_search_palette(None, cx);
     }
 
-    /// Closes any legacy jump palette (no-op in unified Fabushi shell).
-    pub fn close_scoped_jump_palette(&mut self, _cx: &mut Context<Self>) {}
 
     /// Routes legacy chat/terminal flip shortcut to the unified Fabushi Chats workspace.
     pub fn flip_chat_terminal_session(&mut self, cx: &mut Context<Self>) {

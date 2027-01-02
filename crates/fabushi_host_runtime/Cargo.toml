@@ -21,7 +21,6 @@ libc = "0.2"
 notify = "8.2.0"
 prost = "0.13"
 prost-types = "0.13"
-pbjson = "0.7"
 pbjson-types = "0.7"
 fs2 = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -35,14 +34,9 @@ subtle = "2"
 tar = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "sync", "macros"] }
-tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 percent-encoding = "2.3"
 unicode-normalization = "0.1"
 encoding_rs = "0.8"
 qrcode = { version = "0.14.1", default-features = false }
-
-[dev-dependencies]
-rcgen = "0.13"
-pretty_assertions = "1"

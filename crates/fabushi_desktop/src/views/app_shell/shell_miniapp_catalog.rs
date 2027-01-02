@@ -2044,15 +2044,6 @@ impl AppShell {
             .map(|app| app.title.clone())
     }
 
-    /// Applies proactive WebMCP capability & live state updates from `BotAttachWebView`
-    /// into local `ShellMiniAppState` caches and the shared `LocalDesktopMiniAppBridge` snapshot.
-    pub fn apply_miniapp_capabilities_sync(
-        &mut self,
-        payload: &MiniAppCapabilitiesSyncPayload,
-        cx: &gpui::App,
-    ) {
-        let _ = self.apply_miniapp_capabilities_sync_throttled(payload, cx);
-    }
 
     /// Counts how many live Mini App tabs (active side panel, parked per-chat side panels, and
     /// floating windows) currently correspond to `key = miniapp_cache_key(bot_username, short_name)`.

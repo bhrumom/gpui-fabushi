@@ -1053,15 +1053,6 @@ impl CefEngineSurface {
         }
     }
 
-    /// Updates the detected display refresh rate (e.g. 60 or 120 Hz) and pushes the matched
-    /// `HostMsg::SetFrameRate` when this surface is active.
-    pub fn set_display_refresh_fps(&mut self, fps: u32) {
-        let clamped = fps.clamp(30, 240);
-        if self.display_refresh_fps != clamped {
-            self.display_refresh_fps = clamped;
-            self.sync_host_frame_rate();
-        }
-    }
 
     pub fn display_refresh_fps(&self) -> u32 {
         self.display_refresh_fps
@@ -1563,9 +1554,6 @@ impl CefEngineSurface {
         self.frame_pixel_size
     }
 
-    pub fn frame_generation(&self) -> u64 {
-        self.rendered_generation
-    }
 
     pub fn viewport_bounds(&self) -> Option<Bounds<Pixels>> {
         *self.viewport_bounds.lock()

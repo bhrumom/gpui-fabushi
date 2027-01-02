@@ -165,17 +165,8 @@ impl BrowserEngineKind {
         }
     }
 
-    pub fn is_cef_engine(self) -> bool {
-        matches!(self, Self::CefEngine)
-    }
 
-    pub fn is_native_wkwebview(self) -> bool {
-        matches!(self, Self::WkWebView)
-    }
 
-    pub fn supports_cdp_surface(self) -> bool {
-        matches!(self, Self::CefEngine | Self::RustCdp)
-    }
 }
 
 /// Inspectable viewport telemetry summary shared across browser surface implementations.

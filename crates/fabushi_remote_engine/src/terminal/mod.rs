@@ -310,9 +310,6 @@ impl PtyMuxServer {
         }
     }
 
-    pub fn subscribe_osc52(&self) -> broadcast::Receiver<(String, ClipboardPayloadDto)> {
-        self.osc52_tx.subscribe()
-    }
 
     pub fn list_sessions(&self) -> Vec<TerminalSessionDto> {
         let guard = self.registry.read();
@@ -735,17 +732,7 @@ impl PtyMuxServer {
         Ok((bytes, next_seq, alive))
     }
 
-    pub fn latest_osc52(&self, name_or_id: &str) -> Option<ClipboardPayloadDto> {
-        self.find_handle(name_or_id)
-            .and_then(|h| h.read().last_osc52.clone())
-    }
 
-    pub fn subscribe_output(&self, name_or_id: &str) -> EngineResult<broadcast::Receiver<Vec<u8>>> {
-        let handle = self
-            .find_handle(name_or_id)
-            .ok_or_else(|| RemoteEngineError::NotFound(format!("session '{name_or_id}' not found")))?;
-        Ok(handle.read().output_tx.subscribe())
-    }
 
     #[cfg(unix)]
     pub fn session_pid(&self, name_or_id: &str) -> Option<libc::pid_t> {
@@ -893,12 +880,6 @@ impl PtyMuxServer {
         })
     }
 
-    pub fn attached_client_ids(&self, name_or_id: &str) -> EngineResult<HashSet<String>> {
-        let handle = self
-            .find_handle(name_or_id)
-            .ok_or_else(|| RemoteEngineError::NotFound(format!("session '{name_or_id}' not found")))?;
-        Ok(handle.read().attached.keys().cloned().collect())
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

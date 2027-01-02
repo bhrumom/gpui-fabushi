@@ -22,16 +22,7 @@ pub const CUSTOM_BACKDROP_PAGE_LIMIT: usize = 8 * 1024 * 1024;
 pub const CUSTOM_BACKDROP_CAPACITY: usize = 12;
 pub const CUSTOM_BACKDROP_SCRIM_ALPHA: f64 = 0.35;
 pub const CUSTOM_BACKDROP_NAME_LIMIT: usize = 80;
-pub const CHAT_VISUAL_FRAME_SANDBOX: &str = "allow-scripts allow-forms";
 
-pub const CHAT_BACKDROP_SCENES: [ChatBackdropScene; 6] = [
-    ChatBackdropScene::Pond,
-    ChatBackdropScene::Jellyfish,
-    ChatBackdropScene::Sunset,
-    ChatBackdropScene::Snowfall,
-    ChatBackdropScene::Fireflies,
-    ChatBackdropScene::Coast,
-];
 
 fn paint_backdrop_raster_paths(
     bounds: Bounds<Pixels>,
@@ -143,13 +134,6 @@ pub fn render_chat_backdrop_at(
         )
 }
 
-pub fn render_chat_backdrop(
-    scene: ChatBackdropScene,
-    scheme: OpenBotColorScheme,
-    reduced_motion: bool,
-) -> gpui::Div {
-    render_chat_backdrop_at(scene, scheme, None, reduced_motion)
-}
 
 pub const CUSTOM_BACKDROP_IMAGE_TYPES: [&str; 5] = [
     "image/png",
@@ -397,28 +381,6 @@ pub fn parse_chat_backdrop_bubbles(html: &str) -> Option<ChatBackdropBubbles> {
     }
 }
 
-pub fn with_chat_backdrop_bubbles(html: &str, bubbles: &ChatBackdropBubbles) -> String {
-    let page = if let Some((start, end, _)) = find_meta_tag_by_name(html, "openbot-bubbles") {
-        format!("{}{}", &html[..start], &html[end..])
-    } else {
-        html.to_string()
-    };
-    let mut parts = Vec::new();
-    if let Some(ref yours) = bubbles.yours {
-        parts.push(format!("yours={yours}"));
-    }
-    if let Some(ref agents) = bubbles.agents {
-        parts.push(format!("agents={agents}"));
-    }
-    if parts.is_empty() {
-        return page;
-    }
-    let tag = format!(
-        "<meta name=\"openbot-bubbles\" content=\"{}\">",
-        parts.join("; ")
-    );
-    with_leading_meta(&page, &tag)
-}
 
 /// Parses `<meta name="openbot-backdrop-for" content="...">` requester IDs (default `["signed-out"]`).
 pub fn parse_chat_backdrop_requesters(html: &str) -> Vec<String> {
@@ -438,38 +400,7 @@ pub fn parse_chat_backdrop_requesters(html: &str) -> Vec<String> {
     }
 }
 
-pub fn with_chat_backdrop_requesters(html: &str, ids: &[String]) -> String {
-    let mut page = html.to_string();
-    while let Some((start, end, _)) = find_meta_tag_by_name(&page, "openbot-backdrop-for") {
-        page = format!("{}{}", &page[..start], &page[end..]);
-    }
-    let filtered: Vec<&str> = ids
-        .iter()
-        .map(String::as_str)
-        .filter(|id| is_valid_requester_id(id))
-        .collect();
-    let content = if filtered.is_empty() {
-        "signed-out".to_string()
-    } else {
-        filtered.join(" ")
-    };
-    let tag = format!("<meta name=\"openbot-backdrop-for\" content=\"{content}\">");
-    with_leading_meta(&page, &tag)
-}
 
-pub fn chat_bubble_color<'a>(
-    backdrop: Option<&'a ChatBackdropBubbles>,
-    author_kind: &str,
-    own_chat_color: Option<&'a str>,
-    agent_chat_color: Option<&'a str>,
-) -> Option<&'a str> {
-    let themed = match author_kind {
-        "you" => backdrop.and_then(|b| b.yours.as_deref()),
-        "agent" => backdrop.and_then(|b| b.agents.as_deref()),
-        _ => None,
-    };
-    themed.or(own_chat_color).or(agent_chat_color)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -492,21 +423,6 @@ pub struct CustomBackdropEntry {
     pub requesters: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum CustomBackdropSource {
-    Image {
-        url: String,
-    },
-    Video {
-        url: String,
-        paused: bool,
-    },
-    Page {
-        src: Option<String>,
-        html: Option<String>,
-    },
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct CustomBackdropModel {
@@ -529,20 +445,7 @@ impl CustomBackdropModel {
         CUSTOM_BACKDROP_SCRIM_ALPHA
     }
 
-    /// Computes `color-mix(in srgb, var(--openbot-bg-canvas) 35%, transparent)` (`chat-backdrop.css:L30`).
-    pub fn scrim_css(&self, canvas_hex: &str) -> String {
-        let [r, g, b, _] = parse_backdrop_css_color(canvas_hex).unwrap_or([26, 26, 26, 255]);
-        format!("rgba({r}, {g}, {b}, 0.35)")
-    }
 
-    pub fn set_active_id(&mut self, active_id: Option<String>) {
-        if let Some(ref id) = active_id {
-            if self.entries.contains_key(id) {
-                self.touch_lru(id);
-            }
-        }
-        self.active_id = active_id;
-    }
 
     pub fn active_id(&self) -> Option<&str> {
         self.active_id.as_deref()
@@ -733,36 +636,6 @@ impl CustomBackdropModel {
         Ok(decoded)
     }
 
-    pub fn render_custom_backdrop(
-        &self,
-        id: &str,
-        canvas_hex: &str,
-        _reduced_motion: bool,
-    ) -> gpui::Div {
-        let [cr, cg, cb, _] = parse_backdrop_css_color(canvas_hex).unwrap_or([26, 26, 26, 255]);
-        let canvas_packed = ((cr as u32) << 24) | ((cg as u32) << 16) | ((cb as u32) << 8) | 0xFF;
-        let scrim_alpha_byte = (CUSTOM_BACKDROP_SCRIM_ALPHA * 255.0).round() as u32;
-        let scrim_packed = ((cr as u32) << 24)
-            | ((cg as u32) << 16)
-            | ((cb as u32) << 8)
-            | (scrim_alpha_byte & 0xFF);
-
-        let mut root = div()
-            .absolute()
-            .inset_0()
-            .overflow_hidden()
-            .bg(rgba(canvas_packed));
-
-        if let Some(entry) = self.entries.get(id) {
-            if entry.kind == CustomBackdropKind::Image {
-                if let Ok(render_img) = Self::cached_image_render_image(entry) {
-                    root = root.child(img(render_img).size_full().object_fit(ObjectFit::Cover));
-                }
-            }
-        }
-
-        root.child(div().absolute().inset_0().bg(rgba(scrim_packed)))
-    }
 }
 
 const MAX_CUSTOM_BACKDROP_IMAGE_CACHE: usize = 16;

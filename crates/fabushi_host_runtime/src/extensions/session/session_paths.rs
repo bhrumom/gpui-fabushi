@@ -16,12 +16,10 @@ use crate::storage::agent_paths::{
 
 pub const STORE_FILENAME: &str = "store.db";
 pub const CONVERSATION_BLOBS_FILENAME: &str = "conversation-blobs.db";
-pub const SAND_CONVERSATION_ROOT_SLOT_ID: &[u8] = b"sand-live-conversation-root-v1__";
 pub const STALE_ROOT_CLEANUP_VERSION: u32 = 1;
 pub const ACTIVE_AGENT_FILENAME: &str = "active-agent.json";
 pub const NATIVE_CONVERSATIONS_DIRNAME: &str = ".conversations";
 pub const HIDDEN_ENTRY_REPAIR_VERSION: u32 = 1;
-pub const LEGACY_GROUP_MEMBERS_DIRNAME: &str = "members";
 pub const CONNECTOR_SECRETS_DIRNAME: &str = "connector-secrets";
 pub const AGENT_HARNESS_SESSION_KEY_RESERVED_MESSAGE: &str =
     "Session key namespace is reserved for agent harness-owned sessions.";
@@ -44,9 +42,6 @@ pub fn is_stale_root_gc_enabled_from_env(environment: &BTreeMap<String, String>)
     }
 }
 
-pub fn is_stale_root_gc_enabled() -> bool {
-    is_stale_root_gc_enabled_from_env(&env::vars().collect())
-}
 
 fn default_home_dir() -> PathBuf {
     env::var_os("HOME")
@@ -64,20 +59,6 @@ pub fn get_sand_transcripts_dir_with(
     get_sand_root_dir_with(home_dir, argv, environment, cwd).join("agent-transcripts")
 }
 
-pub fn get_sand_transcripts_dir(home_dir: Option<&Path>) -> PathBuf {
-    let owned_home;
-    let home = match home_dir {
-        Some(home) => home,
-        None => {
-            owned_home = default_home_dir();
-            &owned_home
-        }
-    };
-    let environment = env::vars().collect::<BTreeMap<_, _>>();
-    let argv = env::args().collect::<Vec<_>>();
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    get_sand_transcripts_dir_with(home, &argv, &environment, &cwd)
-}
 
 pub fn get_agent_db_path(
     root_dir: &Path,
@@ -115,32 +96,6 @@ pub fn get_connector_secrets_root(agents_root_dir: Option<&Path>) -> PathBuf {
         .join(CONNECTOR_SECRETS_DIRNAME)
 }
 
-pub fn stat_if_exists(path: &Path) -> Option<Metadata> {
-    match fs::metadata(path) {
-        Ok(metadata) => Some(metadata),
-        Err(error) => {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                let agent_id = path
-                    .parent()
-                    .and_then(Path::file_name)
-                    .map(|value| value.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                report_session_diagnostic(&SessionDiagnostic {
-                    family: "store_db".into(),
-                    kind: "path_stat_failed".into(),
-                    metadata: BTreeMap::from([
-                        ("agentId".into(), Value::String(agent_id)),
-                        (
-                            "errorClass".into(),
-                            Value::String(format!("{:?}", error.kind())),
-                        ),
-                    ]),
-                });
-            }
-            None
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionKind {
@@ -227,19 +182,6 @@ pub fn parse_agent_session_key(session_key: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Return whether a selector names the undeletable global main session.
-///
-/// Structural agent wrappers are case-insensitive at the public selector
-/// boundary, so the deletion guard must use the same rule.
-pub fn is_root_main_session_key(session_key: &str) -> bool {
-    let trimmed = session_key.trim();
-    if trimmed.eq_ignore_ascii_case("global") {
-        return true;
-    }
-    parse_agent_session_key(trimmed).is_some_and(|(agent_id, rest)| {
-        agent_id.eq_ignore_ascii_case("global") && rest.eq_ignore_ascii_case("main")
-    })
-}
 
 /// Agent harness session key namespace check equivalent to OpenClaw isAgentHarnessSessionKey.
 /// Evaluates whether the session key (or its rest segment if agent-wrapped) starts with "harness:".
@@ -253,15 +195,6 @@ pub fn is_agent_harness_session_key(session_key: &str) -> bool {
     rest.to_ascii_lowercase().starts_with("harness:")
 }
 
-/// Public session commands must not create or mutate rows in the harness-owned namespace.
-/// Harness runtimes use a separate trusted owner path to access those sessions.
-pub fn reject_public_agent_harness_session_key(session_key: &str) -> Result<(), &'static str> {
-    if is_agent_harness_session_key(session_key) {
-        Err(AGENT_HARNESS_SESSION_KEY_RESERVED_MESSAGE)
-    } else {
-        Ok(())
-    }
-}
 
 /// Resolve the one public session selector boundary used by Gateway session
 /// and chat methods. This function is deliberately pure: downstream session,

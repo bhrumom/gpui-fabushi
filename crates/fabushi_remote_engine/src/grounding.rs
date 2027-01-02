@@ -431,10 +431,6 @@ impl GroundedWindowView {
         out
     }
 
-    /// Resolves a deterministic 1-based SoM mark index.
-    pub fn mark_by_id(&self, mark_id: u32) -> Option<&GroundingMark> {
-        self.marks.iter().find(|m| m.mark_id == mark_id)
-    }
 }
 
 /// MIT/OS-native visual grounder fusing AX semantic trees, deterministic Set-of-Marks boxes,
@@ -460,9 +456,6 @@ impl VisualGrounder {
         Self { ocr_provider }
     }
 
-    pub fn ocr_capabilities(&self) -> OcrCapabilities {
-        self.ocr_provider.capabilities()
-    }
 
     /// Produces a deterministic Set-of-Marks grounded view from an AX snapshot and optional
     /// single-window RGBA screenshot, applying optional OCR fusion and `crop_bounds`/`zoom`.

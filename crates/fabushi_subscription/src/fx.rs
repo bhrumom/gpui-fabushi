@@ -222,16 +222,6 @@ impl TimePassPricing {
         })
     }
 
-    /// Returns all supported duration pass quotes (`30d`, `90d`, `365d`) for a Go-family plan.
-    pub fn all_for_plan(
-        plan_id: BillingPlanId,
-        seat_count: u32,
-    ) -> Result<Vec<Self>, SubscriptionError> {
-        Self::supported_durations()
-            .iter()
-            .map(|&days| Self::calculate(plan_id, seat_count, days))
-            .collect()
-    }
 }
 
 /// Authoritative checkout quote shared across Stripe, Alipay, WeChat Pay, and Credit balance.

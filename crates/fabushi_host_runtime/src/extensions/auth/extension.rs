@@ -16,11 +16,7 @@ use super::user_full_name_service::{
     SandUserFullNameResolver, UserFullNameFetch, UserFullNameLog,
 };
 
-pub const AUTH_DEPENDENCIES: &[HostExtensionId] = &[];
 
-pub fn auth_extension_id() -> HostExtensionId {
-    HostExtensionId::Auth
-}
 
 pub struct HostAuthExtension {
     service: Arc<HostAuthService>,
@@ -92,41 +88,3 @@ impl BrowserUaAuthApi for HostAuthExtension {
     }
 }
 
-pub fn start_host_auth_extension_with_options(
-    options: HostAuthServiceOptions,
-    fetch_full_name: UserFullNameFetch,
-) -> Result<HostAuthExtension, SandCredentialRenewalError> {
-    let log: UserFullNameLog = Arc::clone(&options.log);
-    let service = Arc::new(HostAuthService::new(options)?);
-    let get_service = Arc::clone(&service);
-    let peek_service = Arc::clone(&service);
-    let resolver = Arc::new(SandUserFullNameResolver::new(
-        Arc::new(move || get_service.get_access_token().map_err(|error| error.to_string())),
-        Arc::new(move || peek_service.peek_access_token()),
-        fetch_full_name,
-        log,
-    ));
-
-    let renewal_resolver = Arc::clone(&resolver);
-    let renewal_subscription = service.subscribe_to_renewal(Arc::new(move |event| {
-        if event.result.outcome == RenewalOutcome::Renewed {
-            let resolver = Arc::clone(&renewal_resolver);
-            let _ = thread::Builder::new()
-                .name("host-auth-user-full-name".into())
-                .spawn(move || resolver.refresh());
-        }
-    }));
-
-    if service.peek_access_token().is_some() {
-        let resolver = Arc::clone(&resolver);
-        let _ = thread::Builder::new()
-            .name("host-auth-user-full-name-initial".into())
-            .spawn(move || resolver.refresh());
-    }
-
-    Ok(HostAuthExtension {
-        service,
-        user_full_name: resolver,
-        renewal_subscription: Some(renewal_subscription),
-    })
-}

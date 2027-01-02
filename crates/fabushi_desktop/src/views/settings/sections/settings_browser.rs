@@ -282,9 +282,6 @@ impl SettingsBrowserSections {
         self.snapshot = snapshot;
     }
 
-    pub fn set_notice(&mut self, is_error: bool, msg: impl Into<String>) {
-        self.snapshot.status_notice = Some((is_error, msg.into()));
-    }
 
     pub fn take_event(&mut self) -> Option<SettingsBrowserEvent> {
         self.pending_event.take()

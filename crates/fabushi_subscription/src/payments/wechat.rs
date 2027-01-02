@@ -6,8 +6,6 @@ use crate::std_codec::{b64_std_decode, b64_std_encode};
 
 /// Required byte length of a WeChat Pay API v3 AES-256-GCM symmetric key.
 pub const WECHAT_API_V3_KEY_LEN: usize = 32;
-/// Required byte length of a WeChat Pay v3 AEAD_AES_256_GCM nonce.
-pub const WECHAT_AEAD_NONCE_LEN: usize = NONCE_LEN;
 
 /// Builds the canonical WeChat Pay v3 webhook verification message:
 /// `"{timestamp}\n{nonce}\n{body}\n"`.

@@ -85,10 +85,6 @@ impl LabelValue {
         }
     }
 
-    /// Returns `true` if this value is in [`KNOWN_GLOBAL_LABELS`].
-    pub fn is_known_global(&self) -> bool {
-        KNOWN_GLOBAL_LABELS.contains(&self.as_str())
-    }
 }
 
 impl fmt::Display for LabelValue {

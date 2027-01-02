@@ -262,35 +262,6 @@ impl FabushiToolCatalog {
         })
     }
 
-    /// Registers a projected Mini-App tool under `ToolExposureTier::DirectScene { scene: "miniapp" }`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn register_miniapp_tool(
-        &mut self,
-        bot_username: impl Into<String>,
-        short_name: impl Into<String>,
-        name: impl Into<String>,
-        short_summary: impl Into<String>,
-        description: impl Into<String>,
-        parameters_schema: Value,
-        tags: Vec<String>,
-        concurrency_safe: bool,
-    ) -> Result<(), CatalogError> {
-        self.register(ToolDefinition {
-            name: name.into(),
-            short_summary: short_summary.into(),
-            description: description.into(),
-            parameters_schema,
-            tags,
-            tier: ToolExposureTier::DirectScene {
-                scene: MINIAPP_SCENE_NAME.to_string(),
-            },
-            source: ToolSource::MiniApp {
-                bot_username: bot_username.into(),
-                short_name: short_name.into(),
-            },
-            concurrency_safe,
-        })
-    }
 
     /// Batch-registers projected Mini-App tools into `ToolExposureTier::DirectScene { scene: "miniapp" }`.
     /// Returns the number of tools newly registered (duplicates are skipped).

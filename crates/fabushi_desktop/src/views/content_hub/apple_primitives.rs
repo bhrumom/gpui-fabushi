@@ -966,24 +966,6 @@ pub fn format_duration_ms(ms: u64) -> String {
     format_duration_secs(ms / 1000)
 }
 
-/// Renders an OpenBot monochrome horizontal progress bar (`0.0..=1.0`).
-pub fn apple_progress_bar(fraction: f32, _accent_rgb: u32, pal: TdesktopThemePalette) -> Div {
-    let ob = pal.openbot_palette();
-    let clamped = fraction.clamp(0.0, 1.0);
-    div()
-        .w_full()
-        .h(px(4.0))
-        .rounded(px(999.0))
-        .bg(ob.bg_control_active())
-        .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(gpui::relative(clamped))
-                .rounded(px(999.0))
-                .bg(ob.surface_light()),
-        )
-}
 
 /// Renders a subtle section shelf header with title and optional trailing count/badge.
 pub fn apple_shelf_header(
@@ -1015,36 +997,3 @@ pub fn apple_shelf_header(
         })
 }
 
-/// Renders an OpenBot monochrome segmented sub-tab button for vertical navigation bars.
-pub fn vertical_sub_tab_pill(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    _accent_rgb: u32,
-    pal: TdesktopThemePalette,
-) -> Stateful<Div> {
-    let ob = pal.openbot_palette();
-    let label_str: SharedString = label.into();
-    let hover_bg = ob.bg_control_hover();
-    let text_pri = ob.text_primary();
-    div()
-        .id(id)
-        .cursor_pointer()
-        .px(px(12.0))
-        .py(px(6.0))
-        .rounded(px(8.0))
-        .when(active, |el| {
-            el.bg(ob.bg_control_active())
-                .border_1()
-                .border_color(ob.border_strong_hairline())
-                .text_color(text_pri)
-                .font_weight(FontWeight::SEMIBOLD)
-        })
-        .when(!active, |el| {
-            el.text_color(ob.text_muted())
-                .hover(move |s| s.bg(hover_bg).text_color(text_pri))
-        })
-        .text_size(px(12.5))
-        .whitespace_nowrap()
-        .child(label_str)
-}

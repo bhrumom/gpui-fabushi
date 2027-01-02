@@ -100,9 +100,6 @@ impl CommunityRowsView {
         }
     }
 
-    pub fn contains_peer(&self, peer_id: i64) -> bool {
-        self.rows.iter().any(|r| r.peer_id == peer_id)
-    }
 }
 
 /// Controller managing community channel member chats.

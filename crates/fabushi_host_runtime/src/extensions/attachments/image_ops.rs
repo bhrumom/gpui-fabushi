@@ -18,14 +18,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_IMAGE_INPUT_PIXELS: usize = 25_000_000;
-pub const DOWNSCALE_IMAGE_INPUT_PIXELS: usize = 40_000_000;
-pub const ATTACHMENT_OFFLOAD_THRESHOLD_BYTES: usize = 2_000_000;
 pub const MAX_IMAGE_BYTES: usize = 20_000_000;
 pub const ANTHROPIC_INLINE_IMAGE_DECODE_SAFETY_BYTES: usize = 10 * 1024 * 1024;
 
-pub const IMAGE_REDUCE_QUALITY_STEPS: &[u32] = &[85, 75, 65, 55, 45, 35];
-pub const WITHIN_BYTES_QUALITY_STEPS: &[u32] = &[92, 85, 78, 70, 62, 52, 42];
-pub const WITHIN_BYTES_SIDE_SCALES: &[f64] = &[1.0, 0.85, 0.7, 0.5, 0.35, 0.25];
 
 /// Display dimensions of an image, taking orientation swaps into account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

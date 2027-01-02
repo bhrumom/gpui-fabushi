@@ -18,9 +18,6 @@ impl BoundedLineFramer {
         }
     }
 
-    pub fn pending_byte_length(&self) -> usize {
-        self.pending_bytes
-    }
 
     pub fn clear(&mut self) {
         self.chunks.clear();

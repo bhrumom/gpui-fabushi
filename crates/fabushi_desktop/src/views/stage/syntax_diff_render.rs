@@ -176,10 +176,6 @@ impl ChunkedSyntaxDoc {
         self.lines.len().div_ceil(SYNTAX_CHUNK_LINES)
     }
 
-    /// Number of 128-line chunks currently materialized in the lazy cache.
-    pub fn cached_chunk_count(&self) -> usize {
-        self.cache.len()
-    }
 
     /// Returns `true` when this document exceeds the collapse threshold.
     pub fn is_collapsible(&self) -> bool {
@@ -826,25 +822,6 @@ pub fn token_color(kind: TokenKind, is_dark: bool) -> Rgba {
 // Binary / Non-UTF-8 Safety
 // ---------------------------------------------------------------------------
 
-/// Detects binary or non-UTF-8 payloads without panicking.
-pub fn is_binary_bytes(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return false;
-    }
-    let sample_len = bytes.len().min(8192);
-    let sample = &bytes[..sample_len];
-    if sample.contains(&0u8) {
-        return true;
-    }
-    if std::str::from_utf8(bytes).is_err() {
-        return true;
-    }
-    let control_count = sample
-        .iter()
-        .filter(|&&b| b < 0x09 || (b > 0x0D && b < 0x20))
-        .count();
-    control_count.saturating_mul(10) > sample_len
-}
 
 /// Detects binary markers in a diff text payload (NUL bytes or git binary headers).
 pub fn is_binary_text(text: &str) -> bool {

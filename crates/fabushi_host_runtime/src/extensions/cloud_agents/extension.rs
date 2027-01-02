@@ -10,8 +10,6 @@ use super::cloud_agents_service::{
     CloudConversationTraceConverter, SandCloudAgentManager,
 };
 
-pub const CLOUD_AGENTS_EXTENSION_ID: HostExtensionId = HostExtensionId::CloudAgents;
-pub const CLOUD_AGENTS_DEPENDENCIES: &[HostExtensionId] = &[HostExtensionId::Auth];
 
 struct CloudAgentsExtensionInner {
     service: Arc<SandCloudAgentManager>,
@@ -56,22 +54,3 @@ impl CloudAgentsExtension {
     }
 }
 
-/// Starts the Host-owned Cloud Agents extension.
-///
-/// Auth and the generated ConversationMessage -> trace adapter stay explicit
-/// dependencies, matching the frozen Host extension boundary. The service is
-/// started once, eagerly refreshes team-admin policy, and is disposed exactly
-/// once when Host teardown runs or when startup unwinds after a later failure.
-pub fn start_cloud_agents_extension(
-    backend_url: String,
-    auth: Arc<HostAuthExtension>,
-    convert_conversation: CloudConversationTraceConverter,
-) -> CloudAgentsExtension {
-    let service = SandCloudAgentManager::production(
-        backend_url,
-        auth,
-        convert_conversation,
-    );
-    service.prefetch_team_admin_policy();
-    CloudAgentsExtension::new(service)
-}

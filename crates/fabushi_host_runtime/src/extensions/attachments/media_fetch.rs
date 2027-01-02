@@ -22,7 +22,6 @@ use crate::extensions::attachments::media_store_shared::{
     SaveMediaSourceError, SaveMediaSourceErrorCode,
 };
 
-pub const DEFAULT_MEDIA_RESPONSE_HEADER_TIMEOUT_MS: u64 = 15 * 60_000;
 pub const MAX_DOCUMENT_BYTES: usize = 50 * 1024 * 1024; // 50MB
 
 fn read_bounded_response(

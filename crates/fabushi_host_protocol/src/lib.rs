@@ -6,7 +6,6 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub const HOST_PROTOCOL_VERSION: &str = "1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -15,12 +14,6 @@ pub enum HostMode {
     Production,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostConfig {
-    pub profile_id: String,
-    pub mode: HostMode,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -429,8 +422,6 @@ pub struct TeachRecordingResult {
     pub saved: bool,
 }
 
-pub const COMPUTER_MAX_WAIT_MS: u64 = 30_000;
-pub const COMPUTER_MAX_ACTIONS_PER_CALL: usize = 10;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -556,14 +547,6 @@ pub struct ComputerWindowRequest {
     pub window_action: ComputerWindowAction,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComputerWindowResult {
-    pub window_id: String,
-    pub window_action: ComputerWindowAction,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -610,21 +593,7 @@ pub struct ComputerAccessibilityNode {
     pub children: Vec<ComputerAccessibilityNode>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComputerAccessibilityTree {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_id: Option<String>,
-    pub root: ComputerAccessibilityNode,
-    pub truncated: bool,
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComputerSemanticActionResult {
-    pub element_id: String,
-    pub semantic_action: ComputerSemanticAction,
-}
 
 /// Stable computer-action envelope. Fields intentionally stay flat so
 /// the exact same payload can be produced by the model tool, desktop UI, and a
@@ -698,18 +667,6 @@ pub struct ComputerControlLeaseState {
     pub expires_at_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComputerDisplay {
-    pub id: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub pixel_width: u32,
-    pub pixel_height: u32,
-    pub is_primary: bool,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2205,13 +2162,6 @@ const fn default_audit_limit() -> usize {
     200
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CommandAccepted {
-    pub request_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2274,12 +2224,6 @@ pub enum ApprovalDecision {
     Deny,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApprovalResolution {
-    pub approval_id: String,
-    pub decision: ApprovalDecision,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

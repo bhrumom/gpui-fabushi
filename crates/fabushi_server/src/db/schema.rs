@@ -310,6 +310,15 @@ CREATE TABLE IF NOT EXISTS account_oauth_attempts (
 CREATE INDEX IF NOT EXISTS idx_oauth_attempts_state ON account_oauth_attempts(state);
 "#;
 
+/// TTL expiry scans only messages or chats that actually carry a timer.
+/// Created after `ttl_seconds` / `message_ttl_seconds` columns exist.
+pub const MIGRATION_V72_TTL_EXPIRY_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_messages_ttl_expiry ON messages(ttl_seconds, date_ms)
+    WHERE ttl_seconds IS NOT NULL AND ttl_seconds > 0;
+CREATE INDEX IF NOT EXISTS idx_chats_message_ttl ON chats(message_ttl_seconds)
+    WHERE message_ttl_seconds > 0;
+"#;
+
 pub const MIGRATION_V71_ALIPAY_UPSTREAM_LINKS: &str = r#"
 CREATE TABLE IF NOT EXISTS account_oauth_upstream_links (
     attempt_id TEXT PRIMARY KEY,
@@ -986,35 +995,8 @@ pub struct MessageRecord {
     pub effect_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PtsSequenceRecord {
-    pub chat_id: ChatId,
-    pub pts: u64,
-    pub account_generation: u64,
-    pub updated_at_ms: i64,
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PtsUpdateRecord {
-    pub sequence_id: i64,
-    pub chat_id: ChatId,
-    pub pts: u64,
-    pub pts_count: u32,
-    pub date_ms: i64,
-    pub event_type: String,
-    pub payload_json: String,
-    pub account_generation: u64,
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MessageDedupRecord {
-    pub sender_id: UserId,
-    pub client_nonce: u64,
-    pub message_id: MsgId,
-    pub chat_id: ChatId,
-    pub pts: u64,
-    pub created_at_ms: i64,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadStateRecord {
@@ -1042,16 +1024,6 @@ pub struct OrderRecord {
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RedeemCodeRecord {
-    pub code: String,
-    pub days: u32,
-    pub plan_type: String,
-    pub used: bool,
-    pub used_by_user_id: Option<UserId>,
-    pub used_at_ms: Option<i64>,
-    pub created_at_ms: i64,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserMembershipRecord {

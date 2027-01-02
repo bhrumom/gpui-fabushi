@@ -130,11 +130,4 @@ where
     })
 }
 
-pub fn resolve_gateway_server_config() -> Result<GatewayServerConfig, GatewayConfigError> {
-    let env = std::env::vars().collect::<BTreeMap<_, _>>();
-    resolve_gateway_server_config_with(&env, default_gateway_token)
-}
 
-pub fn gateway_scheme(config: &GatewayServerConfig) -> &'static str {
-    if config.tls.is_some() { "https" } else { "http" }
-}

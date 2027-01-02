@@ -245,34 +245,6 @@ fn render_collapsed_icon_btn<V: 'static>(
         .into_any_element()
 }
 
-/// Renders OpenBot's clean `88px` compact avatar-only sidebar: centered `32px` search button
-/// opening `GlobalSearch` (`Cmd+K`) + single centered column of `60x60px` avatar tiles (`48x48px`
-/// 3D plush/cluster avatars + felt status badges) with ZERO duplicate compose/contacts/browser/account footer!
-#[allow(clippy::too_many_arguments)]
-pub fn render_openbot_compact_sidebar<V: 'static>(
-    dialogs: &[(&DialogItemModel, SidebarDialogMeta)],
-    is_loading_dialogs: bool,
-    active_chat_id: Option<u64>,
-    hovered_dialog_id: Option<u64>,
-    external_topbar_hosted: bool,
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, UnifiedSidebarAction, &mut Context<V>) + Clone + 'static,
-) -> AnyElement {
-    render_openbot_compact_sidebar_with_drop(
-        dialogs,
-        is_loading_dialogs,
-        active_chat_id,
-        hovered_dialog_id,
-        external_topbar_hosted,
-        palette,
-        lang_id,
-        cx,
-        on_action,
-        |_, _, _, _| {},
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_openbot_compact_sidebar_with_drop<V: 'static>(
@@ -527,36 +499,6 @@ pub fn render_openbot_compact_sidebar_with_drop<V: 'static>(
         .into_any_element()
 }
 
-/// Renders the `64px` collapsed rail with expand toggle, new-chat/contacts shortcuts, scrollable chat avatars, add-friend & account triggers.
-#[allow(clippy::too_many_arguments)]
-pub fn render_collapsed_gemini_sidebar<V: 'static>(
-    nav: &UnifiedNavSnapshot,
-    dialogs: &[(&DialogItemModel, SidebarDialogMeta)],
-    is_loading_dialogs: bool,
-    active_chat_id: Option<u64>,
-    hovered_item: Option<&'static str>,
-    hovered_dialog_id: Option<u64>,
-    has_leading_app_sidebar: bool,
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, UnifiedSidebarAction, &mut Context<V>) + Clone + 'static,
-) -> AnyElement {
-    render_collapsed_gemini_sidebar_with_drop(
-        nav,
-        dialogs,
-        is_loading_dialogs,
-        active_chat_id,
-        hovered_item,
-        hovered_dialog_id,
-        has_leading_app_sidebar,
-        palette,
-        lang_id,
-        cx,
-        on_action,
-        |_, _, _, _| {},
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_collapsed_gemini_sidebar_with_drop<V: 'static>(

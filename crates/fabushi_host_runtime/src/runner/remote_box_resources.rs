@@ -92,9 +92,6 @@ where
         self.terminals_folder.as_deref()
     }
 
-    pub fn has_cached_connection(&self) -> bool {
-        self.cached_connection.is_some()
-    }
 
     pub fn clear_connection(&mut self) {
         self.cached_connection = None;
@@ -220,11 +217,6 @@ where
         events
     }
 
-    pub fn read_plan(&self) -> Vec<RemoteResourceLifecycleEvent> {
-        vec![RemoteResourceLifecycleEvent::Delegate {
-            resource: RemoteResourceKind::Read,
-        }]
-    }
 
     pub fn shell_plan(&self) -> Vec<RemoteResourceLifecycleEvent> {
         vec![
@@ -305,20 +297,3 @@ where
         .expect("remote resource lifecycle plan must delegate exactly once")
 }
 
-pub fn should_register_auto_review_classifier(
-    executor_available: bool,
-    modes: &SandAutoReviewModes,
-) -> bool {
-    executor_available
-        && [
-            modes.host_shell,
-            modes.box_shell,
-            modes.mcp,
-            modes.computer,
-            modes.automation_write,
-            modes.cloud_agent,
-            modes.subagent_launch,
-        ]
-        .into_iter()
-        .any(|mode| mode != SandAutoReviewMode::Off)
-}

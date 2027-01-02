@@ -35,11 +35,6 @@ pub struct DetectedBrowserProfile {
 }
 
 impl DetectedBrowserProfile {
-    /// Returns `<profile>/Local Storage/leveldb` when present on disk (Chromium-family profiles).
-    pub fn local_storage_leveldb_dir(&self) -> Option<PathBuf> {
-        let dir = self.directory.join("Local Storage").join("leveldb");
-        dir.is_dir().then_some(dir)
-    }
 
     /// Returns the Chromium `Local State` JSON file adjacent to or one directory above the profile.
     pub fn local_state_path(&self) -> Option<PathBuf> {

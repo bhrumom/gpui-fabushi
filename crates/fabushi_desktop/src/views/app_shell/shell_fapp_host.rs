@@ -363,39 +363,6 @@ impl AppShell {
         }
     }
 
-    /// Installs or upgrades `.fapp` bytes through the Permission Diff Gate.
-    pub fn install_fapp_bytes_with_gate(
-        &mut self,
-        fapp_bytes: &[u8],
-        pin_nav_rail: bool,
-        cx: &mut Context<Self>,
-    ) -> Result<DesktopFappInstallResult, String> {
-        let host = self.ensure_fapp_host();
-        let res = host
-            .install_package_with_gate(fapp_bytes, pin_nav_rail)
-            .map_err(|e| e.to_string())?;
-        match &res {
-            DesktopFappInstallResult::Installed(outcome) => {
-                self.miniapps.pending_fapp_permission_diff = None;
-                let msg = format!(
-                    "已安装 {} v{}",
-                    outcome.record.name, outcome.record.version
-                );
-                self.miniapps.fapp_status_notice = Some(msg.clone());
-                self.show_toast(msg, 3_500, cx);
-                self.sync_fapp_contributions(cx);
-            }
-            DesktopFappInstallResult::PendingPermissionDiff(gate) => {
-                self.miniapps.pending_fapp_permission_diff = Some(gate.clone());
-                self.miniapps.fapp_status_notice = Some(format!(
-                    "{} 请求新增权限，请确认后升级",
-                    gate.app_name
-                ));
-            }
-        }
-        cx.notify();
-        Ok(res)
-    }
 
     /// Approves the staged Permission Diff Gate upgrade and activates the new A/B slot.
     pub fn approve_fapp_permission_diff(&mut self, cx: &mut Context<Self>) {

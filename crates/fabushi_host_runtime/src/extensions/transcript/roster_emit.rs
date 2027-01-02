@@ -383,27 +383,7 @@ impl ProductionRosterEmit {
         }));
     }
 
-    pub fn publish_transcript_snapshot(&self, agent_id: &str, entries: &[Value]) {
-        (self.event_sink)(json!({
-            "channel": "transcript",
-            "payload": {
-                "type": "snapshot",
-                "activeAgentId": agent_id,
-                "entries": entries,
-            }
-        }));
-    }
 
-    pub fn publish_transcript_appended(&self, agent_id: &str, entry: &Value) {
-        (self.event_sink)(json!({
-            "channel": "transcript",
-            "payload": {
-                "type": "appended",
-                "agentId": agent_id,
-                "entry": entry,
-            }
-        }));
-    }
 
     pub fn publish_transcript_updated(&self, agent_id: &str, entry: &Value) {
         (self.event_sink)(json!({
@@ -420,13 +400,7 @@ impl ProductionRosterEmit {
         self.outline_stream.configure(delay_ms);
     }
 
-    pub fn outline_stream_coalescing_ms(&self) -> u64 {
-        self.outline_stream.delay_ms()
-    }
 
-    pub fn queue_outline_stream_update(&self, agent_id: &str, item_id: &str, item: Value) {
-        self.outline_stream.queue(agent_id, item_id, item);
-    }
 
     pub fn apply_runner_text_delta(&self, agent_id: &str, stream_id: &str, accumulated: &str) {
         if agent_id.trim().is_empty() || stream_id.trim().is_empty() || accumulated.is_empty() {
@@ -467,9 +441,6 @@ impl ProductionRosterEmit {
         }
     }
 
-    pub fn flush_outline_stream_update(&self) {
-        self.outline_stream.flush();
-    }
 
     pub fn stop_outline_stream_coalescing(&self) {
         self.outline_stream.stop();
@@ -479,16 +450,7 @@ impl ProductionRosterEmit {
             .clear_outline_streams();
     }
 
-    pub fn has_pending_outline_stream_update(&self) -> bool {
-        self.outline_stream.has_pending()
-    }
 
-    pub fn bind_timeline_wake_sink(&self, sink: Option<TimelineWakeSink>) {
-        *self
-            .timeline_wake_sink
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = sink;
-    }
 
     pub fn publish_timeline_event(&self, agent_id: &str, event: Value) {
         (self.event_sink)(json!({
@@ -508,16 +470,6 @@ impl ProductionRosterEmit {
         }
     }
 
-    pub fn publish_name_changed(&self, agent_id: &str, from: &str, to: &str) {
-        self.publish_timeline_event(
-            agent_id,
-            json!({
-                "type": "name-changed",
-                "from": from,
-                "to": to
-            }),
-        );
-    }
 
     pub fn cached_agent_summaries(&self) -> Vec<Value> {
         self.state
@@ -526,12 +478,6 @@ impl ProductionRosterEmit {
             .unwrap_or_default()
     }
 
-    pub fn cache_seeded(&self) -> bool {
-        self.state
-            .lock()
-            .map(|state| state.roster_cache_seeded)
-            .unwrap_or(false)
-    }
 
     fn active_agent_id(&self) -> Option<String> {
         SandAgentSessionStore::new(Arc::clone(&self.sessions)).read_active_agent_id()

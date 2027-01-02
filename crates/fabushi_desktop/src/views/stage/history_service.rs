@@ -61,16 +61,6 @@ impl ServiceMessageData {
         }
     }
 
-    pub fn new_pin(item_id: u64, date: i64, sender: impl Into<String>, snippet: impl Into<String>) -> Self {
-        Self {
-            item_id,
-            date,
-            kind: ServiceMessageKind::PinnedMessage {
-                sender: sender.into(),
-                snippet: snippet.into(),
-            },
-        }
-    }
 
     pub fn display_text(&self) -> String {
         match &self.kind {

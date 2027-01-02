@@ -558,10 +558,6 @@ impl FabushiLocalHarness {
         BRAND_NAME
     }
 
-    /// Canonical lowercase brand slug (`"fabushi"`).
-    pub fn brand_slug(&self) -> &'static str {
-        BRAND_SLUG
-    }
 
     /// Returns `true` if this handle is still bound to the exact storage root and account scope.
     pub fn matches_scope(&self, storage_root: &Path, account_scope_slug: Option<&str>) -> bool {
@@ -605,38 +601,8 @@ impl FabushiLocalHarness {
         Arc::clone(&self.computer_use)
     }
 
-    /// Returns the single shared Layer-1 [`fabushi_harness::computer_use::CuaFusionSessionController`]
-    /// coordinating 4-mode interaction state, privacy scopes, instant commands, safety floor,
-    /// Guide/Draw overlays, element tables, and Six-Clock telemetry across Desktop UI & local agents.
-    pub fn cua_fusion_controller(
-        &self,
-    ) -> Arc<fabushi_harness::computer_use::CuaFusionSessionController> {
-        Arc::clone(self.computer_use.fusion())
-    }
 
-    /// Synchronizes `shared_remote_engine()`'s [`fabushi_remote_engine::HumanInputArbiter`] mode
-    /// and pointer tolerance with the active Desktop CUA 3.0 interaction state.
-    pub fn sync_cua_human_input_arbiter(
-        &self,
-        mode: fabushi_harness::computer_use::CuaInteractionMode,
-        tolerance: fabushi_remote_engine::PointerTolerance,
-    ) {
-        let arbiter = shared_remote_engine().cua_runtime.input_arbiter();
-        arbiter.set_mode(
-            crate::views::app_shell::desktop_computer_provider::interaction_mode_to_arbiter_mode(
-                mode,
-            ),
-        );
-        arbiter.set_pointer_tolerance(tolerance);
-    }
 
-    /// Synchronizes active Guide/Draw annotations for `session_id` into the native OS draw overlay.
-    pub fn sync_cua_draw_overlay_for_session(&self, session_id: &str) {
-        crate::views::app_shell::desktop_computer_provider::sync_session_draw_overlay(
-            &self.computer_use,
-            session_id,
-        );
-    }
 
     /// Returns the honest, live human-readable label for the active host CUA backend.
     pub fn active_cua_backend_label(&self) -> String {
@@ -967,31 +933,9 @@ impl FabushiLocalHarness {
         self.account_scope_slug.as_deref()
     }
 
-    pub fn is_ephemeral_state_db(&self) -> bool {
-        self.ephemeral_state_db
-    }
 
-    /// Resolves an environment variable using `FABUSHI_*` priority with read-only legacy fallback.
-    pub fn resolve_env(&self, suffix: &str) -> Option<ResolvedEnvVar> {
-        BrandEnvResolver::resolve(suffix)
-    }
 
-    /// Resolves an environment variable using a custom lookup closure (useful for deterministic tests).
-    pub fn resolve_env_with_lookup<F>(&self, suffix: &str, lookup: F) -> Option<ResolvedEnvVar>
-    where
-        F: Fn(&str) -> Option<String>,
-    {
-        BrandEnvResolver::resolve_with_lookup(suffix, lookup)
-    }
 
-    /// Resolves an existing brand config file preferring `~/.fabushi/<rel>` with read-only legacy
-    /// fallback across `~/.openbot`, `~/.hermes`, and `~/.config/gpui_telegram`.
-    pub fn resolve_brand_config_file(
-        &self,
-        relative_path: impl AsRef<Path>,
-    ) -> Option<ResolvedPath> {
-        self.brand_paths.resolve_existing(relative_path)
-    }
 
     /// Returns the canonical write target under `~/.fabushi/<rel>` (never writes to legacy dirs).
     pub fn canonical_brand_write_path(&self, relative_path: impl AsRef<Path>) -> PathBuf {
@@ -1008,10 +952,6 @@ impl FabushiLocalHarness {
         Self::resolve_agent_workspace_dir(&self.storage_root)
     }
 
-    /// Returns the coordinated local workspace directory for the `shell_orca` compatibility facade.
-    pub fn orca_workspace_dir(&self) -> PathBuf {
-        self.storage_root.join("orca")
-    }
 
     /// Returns the coordinated per-account browser profile/vault directory for `shell_bot_browser`.
     pub fn bot_browser_dir(&self, user_id: Option<u64>) -> PathBuf {
@@ -1048,11 +988,6 @@ impl FabushiLocalHarness {
         let _ = self.state_db.kv_set(&key, &payload.to_string());
     }
 
-    /// Reads the last recorded JSON metadata for a mounted desktop runtime subsystem.
-    pub fn read_runtime_component(&self, component: &str) -> Option<String> {
-        let key = format!("desktop.runtime.{component}");
-        self.state_db.kv_get(&key).ok().flatten()
-    }
 
     /// Returns `true` if a live [`WorkflowEventSink`] has already been bound to this harness.
     pub fn has_event_sink(&self) -> bool {

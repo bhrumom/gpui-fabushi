@@ -18,8 +18,6 @@ use crate::theme::{IconName, tg_icon_rgba};
 
 /// Viewport height cap for the live/finished `AgentSteps` list (`AgentSteps.tsx`).
 pub const STEPS_MAX_HEIGHT: f32 = 220.0;
-/// Canonical span kinds rendered in [`TraceWaterfallState`].
-pub const TRACE_SPAN_KINDS: [&str; 4] = ["model", "tool", "waiting", "handoff"];
 /// Supported replay speed levels in [`TraceWaterfallState`].
 pub const TRACE_REPLAY_SPEEDS: [&str; 4] = ["1", "2", "5", "10"];
 /// Five semantic hue bands for Gantt waterfall bars (`TraceWaterfall.tsx`).
@@ -90,26 +88,6 @@ impl AgentStepEntry {
                 || self.previous_text.is_some())
     }
 
-    /// Converts an authoritative [`ConversationMemoryChange`] into an [`AgentStepEntry`].
-    pub fn from_memory_change(change: &ConversationMemoryChange) -> Self {
-        let op = match change.action {
-            ConversationMemoryChangeAction::Saved => "saved",
-            ConversationMemoryChangeAction::Updated => "updated",
-            ConversationMemoryChangeAction::Forgotten => "forgotten",
-            ConversationMemoryChangeAction::NotChanged => "notChanged",
-        };
-        Self {
-            id: format!("mem:{}", change.memory_id),
-            kind: AgentStepKind::Memory,
-            label: change.text.clone(),
-            detail: None,
-            failed: false,
-            stderr: None,
-            memory_op: Some(op.to_string()),
-            previous_text: change.previous_text.clone(),
-            duration_ms: None,
-        }
-    }
 
     /// Parses a JSON step entry from headless probes or runtime payloads.
     pub fn from_probe_value(val: &serde_json::Value, idx: usize) -> Self {
@@ -525,143 +503,7 @@ impl Default for TraceWaterfallState {
 }
 
 impl TraceWaterfallState {
-    /// Builds a waterfall from an authoritative [`ConversationTurnTrace`].
-    pub fn from_turn_trace(title: impl Into<String>, trace: &ConversationTurnTrace) -> Self {
-        let origin_ms = parse_rfc3339_ms(&trace.started_at).unwrap_or(0);
-        let mut spans = Vec::with_capacity(trace.steps.len());
-        let mut llm_calls = 0usize;
-        let mut tool_calls = 0usize;
-        let mut error_count = 0usize;
-        for (idx, step) in trace.steps.iter().enumerate() {
-            let start_abs = parse_rfc3339_ms(&step.started_at).unwrap_or(origin_ms);
-            let end_abs = step
-                .ended_at
-                .as_deref()
-                .and_then(parse_rfc3339_ms)
-                .unwrap_or(start_abs + 50);
-            let start_ms = start_abs.saturating_sub(origin_ms).max(0) as u64;
-            let end_ms = end_abs.saturating_sub(origin_ms).max(start_ms as i64) as u64;
-            let (kind, icon) = match step.kind {
-                ConversationTraceStepKind::Reasoning => {
-                    llm_calls += 1;
-                    (TraceSpanKind::Model, TraceSpanIcon::Thinking)
-                }
-                ConversationTraceStepKind::Message => {
-                    llm_calls += 1;
-                    (
-                        if step
-                            .recipient_agent_ids
-                            .as_ref()
-                            .is_some_and(|r| !r.is_empty())
-                        {
-                            TraceSpanKind::Handoff
-                        } else {
-                            TraceSpanKind::Model
-                        },
-                        TraceSpanIcon::Text,
-                    )
-                }
-                ConversationTraceStepKind::Tool => {
-                    tool_calls += 1;
-                    (
-                        TraceSpanKind::Tool,
-                        if step.command.is_some() {
-                            TraceSpanIcon::Command
-                        } else {
-                            TraceSpanIcon::Tool
-                        },
-                    )
-                }
-            };
-            let failed = step.failed == Some(true);
-            if failed {
-                error_count += 1;
-            }
-            spans.push(TraceSpanItem {
-                id: step.id.clone(),
-                parent_id: None,
-                depth: 0,
-                kind,
-                icon,
-                label: step
-                    .command
-                    .clone()
-                    .or_else(|| step.text.clone())
-                    .unwrap_or_else(|| format!("{} #{idx}", kind.as_str())),
-                detail: step.error.clone(),
-                start_ms,
-                end_ms,
-                hue_band: (kind.default_hue_band() + idx) % TRACE_HUE_BANDS.len(),
-                failed,
-                tokens: None,
-                cached_input: None,
-                cost_usd: None,
-                collapsed: false,
-            });
-        }
-        let title_str = title.into();
-        Self {
-            open: true,
-            agent_name: title_str.clone(),
-            title: title_str,
-            spans,
-            search_query: String::new(),
-            replay_speed: "1".to_string(),
-            replay_cursor_ms: 0,
-            playing: false,
-            total_tokens: trace.tokens.unwrap_or(0),
-            cached_input_tokens: trace.cached_input.unwrap_or(0),
-            total_cost_usd: trace.cost_usd.flatten().unwrap_or(0.0),
-            llm_calls,
-            tool_calls,
-            error_count,
-            total_duration_ms_override: None,
-            root_collapsed: false,
-            expanded_error_span_ids: HashSet::new(),
-            selected_span_id: None,
-        }
-    }
 
-    /// Builds a waterfall from JSON probe spans.
-    pub fn from_probe_values(values: &[serde_json::Value]) -> Self {
-        let spans: Vec<TraceSpanItem> = values
-            .iter()
-            .enumerate()
-            .map(|(idx, v)| TraceSpanItem::from_probe_value(v, idx))
-            .collect();
-        let total_tokens = spans.iter().filter_map(|s| s.tokens).sum();
-        let cached_input_tokens = spans.iter().filter_map(|s| s.cached_input).sum();
-        let total_cost_usd = spans.iter().filter_map(|s| s.cost_usd).sum();
-        let llm_calls = spans
-            .iter()
-            .filter(|s| s.kind == TraceSpanKind::Model)
-            .count();
-        let tool_calls = spans
-            .iter()
-            .filter(|s| s.kind == TraceSpanKind::Tool)
-            .count();
-        let error_count = spans.iter().filter(|s| s.failed).count();
-        Self {
-            open: true,
-            title: "Turn Trace".to_string(),
-            agent_name: "Assistant".to_string(),
-            spans,
-            search_query: String::new(),
-            replay_speed: "1".to_string(),
-            replay_cursor_ms: 0,
-            playing: false,
-            total_tokens,
-            cached_input_tokens,
-            total_cost_usd,
-            llm_calls,
-            tool_calls,
-            error_count,
-            total_duration_ms_override: None,
-            root_collapsed: false,
-            expanded_error_span_ids: HashSet::new(),
-            selected_span_id: None,
-        }
-    }
 
     pub fn effective_llm_calls(&self) -> usize {
         if self.llm_calls > 0 {
@@ -772,14 +614,6 @@ impl TraceWaterfallState {
         }
     }
 
-    pub fn set_replay_speed(&mut self, speed: &str) -> bool {
-        if TRACE_REPLAY_SPEEDS.contains(&speed) {
-            self.replay_speed = speed.to_string();
-            true
-        } else {
-            false
-        }
-    }
 
     pub fn replay_speed_multiplier(&self) -> f64 {
         match self.replay_speed.as_str() {

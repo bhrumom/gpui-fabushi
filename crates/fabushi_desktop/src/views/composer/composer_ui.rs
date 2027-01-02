@@ -517,43 +517,6 @@ fn banner_row<V: 'static>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_text_input_strip<V: 'static>(
-    text: &str,
-    cursor: usize,
-    selection: Option<(usize, usize)>,
-    preedit: Option<&str>,
-    is_focused: bool,
-    is_editing: bool,
-    has_attachments: bool,
-    is_formatting_open: bool,
-    is_emoji_open: bool,
-    content_height: Pixels,
-    overflow_scroll: bool,
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, ComposerBarAction, &mut Context<V>) + Clone + 'static,
-) -> AnyElement {
-    render_text_input_strip_with_bot_menu(
-        text,
-        cursor,
-        selection,
-        preedit,
-        is_focused,
-        is_editing,
-        has_attachments,
-        is_formatting_open,
-        is_emoji_open,
-        content_height,
-        overflow_scroll,
-        None,
-        palette,
-        lang_id,
-        cx,
-        on_action,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_text_input_strip_with_bot_menu<V: 'static>(
@@ -689,18 +652,6 @@ pub fn render_text_input_strip_with_full_options<V: 'static>(
     )
 }
 
-/// Extracts structured OpenBot inline `ReferenceChip` layouts (`@[Name](kind:id)`,
-/// `$skill:slug`, `$workflow:slug`, `$routine:slug`, `$mcp:slug`, `@everyone`) from a composer text slice.
-/// Consumed directly by [`render_composer_inline_slice`] (single source of truth).
-pub fn extract_composer_inline_chips(
-    slice: &str,
-    palette: &TdesktopThemePalette,
-) -> Vec<crate::views::stage::openbot_stage_chrome::OpenBotReferenceChipLayout> {
-    extract_composer_inline_chip_spans(slice, palette)
-        .into_iter()
-        .map(|(_, _, chip)| chip)
-        .collect()
-}
 
 fn extract_composer_inline_chip_spans(
     slice: &str,
@@ -1374,58 +1325,6 @@ pub fn render_text_input_strip_openbot<V: 'static>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_text_input_strip_openbot_with_model<V: 'static>(
-    text: &str,
-    cursor: usize,
-    selection: Option<(usize, usize)>,
-    preedit: Option<&str>,
-    is_focused: bool,
-    is_editing: bool,
-    has_attachments: bool,
-    is_formatting_open: bool,
-    is_emoji_open: bool,
-    has_bot_keyboard: bool,
-    is_bot_keyboard_open: bool,
-    is_agent_busy: bool,
-    content_height: Pixels,
-    overflow_scroll: bool,
-    bot_menu_view: Option<AnyElement>,
-    placeholder_override: Option<&str>,
-    send_disabled: bool,
-    model_selector: Option<ComposerModelSelectorInfo<'_>>,
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, ComposerBarAction, &mut Context<V>) + Clone + 'static,
-) -> AnyElement {
-    render_text_input_strip_openbot_full(
-        text,
-        cursor,
-        selection,
-        preedit,
-        is_focused,
-        is_editing,
-        has_attachments,
-        is_formatting_open,
-        is_emoji_open,
-        has_bot_keyboard,
-        is_bot_keyboard_open,
-        is_agent_busy,
-        content_height,
-        overflow_scroll,
-        bot_menu_view,
-        placeholder_override,
-        send_disabled,
-        model_selector,
-        None,
-        None,
-        palette,
-        lang_id,
-        cx,
-        on_action,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_text_input_strip_openbot_full<V: 'static>(

@@ -102,72 +102,15 @@ pub struct RevivingBackgroundWorkRegistry {
 }
 
 impl RevivingBackgroundWorkRegistry {
-    pub fn with_callbacks(
-        on_shell_completion: Option<ShellCompletionCallback>,
-        on_shell_work_registered: Option<ShellWorkRegisteredCallback>,
-        on_work_set_changed: Option<WorkSetChangedCallback>,
-    ) -> Self {
-        Self {
-            on_shell_completion,
-            on_shell_work_registered,
-            on_work_set_changed,
-            ..Self::default()
-        }
-    }
 
     pub fn upsert_work(&mut self, record: BackgroundWorkRecord) {
         self.work.insert(record.id.clone(), record);
         self.changed();
     }
 
-    pub fn upsert_work_for_turn(
-        &mut self,
-        record: BackgroundWorkRecord,
-        quiet_origin: Option<&str>,
-    ) {
-        self.record_work_origin(&record.id, quiet_origin);
-        let is_running_shell = record.kind == "shell" && record.state == "running";
-        self.upsert_work(record.clone());
-        if is_running_shell {
-            if let Some(callback) = self.on_shell_work_registered.as_ref() {
-                callback(&record, quiet_origin);
-            }
-        }
-    }
 
-    pub fn clear_work(&mut self, id: &str) -> Option<BackgroundWorkRecord> {
-        let value = self.work.remove(id);
-        self.changed();
-        value
-    }
 
-    pub fn abort_work(&mut self, id: &str) -> bool {
-        let Some(record) = self.work.remove(id) else {
-            return false;
-        };
-        if let Some(abort) = record.abort {
-            abort();
-        }
-        self.changed();
-        true
-    }
 
-    pub fn abort_all_work(&mut self, kind: Option<&str>) -> usize {
-        let ids = self
-            .list_work(kind)
-            .into_iter()
-            .map(|record| record.id.clone())
-            .collect::<Vec<_>>();
-        for id in &ids {
-            if let Some(record) = self.work.remove(id) {
-                if let Some(abort) = record.abort {
-                    abort();
-                }
-            }
-        }
-        self.changed();
-        ids.len()
-    }
 
     pub fn has_running_work(&self, kind: Option<&str>) -> bool {
         self.list_work(kind)
@@ -221,19 +164,9 @@ impl RevivingBackgroundWorkRegistry {
         });
     }
 
-    pub fn enqueue_completion(&mut self, item: BackgroundWakeupPayload) {
-        self.completions.push(item);
-    }
 
-    pub fn drain_completions(&mut self) -> Vec<BackgroundWakeupPayload> {
-        std::mem::take(&mut self.completions)
-    }
 
-    pub fn has_pending_completions(&self, _conversation_id: &str) -> bool {
-        !self.completions.is_empty()
-    }
 
-    pub fn mark_awaited_completion(&mut self, _task_id: &str) {}
 
     pub fn record_work_origin(&mut self, id: &str, origin: Option<&str>) {
         match origin {
@@ -253,11 +186,6 @@ impl RevivingBackgroundWorkRegistry {
     }
 }
 
-pub fn shell_rewatch_poll_ms(raw: Option<&str>) -> u64 {
-    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(SHELL_REWATCH_POLL_DEFAULT_MS)
-}
 
 pub fn parse_shell_terminal_footer(content: &str) -> ShellTerminalFooter {
     let Some(marker_start) = content.rfind("\n---\n") else {
@@ -518,13 +446,6 @@ impl RunnerCloudAgentWatches {
         true
     }
 
-    pub fn is_cloud_watch_armed(&self, parent_agent_id: &str, bc_id: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .armed
-            .contains_key(&cloud_agent_watch_key(parent_agent_id.trim(), bc_id.trim()))
-    }
 
     pub fn pending_cloud_agent_watch_ids(&self, parent_agent_id: &str) -> Vec<String> {
         let mut ids = self
@@ -562,19 +483,6 @@ impl RunnerCloudAgentWatches {
         tasks
     }
 
-    pub fn cancel_cloud_watch(&self, parent_agent_id: &str, bc_id: &str) -> bool {
-        let removed = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .armed
-            .remove(&cloud_agent_watch_key(parent_agent_id.trim(), bc_id.trim()))
-            .is_some();
-        if removed {
-            self.emit_async_tasks_changed(parent_agent_id);
-        }
-        removed
-    }
 
     pub fn dispose_parent(&self, parent_agent_id: &str) -> usize {
         let removed = {
@@ -820,16 +728,6 @@ impl RunnerBackgroundShellWatches {
         true
     }
 
-    pub fn is_shell_watch_armed(&self, parent_agent_id: &str, shell_id: &str) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .armed
-            .contains_key(&background_shell_watch_key(
-                parent_agent_id.trim(),
-                shell_id.trim(),
-            ))
-    }
 
     pub fn pending_shell_rewatch_ids(&self, parent_agent_id: &str) -> Vec<String> {
         let mut ids = self
@@ -876,23 +774,6 @@ impl RunnerBackgroundShellWatches {
             .is_empty()
     }
 
-    pub fn cancel_shell_watch(&self, parent_agent_id: &str, shell_id: &str) -> bool {
-        let removed = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .armed
-            .remove(&background_shell_watch_key(
-                parent_agent_id.trim(),
-                shell_id.trim(),
-            ));
-        let Some(removed) = removed else {
-            return false;
-        };
-        removed.cancelled.store(true, Ordering::Release);
-        self.emit_async_tasks_changed(parent_agent_id);
-        true
-    }
 
     pub fn dispose_parent(&self, parent_agent_id: &str) -> usize {
         let removed = {

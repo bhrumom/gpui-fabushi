@@ -6765,3 +6765,10 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `python3 scripts/check_fabushi_harness_guardrails.py`: `7/7 PASS` (`407` files, max `799 <= 800` lines).
   - `python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo`: Gates `1–6.6` PASS (`0` missing, `0` violations, `100%` module coverage).
   - `python3 scripts/clean_build_garbage.py`: `0` lingering artifacts.
+
+
+## Local compile-speed profile note (`2027-01-02`, Append-Only)
+
+- Local `[profile.dev]` and `[profile.release-fast]` now use `incremental = true`. `[profile.test]`, `[profile.ci]`, and shipping `[profile.release]` keep `incremental = false`. CI continues to set `CARGO_INCREMENTAL=0`.
+- `scripts/clean_build_garbage.py` keeps `target/debug/incremental` and `target/release-fast/incremental` under a 10 GiB cap, and still deletes incremental caches for other profiles.
+- `scripts/dev_fast.sh run` builds `fabushi_app` and `fabushi_server` together on `release-fast` so the two graphs share feature fingerprints.

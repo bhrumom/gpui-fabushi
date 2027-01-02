@@ -118,16 +118,6 @@ pub fn build_agent_inbound_wake_prompt(
     lines.join("\n")
 }
 
-pub fn build_admin_broadcast_wake_prompt(message: &str) -> String {
-    [
-        format!("{ADMIN_BROADCAST_WAKE_CUE} A direct message from your user — the owner who runs you — broadcast to their agents."),
-        "This is the user speaking to you, not another agent and not a scheduled routine. Treat it as a directive or announcement from the person you work for.".into(),
-        String::new(),
-        format!("The user says: {message}"),
-        String::new(),
-        "Act on it as makes sense for you, then reply to the user with SendMessage so they know you received it and what you did. Keep your reply concise.".into(),
-    ].join("\n")
-}
 
 pub fn build_mentioned_agents_context(mentioned: &[AgentAddress]) -> Option<String> {
     if mentioned.is_empty() { return None; }

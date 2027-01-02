@@ -314,9 +314,6 @@ impl ActorGraph {
         self.following.get(actor_id).cloned().unwrap_or_default()
     }
 
-    pub fn followers_of(&self, actor_id: &str) -> HashSet<String> {
-        self.followers.get(actor_id).cloned().unwrap_or_default()
-    }
 
     /// Computes normalized 2-hop follow affinity weights in `(0.0, 1.0]` for accounts followed by `actor_id`'s followees.
     pub fn second_hop_weights(&self, actor_id: &str) -> HashMap<String, f64> {

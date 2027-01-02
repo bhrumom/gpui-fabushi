@@ -101,10 +101,6 @@ impl DidDocument {
         self.verification_method("atproto_label")
     }
 
-    /// Returns the optional key-encapsulation verification method (`#atproto_kem`).
-    pub fn atproto_kem_key(&self) -> Option<&VerificationMethod> {
-        self.verification_method("atproto_kem")
-    }
 
     /// Finds the first valid service endpoint URL matching `id` (`#frag` or `<doc.id>#frag`)
     /// and optional `expected_type`. Rejects empty, non-HTTP(S), or `@`-userinfo URLs.
@@ -161,22 +157,6 @@ impl DidDocument {
         self.claimed_handle().as_ref() == Some(handle)
     }
 
-    /// Returns the verified normalized handle if the claimed handle has an allowed TLD
-    /// and `resolved_handle_did` confirms `self.id`; otherwise returns `handle.invalid`.
-    pub fn verified_handle(
-        &self,
-        resolved_handle_did: Option<&Did>,
-        allow_test_tld: bool,
-    ) -> Handle {
-        match (self.claimed_handle(), resolved_handle_did) {
-            (Some(claimed), Some(resolved))
-                if resolved == &self.id && claimed.is_resolvable(allow_test_tld) =>
-            {
-                claimed.normalize()
-            }
-            _ => Handle::invalid(),
-        }
-    }
 }
 
 fn is_valid_service_url(url: &str) -> bool {

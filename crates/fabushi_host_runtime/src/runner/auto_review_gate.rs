@@ -110,46 +110,6 @@ impl AutoReviewGate {
         Ok(())
     }
 
-    pub fn user_instructions(&self) -> Option<AutoReviewInstructions> {
-        self.deps.instructions().filter(|instructions| {
-            !instructions.allow_instructions.is_empty()
-                || !instructions.block_instructions.is_empty()
-        })
-    }
 
-    pub fn shell_approval_identity(&self, surface: ShellApprovalSurface) -> String {
-        let generation = self
-            .shell_generation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let value = match surface {
-            ShellApprovalSurface::HostShell => generation.host_shell,
-            ShellApprovalSurface::BoxShell => generation.box_shell,
-        };
-        match surface {
-            ShellApprovalSurface::HostShell => {
-                format!("{}:{value}", surface.as_str())
-            }
-            ShellApprovalSurface::BoxShell => format!(
-                "{}:{}:{value}",
-                surface.as_str(),
-                self.deps.resolve_box_id()
-            ),
-        }
-    }
 
-    pub fn mark_shell_side_effect_start(&self, surface: ShellApprovalSurface) {
-        let mut generation = self
-            .shell_generation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match surface {
-            ShellApprovalSurface::HostShell => {
-                generation.host_shell = generation.host_shell.saturating_add(1)
-            }
-            ShellApprovalSurface::BoxShell => {
-                generation.box_shell = generation.box_shell.saturating_add(1)
-            }
-        }
-    }
 }

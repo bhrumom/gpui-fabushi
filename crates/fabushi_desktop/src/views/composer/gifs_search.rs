@@ -61,26 +61,5 @@ impl GifsSearch {
         }
     }
 
-    pub fn on_debounce_elapsed(&mut self) -> Option<String> {
-        if let SearchState::Debouncing { query } = &self.state {
-            let q = query.clone();
-            self.state = SearchState::Searching {
-                query: q.clone(),
-                offset: self.next_offset.clone(),
-            };
-            Some(q)
-        } else {
-            None
-        }
-    }
 
-    pub fn handle_results(&mut self, items: Vec<GifItem>, next_offset: Option<String>) {
-        let has_more = next_offset.is_some();
-        self.next_offset = next_offset.unwrap_or_default();
-        self.results_cache.extend(items);
-        self.state = SearchState::Completed {
-            query: self.current_query.clone(),
-            has_more,
-        };
-    }
 }

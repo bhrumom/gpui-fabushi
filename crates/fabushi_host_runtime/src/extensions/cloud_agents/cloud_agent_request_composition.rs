@@ -117,17 +117,6 @@ pub fn build_cloud_agent_user_message(
     Value::Object(message)
 }
 
-pub fn build_cloud_agent_conversation_action(user_message: Value) -> Value {
-    json!({
-        "action": {
-            "case": "userMessageAction",
-            "value": {
-                "userMessage": user_message,
-                "sendToInteractionListener": true,
-            }
-        }
-    })
-}
 
 fn trim_remote_path(pathname: &str) -> String {
     let mut normalized = pathname.trim_end_matches('/').to_string();
@@ -345,25 +334,6 @@ pub fn resolve_launch_repo_reference(
     )))
 }
 
-pub fn to_start_repo_config(config: Option<&SavedEnvironmentRepoConfig>) -> Option<Value> {
-    let config = config?;
-    if config.repos.is_empty() {
-        return None;
-    }
-    Some(json!({
-        "repos": config.repos.iter().map(|repo| {
-            let mut value = Map::new();
-            value.insert("repoUrl".into(), Value::String(repo.repo_url.clone()));
-            if let Some(id) = &repo.scm_repo_node_id {
-                value.insert("scmRepoNodeId".into(), Value::String(id.clone()));
-            }
-            if let Some(id) = &repo.git_enterprise_uuid {
-                value.insert("gitEnterpriseUuid".into(), Value::String(id.clone()));
-            }
-            Value::Object(value)
-        }).collect::<Vec<_>>()
-    }))
-}
 
 pub fn resolve_cloud_agent_environment_fields(
     repo_url: &str,

@@ -1643,18 +1643,6 @@ impl SettingsRouter {
         false
     }
 
-    /// Focuses the requested [`BillingCenterTab`] on the unified Billing Center and opens `SettingsSectionType::Billing`.
-    pub fn open_billing_tab(&mut self, tab: BillingCenterTab, cx: &mut Context<Self>) {
-        if self.prompt_billing_login_if_unauthenticated(SettingsSectionType::Billing, cx) {
-            return;
-        }
-        let billing = self.ensure_billing(cx);
-        billing.update(cx, |b, bcx| {
-            b.set_tab(tab);
-            bcx.notify();
-        });
-        self.select_nav_tab(SettingsSectionType::Billing, cx);
-    }
 
     fn sync_billing_tab_for_section(
         &mut self,

@@ -25,35 +25,84 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+fn sender_identity_from_user(u: &crate::db::schema::UserRecord) -> (String, String, bool) {
+    let name = match &u.last_name {
+        Some(ln) if !ln.trim().is_empty() => format!("{} {}", u.first_name.trim(), ln.trim()),
+        _ => u.first_name.trim().to_string(),
+    };
+    let display = if name.is_empty() {
+        u.username
+            .clone()
+            .unwrap_or_else(|| format!("User {}", u.user_id.0))
+    } else {
+        name
+    };
+    let mut initials = String::new();
+    for part in display.split_whitespace().take(2) {
+        if let Some(ch) = part.chars().next() {
+            initials.push(ch.to_ascii_uppercase());
+        }
+    }
+    if initials.is_empty() {
+        initials.push('U');
+    }
+    (display, initials, u.is_bot)
+}
+
 fn compute_sender_identity(state: &AppState, sender_id: UserId) -> (String, String, bool) {
     if let Ok(Some(u)) = state.db.get_user(sender_id) {
-        let name = match &u.last_name {
-            Some(ln) if !ln.trim().is_empty() => format!("{} {}", u.first_name.trim(), ln.trim()),
-            _ => u.first_name.trim().to_string(),
-        };
-        let display = if name.is_empty() {
-            u.username
-                .clone()
-                .unwrap_or_else(|| format!("User {}", sender_id.0))
-        } else {
-            name
-        };
-        let mut initials = String::new();
-        for part in display.split_whitespace().take(2) {
-            if let Some(ch) = part.chars().next() {
-                initials.push(ch.to_ascii_uppercase());
-            }
-        }
-        if initials.is_empty() {
-            initials.push('U');
-        }
-        (display, initials, u.is_bot)
-    } else {
-        (format!("User {}", sender_id.0), "U".to_string(), false)
+        return sender_identity_from_user(&u);
     }
+    (format!("User {}", sender_id.0), "U".to_string(), false)
 }
 
 pub fn format_message_json(state: &AppState, rec: &MessageRecord, viewer_id: UserId) -> Value {
+    format_message_json_with(state, rec, viewer_id, None)
+}
+
+struct HistoryPageCache {
+    chat_ttl: u32,
+    users: HashMap<u64, crate::db::schema::UserRecord>,
+    reactions: HashMap<i64, Vec<fabushi_proto::contracts::ReactionDetailDto>>,
+    extras: HashMap<i64, (Option<String>, Option<i64>, u32)>,
+}
+
+pub fn format_messages_json(
+    state: &AppState,
+    rows: &[MessageRecord],
+    viewer_id: UserId,
+) -> Vec<Value> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let chat_id = rows[0].chat_id;
+    let ids: Vec<MsgId> = rows.iter().map(|r| r.message_id).collect();
+    let mut sender_ids: Vec<UserId> = rows.iter().map(|r| r.sender_id).collect();
+    sender_ids.sort_by_key(|u| u.0);
+    sender_ids.dedup();
+    let cache = HistoryPageCache {
+        chat_ttl: state.db.get_chat_ttl(chat_id).unwrap_or(0),
+        users: state.db.get_users_by_ids(&sender_ids).unwrap_or_default(),
+        reactions: state
+            .db
+            .list_message_reactions_for_page(chat_id, &ids, viewer_id)
+            .unwrap_or_default(),
+        extras: state
+            .db
+            .get_message_extras_for_page(chat_id, &ids)
+            .unwrap_or_default(),
+    };
+    rows.iter()
+        .map(|r| format_message_json_with(state, r, viewer_id, Some(&cache)))
+        .collect()
+}
+
+fn format_message_json_with(
+    state: &AppState,
+    rec: &MessageRecord,
+    viewer_id: UserId,
+    cache: Option<&HistoryPageCache>,
+) -> Value {
     let item = MessagePipeline::record_to_item(rec).ok();
     let mut text = item
         .as_ref()
@@ -97,16 +146,32 @@ pub fn format_message_json(state: &AppState, rec: &MessageRecord, viewer_id: Use
         }
         None => (None, None),
     };
-    let (sender_name, sender_initials, is_bot_sender) =
-        compute_sender_identity(state, rec.sender_id);
-    let reactions = state
-        .db
-        .list_message_reactions(rec.chat_id, rec.message_id, viewer_id)
-        .unwrap_or_default();
-    let (ikb_raw, sched_ms, views) = state
-        .db
-        .get_message_extras(rec.chat_id, rec.message_id)
-        .unwrap_or((None, None, 0));
+    let (sender_name, sender_initials, is_bot_sender) = cache
+        .and_then(|c| c.users.get(&rec.sender_id.0))
+        .map(sender_identity_from_user)
+        .unwrap_or_else(|| compute_sender_identity(state, rec.sender_id));
+    let reactions = if let Some(c) = cache {
+        c.reactions
+            .get(&rec.message_id.0)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        state
+            .db
+            .list_message_reactions(rec.chat_id, rec.message_id, viewer_id)
+            .unwrap_or_default()
+    };
+    let (ikb_raw, sched_ms, views) = if let Some(c) = cache {
+        c.extras
+            .get(&rec.message_id.0)
+            .cloned()
+            .unwrap_or((None, None, 0))
+    } else {
+        state
+            .db
+            .get_message_extras(rec.chat_id, rec.message_id)
+            .unwrap_or((None, None, 0))
+    };
     let reply_markup_val: Option<Value> = rec
         .reply_markup_json
         .as_deref()
@@ -118,10 +183,11 @@ pub fn format_message_json(state: &AppState, rec: &MessageRecord, viewer_id: Use
                 .and_then(|i| i.inline_keyboard.as_ref())
                 .and_then(|k| serde_json::to_value(k).ok())
         });
-    let effective_ttl = rec
-        .ttl_seconds
-        .filter(|&v| v > 0)
-        .unwrap_or_else(|| state.db.get_chat_ttl(rec.chat_id).unwrap_or(0));
+    let effective_ttl = rec.ttl_seconds.filter(|&v| v > 0).unwrap_or_else(|| {
+        cache
+            .map(|c| c.chat_ttl)
+            .unwrap_or_else(|| state.db.get_chat_ttl(rec.chat_id).unwrap_or(0))
+    });
     let (ttl_opt, expires_at_ms) = if effective_ttl > 0 {
         (
             Some(effective_ttl),
@@ -291,10 +357,7 @@ pub async fn history_for_chat(
                     .db
                     .record_channel_message_views(ChatId(chat_id), viewer_id, &mids);
             }
-            let messages: Vec<Value> = rows
-                .iter()
-                .map(|r| format_message_json(state, r, viewer_id))
-                .collect();
+            let messages = format_messages_json(state, &rows, viewer_id);
             (StatusCode::OK, Json(json!({ "chat_id": chat_id, "messages": messages, "has_more": has_more, "pts": chat.pts, "current_pts": chat.pts }))).into_response()
         }
         Err(e) => map_client_err(e),

@@ -35,6 +35,8 @@ impl CefRuntime {
         stub_lock: Option<std::fs::File>,
         io_pipes: Option<String>,
         daily_driver: bool,
+        custom_ca_spkis: Option<String>,
+        proxy_compat_mode: bool,
         pump: Sender<crate::Event>,
         windows_sandbox_info: *mut std::ffi::c_void,
         main_args_override: Option<cef::MainArgs>,
@@ -92,11 +94,15 @@ impl CefRuntime {
                 .collect::<Vec<_>>()
                 .join(",")
         });
+        let user_data_dir = Some(profile.root.to_string_lossy().into_owned());
         let mut app = SidecarCefApp::new(
             adapter_luid.map(|(high, low)| format!("{high},{low}")),
             ext_except,
             io_pipes,
             daily_driver,
+            user_data_dir,
+            custom_ca_spkis,
+            proxy_compat_mode,
             pump,
         );
         #[cfg(target_os = "macos")]
@@ -309,6 +315,17 @@ pub fn disabled_net_features(daily_driver: bool) -> &'static [&'static str] {
     }
 }
 
+/// Extra Chromium network features disabled when running behind an HTTP egress proxy or
+/// TLS-intercepting custom CA: prevents HTTPS/SVCB DNS queries (`UseDnsHttpsSvcb`) from
+/// advertising ECH / HTTP/3 endpoints that HTTP-only or TLS-inspecting proxies reset.
+pub fn proxy_compat_disabled_features(proxy_compat_mode: bool) -> &'static [&'static str] {
+    if proxy_compat_mode {
+        &["UseDnsHttpsSvcb"]
+    } else {
+        &[]
+    }
+}
+
 wrap_app! {
     struct SidecarCefApp {
         // Chromium's `use-adapter-luid` (`HIGH,LOW`): the GPU the app's frames open on.
@@ -320,6 +337,12 @@ wrap_app! {
         io_pipes: Option<String>,
         // Opt-in daily-driver mode for non-agent human tabs.
         daily_driver: bool,
+        // Profile root passed to `--user-data-dir` when `custom_ca_spkis` is set (required by Chromium).
+        user_data_dir: Option<String>,
+        // Comma-separated Base64 SHA-256 SPKI hashes of user/system custom CAs (never global bypass).
+        custom_ca_spkis: Option<String>,
+        // True when a fixed egress proxy or custom CA is active (disables QUIC & HTTPS/SVCB).
+        proxy_compat_mode: bool,
         pump: Sender<crate::Event>,
     }
     impl App {
@@ -353,6 +376,7 @@ wrap_app! {
                     "proxy-bypass-list",
                     "host-resolver-rules",
                     "ignore-certificate-errors",
+                    "ignore-certificate-errors-spki-list",
                     "use-mock-keychain",
                     "password-store",
                     "unsafely-treat-insecure-origin-as-secure",
@@ -388,6 +412,19 @@ wrap_app! {
                     "disable-renderer-code-integrity",
                 ] {
                     cmd.remove_switch(Some(&sw.into()));
+                }
+                // Trust explicitly discovered custom CA SPKI pins (fail-closed: never global
+                // `--ignore-certificate-errors`). Chromium requires `--user-data-dir` alongside
+                // `--ignore-certificate-errors-spki-list`.
+                if let (Some(spkis), Some(udir)) = (&self.custom_ca_spkis, &self.user_data_dir) {
+                    cmd.append_switch_with_value(
+                        Some(&"user-data-dir".into()),
+                        Some(&udir.as_str().into()),
+                    );
+                    cmd.append_switch_with_value(
+                        Some(&"ignore-certificate-errors-spki-list".into()),
+                        Some(&spkis.as_str().into()),
+                    );
                 }
             }
             // Fabushi owns the window. CEF paints offscreen even when no display server is running.
@@ -455,6 +492,9 @@ wrap_app! {
             ] {
                 cmd.append_switch(Some(&sw.into()));
             }
+            if self.proxy_compat_mode {
+                cmd.append_switch(Some(&"disable-quic".into()));
+            }
             cmd.append_switch_with_value(
                 Some(&"autoplay-policy".into()),
                 Some(&"no-user-gesture-required".into()),
@@ -470,7 +510,10 @@ wrap_app! {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            for &feat in disabled_net_features(self.daily_driver) {
+            for &feat in disabled_net_features(self.daily_driver)
+                .iter()
+                .chain(proxy_compat_disabled_features(self.proxy_compat_mode))
+            {
                 if !features.contains(&feat) {
                     features.push(feat);
                 }
@@ -543,5 +586,11 @@ mod tests {
 
         assert!(hardened.contains(&"Translate"));
         assert!(!daily.contains(&"Translate"));
+    }
+
+    #[test]
+    fn proxy_compat_mode_disables_https_svcb_only_when_enabled() {
+        assert!(proxy_compat_disabled_features(false).is_empty());
+        assert_eq!(proxy_compat_disabled_features(true), &["UseDnsHttpsSvcb"]);
     }
 }

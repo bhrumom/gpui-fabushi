@@ -6,7 +6,6 @@ use super::limits::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const CONVERSATION_SUBAGENT_LIMIT: usize = 24;
 pub const CONVERSATION_SUBAGENT_STEP_LIMIT: usize = 40;
 pub const CONVERSATION_SUBAGENT_TITLE_LIMIT: usize = 300;
 pub const CONVERSATION_TRACE_STEP_LIMIT: usize = 500;

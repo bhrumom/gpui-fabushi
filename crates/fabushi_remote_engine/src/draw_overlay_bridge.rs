@@ -309,9 +309,6 @@ impl NativeDrawOverlayManager {
         self.state.read().own_taking_clicks_rects.clone()
     }
 
-    pub fn click_through_rects(&self) -> Vec<[i32; 4]> {
-        self.state.read().own_click_through_rects.clone()
-    }
 
     /// Toggles whether Fabushi's draw overlay panels are visible to ScreenCaptureKit / VLM capture.
     pub fn set_visible_to_capture(&self, visible: bool) -> EngineResult<()> {

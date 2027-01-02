@@ -10,7 +10,6 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub const MARKETPLACE_TABS: [&str; 3] = ["apps", "agents", "skills"];
 pub const SKILL_CATEGORIES: [&str; 8] = [
     "productivity",
     "documents",

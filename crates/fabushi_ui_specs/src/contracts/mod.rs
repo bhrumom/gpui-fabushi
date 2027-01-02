@@ -19,7 +19,6 @@ pub mod providers;
 pub mod queue;
 pub mod routines;
 pub mod tags;
-pub mod voice;
 pub mod workflow_ops;
 pub mod workflow_runtime;
 pub mod workflows;

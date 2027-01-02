@@ -62,18 +62,7 @@ pub struct BrowserEnvelope {
     pub image_key: Option<String>,
 }
 
-pub fn encode_envelope(envelope: &BrowserEnvelope) -> String {
-    serde_json::to_string(envelope).unwrap_or_else(|_| {
-        serde_json::json!({"text":envelope.text}).to_string()
-    })
-}
 
-pub fn decode_envelope(raw: &str) -> BrowserEnvelope {
-    serde_json::from_str::<BrowserEnvelope>(raw).unwrap_or_else(|_| BrowserEnvelope {
-        text: raw.to_string(),
-        image_key: None,
-    })
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -184,90 +173,6 @@ fn resolve_browser_target_page_url(
         .and_then(normalize_navigation_url)
 }
 
-pub fn capture_browser_review_state(
-    box_resources: &dyn RunnerBoxResourcePort,
-    display_number: u32,
-    view_id: Option<&str>,
-    tool_call_id: &str,
-) -> Result<SandBrowserReviewState, ProviderSessionError> {
-    let display_number = u16::try_from(display_number).map_err(|_| {
-        ProviderSessionError::Tool("Browser Auto-review display number is out of range".into())
-    })?;
-    let review_key = sanitize_for_box_path(tool_call_id);
-    // Auto-review runs before the browser driver upload path, so the probe
-    // scratch file must not depend on SAND_BROWSER_DRIVER_BOX_DIR existing yet.
-    let probe_path = format!("/tmp/sand-browser-review-state-{review_key}.json");
-    let probe = navigation_probe_command(display_number);
-    let shell_result = box_resources.execute_shell(RunnerBoxShellRequest {
-        command: format!("{probe} > {probe_path}"),
-        working_directory: "/workspace".into(),
-        tool_call_id: format!("{tool_call_id}:auto-review-state"),
-                is_background: false,
-                block_until_ms: None,
-    })?;
-    if shell_result.get("kind").and_then(Value::as_str) != Some("success") {
-        return Err(ProviderSessionError::Tool(
-            "Browser Auto-review could not capture the current page state.".into(),
-        ));
-    }
-    if shell_result
-        .get("exitCode")
-        .and_then(Value::as_i64)
-        .unwrap_or(-1)
-        != 0
-    {
-        return Ok(SandBrowserReviewState {
-            display_state_identity: SAND_COMPUTER_PAGE_STATE_CHROME_UNREACHABLE.into(),
-            target_page_url: None,
-        });
-    }
-    let probe_stdout = read_browser_review_text(
-        box_resources,
-        &probe_path,
-        &format!("{tool_call_id}:auto-review-probe"),
-    )?
-    .ok_or_else(|| {
-        ProviderSessionError::Tool(
-            "Browser Auto-review could not capture the current page state.".into(),
-        )
-    })?;
-    let state_path =
-        format!("{SAND_BROWSER_DRIVER_BOX_DIR}/views-{display_number}.json");
-    let state_json = read_browser_review_text(
-        box_resources,
-        &state_path,
-        &format!("{tool_call_id}:auto-review-views"),
-    )?
-    .unwrap_or_default();
-
-    let mut page_identity = parse_navigation_probe_output(&probe_stdout)
-        .into_iter()
-        .filter_map(|target| {
-            if target.get("type").and_then(Value::as_str) != Some("page") {
-                return None;
-            }
-            let id = target.get("id").and_then(Value::as_str)?;
-            let url = target
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim();
-            Some(format!("{id}\t{url}"))
-        })
-        .collect::<Vec<_>>();
-    page_identity.sort();
-    let mut hash = Sha256::new();
-    hash.update(page_identity.join("\n").as_bytes());
-    let display_state_identity = format!("{:x}", hash.finalize());
-    let target_page_url = view_id.and_then(|view_id| {
-        resolve_browser_target_page_url(&probe_stdout, &state_json, view_id)
-    });
-
-    Ok(SandBrowserReviewState {
-        display_state_identity,
-        target_page_url,
-    })
-}
 
 pub fn sanitize_for_box_path(value: &str) -> String {
     let cleaned = value
@@ -286,22 +191,7 @@ fn screenshot_cache() -> &'static Mutex<VecDeque<(String, String)>> {
     CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-pub fn stash_screenshot(image_b64: impl Into<String>) -> String {
-    let key = format!("shot-{}-{}", now_ms(), next_screenshot_nonce());
-    if let Ok(mut cache) = screenshot_cache().lock() {
-        while cache.len() >= PENDING_SCREENSHOT_CAP {
-            cache.pop_front();
-        }
-        cache.push_back((key.clone(), image_b64.into()));
-    }
-    key
-}
 
-pub fn take_stashed_screenshot(key: &str) -> Option<String> {
-    let mut cache = screenshot_cache().lock().ok()?;
-    let index = cache.iter().position(|(candidate, _)| candidate == key)?;
-    cache.remove(index).map(|(_, image)| image)
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -334,50 +224,6 @@ pub struct BrowserReviewAction {
     pub file_path: Option<String>,
 }
 
-pub fn to_browser_review_action(
-    op: &str,
-    args: &Map<String, Value>,
-    default_view_id: &str,
-) -> BrowserReviewAction {
-    BrowserReviewAction {
-        op: op.to_string(),
-        view_id: string_ref(args, "viewId")
-            .unwrap_or(default_view_id)
-            .to_string(),
-        url: string_field(args, "url"),
-        r#ref: string_field(args, "ref"),
-        element: string_field(args, "element"),
-        text: string_field(args, "text"),
-        value: string_field(args, "value"),
-        values: string_array(args, "values"),
-        key: string_field(args, "key"),
-        cdp_method: (op == "cdp").then(|| string_field(args, "method")).flatten(),
-        cdp_params: if op == "cdp" {
-            args.get("params").map(Value::to_string)
-        } else {
-            None
-        },
-        tabs_action: (op == "tabs").then(|| string_field(args, "action")).flatten(),
-        tab_index: if op == "tabs" {
-            args.get("index").and_then(Value::as_f64)
-        } else {
-            None
-        },
-        x: args.get("x").and_then(Value::as_f64),
-        y: args.get("y").and_then(Value::as_f64),
-        source_ref: string_field(args, "sourceRef"),
-        target_ref: string_field(args, "targetRef"),
-        target_x: args.get("targetX").and_then(Value::as_f64),
-        target_y: args.get("targetY").and_then(Value::as_f64),
-        new_tab: args.get("newTab").and_then(Value::as_bool),
-        submit: args.get("submit").and_then(Value::as_bool),
-        clear: args.get("clear").and_then(Value::as_bool),
-        double_click: args.get("doubleClick").and_then(Value::as_bool),
-        button: string_field(args, "button"),
-        modifiers: string_array(args, "modifiers"),
-        file_path: string_field(args, "filePath"),
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserToolSchema {
@@ -656,37 +502,9 @@ impl ProductionBrowserToolExecutor {
         }
     }
 
-    pub fn with_auto_review_callback(
-        mut self,
-        callback: BrowserAutoReviewCallback,
-    ) -> Self {
-        self.auto_review = Some(callback);
-        self
-    }
 
-    pub fn with_persist_image_callback(
-        mut self,
-        callback: BrowserPersistImageCallback,
-    ) -> Self {
-        self.persist_image = Some(callback);
-        self
-    }
 
-    pub fn with_possible_navigation_callback(
-        mut self,
-        callback: BrowserPossibleNavigationCallback,
-    ) -> Self {
-        self.on_possible_navigation = Some(callback);
-        self
-    }
 
-    pub fn with_shell_safety_callback(
-        mut self,
-        callback: BrowserShellSafetyCallback,
-    ) -> Self {
-        self.shell_safety = Some(callback);
-        self
-    }
 
     fn execute_shell(
         &self,

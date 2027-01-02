@@ -358,28 +358,6 @@ fn dsml_compat_function_calls(
     )
 }
 
-pub fn run_codex_direct_responses(
-    transport: &mut dyn CodexDirectTransport,
-    options: &CodexDirectOptions,
-    execute_tool: &mut dyn FnMut(
-        &CodexDirectTool,
-        Value,
-        &str,
-    ) -> Result<Value, CodexDirectError>,
-    on_text_delta: &mut dyn FnMut(&str, &str),
-) -> Result<CodexDirectResult, CodexDirectError> {
-    let mut ignore_checkpoint =
-        |_checkpoint: &CodexDirectCheckpoint| Ok(());
-    run_codex_direct_responses_with_lifecycle(
-        transport,
-        options,
-        None,
-        execute_tool,
-        on_text_delta,
-        &mut ignore_checkpoint,
-        &|| false,
-    )
-}
 
 pub fn run_codex_direct_responses_with_cancel(
     transport: &mut dyn CodexDirectTransport,

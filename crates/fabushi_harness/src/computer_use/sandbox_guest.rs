@@ -591,10 +591,6 @@ impl super::vm_sandbox::LocalSandboxManager {
         }))
     }
 
-    /// Removes and zeroizes the host-stored `fabushi-guestd` token binding for `sandbox_id`.
-    pub fn remove_guest_binding(&self, sandbox_id: &str) -> bool {
-        self.guest_bindings.remove(sandbox_id)
-    }
 
     /// Returns non-secret guestd endpoint info for `sandbox_id` if registered.
     pub fn guest_binding_info(&self, sandbox_id: &str) -> Option<SandboxGuestInfo> {

@@ -299,24 +299,6 @@ impl SettingsComputersSections {
         }
     }
 
-    pub fn replace_and_mark_input(
-        &mut self,
-        new_text: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
-        self.ensure_form_inputs(cx);
-        let commit = self
-            .active_controller()
-            .cloned()
-            .and_then(|c| c.update(cx, |ctrl, _| ctrl.handle_replace_and_mark(new_text)));
-        if let Some(txt) = commit.as_ref() {
-            if let Some(dst) = self.active_field_mut() {
-                dst.push_str(txt);
-            }
-        }
-        cx.notify();
-        commit
-    }
 
     pub fn set_ime_preedit(&mut self, preedit: Option<&str>, cx: &mut Context<Self>) {
         self.ensure_form_inputs(cx);

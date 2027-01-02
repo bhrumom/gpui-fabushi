@@ -353,40 +353,5 @@ pub struct HtmlProvenanceMarker {
     pub size: usize,
 }
 
-pub fn validate_provenance_row(row: &GeneratedHtmlProvenanceRow) -> Option<HtmlProvenanceMarker> {
-    if row.kind == "trusted-generated-html" && row.version == 1 {
-        Some(HtmlProvenanceMarker {
-            sha256: row.sha256.clone(),
-            size: row.size_bytes.max(0) as usize,
-        })
-    } else {
-        None
-    }
-}
 
-pub fn filter_stale_provenance_rows(rows: &[GeneratedHtmlProvenanceRow]) -> Vec<GeneratedHtmlProvenanceRow> {
-    let mut stale = Vec::new();
-    for row in rows {
-        let path = Path::new(&row.realpath);
-        let meta = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(_) => {
-                stale.push(row.clone());
-                continue;
-            }
-        };
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            stale.push(row.clone());
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() != 1 {
-                stale.push(row.clone());
-            }
-        }
-    }
-    stale
-}
 

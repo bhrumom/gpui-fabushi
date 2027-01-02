@@ -524,19 +524,6 @@ impl OpenBotWorkspaceShell {
         self.hydrate_workflows_live();
     }
 
-    /// Opens the unified Automations Studio (`列表与历史`) view and optionally focuses a specific workflow ID.
-    pub fn open_automations_studio(&mut self, select_workflow_id: Option<&str>) {
-        self.workflow_canvas.view_mode = WorkflowStudioViewMode::Automations;
-        self.open_workflows_page();
-        if let Some(wf_id) = select_workflow_id {
-            let trimmed = wf_id.trim();
-            if !trimmed.is_empty() {
-                self.automations_studio.create_draft.open = false;
-                self.automations_studio.selected_id = Some(trimmed.to_string());
-                self.automations_studio.sync_detail_draft_from_selected(true);
-            }
-        }
-    }
 
     /// Executes an interactive Workflows Studio action, honoring the active Dual-View mode
     /// (`画布编排` ↔ `列表与历史`) and keeping Canvas + Automations Studio synchronized.
@@ -907,15 +894,6 @@ impl OpenBotWorkspaceShell {
         false
     }
 
-    /// Dispatches an [`AutomationStudioAction`] from an external host surface into the workspace
-    /// automation state.
-    pub fn dispatch_automation_action(
-        &mut self,
-        action: AutomationStudioAction,
-        cx: &mut Context<Self>,
-    ) {
-        self.on_automation_studio_action(action, cx);
-    }
 
     fn on_automation_studio_action(
         &mut self,

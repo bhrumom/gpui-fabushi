@@ -66,13 +66,6 @@ pub enum ImageProcessorOperation {
     BmpToPng,
 }
 
-/// Request for image processing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ImageProcessorRequest {
-    pub input_bytes: Vec<u8>,
-    pub limits: Option<ImageProcessorPixelLimits>,
-    pub operation: ImageProcessorOperation,
-}
 
 /// XML attribute value escaping helper (&, <, >, ", ').
 pub fn escape_xml_attr(s: &str) -> String {
@@ -311,21 +304,4 @@ pub struct FinalizedPromptImages {
     pub fact_indexes: Vec<Option<usize>>,
 }
 
-/// Finalizes runtime prompt image entries, preserving fact ownership.
-pub fn finalize_runtime_prompt_images(entries: &[RuntimePromptImageEntry]) -> FinalizedPromptImages {
-    FinalizedPromptImages {
-        images: entries.iter().map(|e| e.image_url.clone()).collect(),
-        fact_indexes: entries.iter().map(|e| e.fact_index).collect(),
-    }
-}
 
-/// Reads prompt image fact indexes from a finalized bundle.
-pub fn read_runtime_prompt_image_fact_indexes(
-    bundle: &FinalizedPromptImages,
-) -> Option<Vec<Option<usize>>> {
-    if bundle.images.is_empty() {
-        None
-    } else {
-        Some(bundle.fact_indexes.clone())
-    }
-}

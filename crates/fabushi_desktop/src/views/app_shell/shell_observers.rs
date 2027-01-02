@@ -673,30 +673,6 @@ impl AppShell {
         .detach();
     }
 
-    /// Triggers an immediate WebSocket reconnect, wakes the offline outbox worker,
-    /// and resets backoff/error display state on `WindowConnectingWidget`.
-    pub fn trigger_manual_reconnect(&mut self, cx: &mut Context<Self>) {
-        self.window_runtime
-            .connecting_widget
-            .set_retry_state(0, None);
-        self.window_runtime.connecting_widget.set_last_error(None);
-        let _ = self
-            .window_runtime
-            .connecting_widget
-            .take_reconnect_requested();
-        self.client.ws_transport.stop();
-        self.client.ws_transport.start();
-        self.client.outbox_worker().wake();
-        self.flush_pending_local_bot_archives(cx);
-        self.window_runtime
-            .set_connection_status(BannerConnectionStatus::Connecting, None);
-        self.sync_connecting_widget_outbox_count();
-        self.schedule_connecting_banner_grace_refresh(cx);
-        if self.is_authenticated && !self.session_sync.ws_stream_started {
-            self.start_ws_inbound_stream(cx);
-        }
-        cx.notify();
-    }
 
     fn observe_drawer_and_modal_entities(&self, cx: &mut Context<Self>) {
         let mut prev_drawer_open = false;

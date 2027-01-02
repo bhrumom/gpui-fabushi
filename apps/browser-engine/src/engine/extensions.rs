@@ -562,6 +562,7 @@ impl EngineManager {
             self.downloads.clone(),
             None,
             diagnostics,
+            self.custom_ca.clone(),
             null_out.clone(),
             self.events.clone(),
         );

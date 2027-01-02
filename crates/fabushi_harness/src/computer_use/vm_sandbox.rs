@@ -630,46 +630,6 @@ impl LocalSandboxManager {
             })
     }
 
-    /// Creates, starts, and verifies readiness probes for a local VM or container sandbox.
-    pub async fn create_and_start(
-        &self,
-        spec: &LocalSandboxSpec,
-    ) -> Result<LocalSandboxInstance, SandboxError> {
-        spec.validate()?;
-        let binary = self.resolve_runtime_binary(spec.runtime)?;
-        let gvisor_available = Self::probe_runtimes().has_gvisor();
-        let (_, create_args) = Self::build_create_argv(spec, gvisor_available)?;
-        let create_out = run_supervised_cli(&binary, &create_args, self.command_timeout).await?;
-
-        if matches!(
-            spec.runtime,
-            SandboxRuntimeKind::LumeMacOs | SandboxRuntimeKind::LumeLinux
-        ) {
-            let (_, run_args) = Self::build_run_argv(spec.runtime, &spec.name)?;
-            let _ = run_supervised_cli(&binary, &run_args, self.command_timeout).await?;
-        }
-
-        Self::verify_readiness_probes(&spec.readiness_probes).await?;
-        let id = create_out
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(|line| bounded_diag_snippet(line, 96))
-            .unwrap_or_else(|| spec.name.clone());
-        let ssh_port = spec.ports.iter().find(|(_, g)| *g == 22).map(|(h, _)| *h);
-        let vnc_port = spec.ports.iter().find(|(_, g)| *g == 5900).map(|(h, _)| *h);
-
-        Ok(LocalSandboxInstance {
-            id,
-            name: spec.name.clone(),
-            runtime: spec.runtime,
-            phase: LocalSandboxPhase::Running,
-            ip_address: Some("127.0.0.1".to_string()),
-            ssh_port,
-            vnc_port,
-            created_at_ms: Utc::now().timestamp_millis(),
-        })
-    }
 
     /// Stops a running sandbox instance cleanly.
     pub async fn stop(

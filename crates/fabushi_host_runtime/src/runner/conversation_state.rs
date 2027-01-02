@@ -235,30 +235,6 @@ impl ContextWindowTracker {
         self.by_model.get(model_id).copied()
     }
 
-    pub fn sanitize_extended_usage(
-        &mut self,
-        usage: &Value,
-        model_id: &str,
-    ) -> SanitizedExtendedUsage {
-        let count = |field: &str| {
-            usage
-                .get(field)
-                .and_then(Value::as_f64)
-                .map(to_safe_usage_count)
-                .unwrap_or_default()
-        };
-        let max_tokens = count("maxTokens");
-        if max_tokens > 0 {
-            self.by_model.insert(model_id.to_string(), max_tokens);
-        }
-        SanitizedExtendedUsage {
-            input_tokens: count("inputTokens"),
-            output_tokens: count("outputTokens"),
-            cache_read_tokens: count("cacheReadTokens"),
-            cache_write_tokens: count("cacheWriteTokens"),
-            max_tokens,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,16 +250,6 @@ pub struct FullStreamSanitizer {
 }
 
 impl FullStreamSanitizer {
-    pub fn accept_error(&mut self, error: impl Into<String>) -> StreamSanitizerItem<()> {
-        if self.deferred_error.is_none() {
-            self.deferred_error = Some(error.into());
-            StreamSanitizerItem::DeferredError(
-                self.deferred_error.clone().unwrap_or_default(),
-            )
-        } else {
-            StreamSanitizerItem::Suppressed
-        }
-    }
 
     pub fn accept_value<T>(&self, value: T) -> StreamSanitizerItem<T> {
         if self.deferred_error.is_some() {
@@ -331,28 +297,7 @@ impl ResolvedModelTracker {
             .map(|(_, model)| model.as_str())
     }
 
-    pub fn begin_request(&mut self, requested_model: &str) -> ModelResolutionTicket {
-        self.sequence = self.sequence.saturating_add(1);
-        ModelResolutionTicket {
-            requested_model: requested_model.to_string(),
-            sequence: self.sequence,
-        }
-    }
 
-    pub fn accept_resolution(&mut self, ticket: &ModelResolutionTicket, model_id: &str) -> bool {
-        let prior = self
-            .accepted
-            .get(&ticket.requested_model)
-            .map(|(sequence, _)| *sequence);
-        if prior.is_some_and(|sequence| sequence >= ticket.sequence) {
-            return false;
-        }
-        self.accepted.insert(
-            ticket.requested_model.clone(),
-            (ticket.sequence, model_id.to_string()),
-        );
-        true
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

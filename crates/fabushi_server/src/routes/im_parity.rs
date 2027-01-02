@@ -9,7 +9,7 @@ use crate::messaging::permissions::{
 };
 use crate::messaging::pipeline::MessagePipeline;
 use crate::messaging::workers::deliver_scheduled_row;
-use crate::routes::messages::format_message_json;
+use crate::routes::messages::{format_message_json, format_messages_json};
 use crate::routes::privacy::{PrivacyCategory, evaluate_privacy_rule};
 use crate::routes::{
     broadcast_chat_event, broadcast_chat_pts, check_active_membership, err_resp, map_client_err,
@@ -1191,10 +1191,7 @@ async fn channel_post_comments(
         .db
         .list_discussion_comments(disc_cid, disc_mid, auth.user_id, limit)
         .unwrap_or_default();
-    let comments: Vec<Value> = rows
-        .iter()
-        .map(|r| format_message_json(&state, r, auth.user_id))
-        .collect();
+    let comments = format_messages_json(&state, &rows, auth.user_id);
     let total = comments.len();
     (
         StatusCode::OK,
@@ -2688,10 +2685,7 @@ async fn shared_media_list(
     {
         Ok((rows, has_more, total)) => {
             let next_before_id = rows.last().map(|r| r.message_id.0);
-            let items: Vec<Value> = rows
-                .iter()
-                .map(|r| format_message_json(&state, r, auth.user_id))
-                .collect();
+            let items = format_messages_json(&state, &rows, auth.user_id);
             (
                 StatusCode::OK,
                 Json(json!({

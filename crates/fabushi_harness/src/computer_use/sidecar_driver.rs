@@ -476,28 +476,6 @@ impl CuaDriverEmbeddedProcess {
         self.stderr_ring.lock().snapshot()
     }
 
-    /// Polls until the sidecar's private UDS accepts connections (hardening permissions to `0600`).
-    pub async fn wait_for_socket_ready(&self, timeout: Duration) -> Result<(), SidecarDriverError> {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            #[cfg(unix)]
-            if self.socket_path.exists() {
-                enforce_socket_0600(&self.socket_path);
-                if tokio::net::UnixStream::connect(&self.socket_path).await.is_ok() {
-                    return Ok(());
-                }
-            }
-            #[cfg(not(unix))]
-            if self.socket_path.exists() {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-        Err(SidecarDriverError::SocketTimeout {
-            path: self.socket_path.clone(),
-            timeout_ms: timeout.as_millis() as u64,
-        })
-    }
 
     /// Gracefully terminates the entire sidecar process group (`SIGTERM` then `SIGKILL`) and
     /// cleans up its private UDS file.

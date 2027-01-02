@@ -301,9 +301,6 @@ impl FabushiBotsOps {
         })
     }
 
-    pub fn set_usage_limit_continue(&self, enabled: bool) {
-        *self.usage_limit_continue.lock() = enabled;
-    }
 
     pub fn usage_limit_continue(&self) -> bool {
         *self.usage_limit_continue.lock()

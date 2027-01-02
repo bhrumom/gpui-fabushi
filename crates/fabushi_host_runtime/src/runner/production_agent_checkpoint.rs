@@ -91,22 +91,6 @@ pub struct TextTurnCheckpointArtifacts {
     pub state_bytes: Vec<u8>,
 }
 
-pub fn build_text_turn_checkpoint(
-    prior_state_bytes: &[u8],
-    user_text: &str,
-    message_id: &str,
-    request_id: Option<&str>,
-    assistant_content: &str,
-) -> TextTurnCheckpointArtifacts {
-    build_text_turn_checkpoint_with_rich_text(
-        prior_state_bytes,
-        user_text,
-        None,
-        message_id,
-        request_id,
-        assistant_content,
-    )
-}
 
 pub fn build_text_turn_checkpoint_with_rich_text(
     prior_state_bytes: &[u8],

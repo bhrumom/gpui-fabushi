@@ -5,8 +5,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-pub const RUNNER_UNATTACHED_MESSAGE: &str =
-    "Sand agent runner factory is not attached.";
 
 pub type TranscriptEntry = Value;
 
@@ -67,6 +65,3 @@ pub fn transcript_entry_id(entry: &TranscriptEntry) -> Option<&str> {
     entry.get("id").and_then(Value::as_str)
 }
 
-pub fn transcript_entry_kind(entry: &TranscriptEntry) -> Option<&str> {
-    entry.get("kind").and_then(Value::as_str)
-}

@@ -41,6 +41,3 @@ pub fn event_family_for_channel(channel: &str) -> &str {
     coordinator_event_family_for_sse_channel(channel).unwrap_or(channel)
 }
 
-pub fn is_known(family: &str) -> bool {
-    sse_channel_for_family(family).is_some()
-}

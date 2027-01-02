@@ -9,7 +9,6 @@
 use serde::{Deserialize, Serialize};
 
 pub const MODEL_SELECTION_LOCKED_MESSAGE: &str = "Model selection is locked for this session.";
-pub const SESSION_PLACEMENT_CHANGED_MESSAGE: &str = "Session placement changed; retry model selection.";
 pub const SESSION_CONFLICT_MESSAGE: &str = "Model change was not applied because the session changed. Retry.";
 pub const MODEL_NOT_IN_CATALOG_MESSAGE: &str =
     "Model selection is not present in the canonical model catalog.";
@@ -221,14 +220,6 @@ pub enum ApplySessionModelSelectionResult {
     },
 }
 
-/// Formats a model switch notification message.
-pub fn format_model_switch_event(provider: &str, model: &str, alias: Option<&str>) -> String {
-    let label = format!("{provider}/{model}");
-    match alias {
-        Some(a) => format!("Model switched to {a} ({label})."),
-        None => format!("Model switched to {label}."),
-    }
-}
 
 /// Normalizes model key from provider and model id.
 pub fn model_key(provider: &str, model: &str) -> String {

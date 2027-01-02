@@ -359,10 +359,6 @@ impl TrajectoryStore {
         self.ffmpeg_available.load(Ordering::Relaxed)
     }
 
-    /// Updates cached `ffmpeg` availability flag (for example after an async host probe).
-    pub fn set_ffmpeg_available(&self, available: bool) {
-        self.ffmpeg_available.store(available, Ordering::Relaxed);
-    }
 
     /// Starts a new trajectory bound to an optional `chat_id` and `node_id`.
     pub fn start_trajectory(

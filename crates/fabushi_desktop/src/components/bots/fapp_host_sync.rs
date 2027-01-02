@@ -78,9 +78,6 @@ impl FappServerEndpoints {
         }
     }
 
-    pub fn catalog_url(&self) -> String {
-        format!("{}/api/v1/fabushi/apps/catalog", self.base_url)
-    }
 
     pub fn catalog_item_url(&self, app_id: &str) -> Result<String, String> {
         let id = validate_endpoint_app_id(app_id)?;
@@ -96,9 +93,6 @@ impl FappServerEndpoints {
         ))
     }
 
-    pub fn installed_state_url(&self) -> String {
-        format!("{}/api/v1/fabushi/apps/installed", self.base_url)
-    }
 
     pub fn sync_storage_url(&self, app_id: &str, since_rev: Option<u64>) -> Result<String, String> {
         let id = validate_endpoint_app_id(app_id)?;
@@ -234,58 +228,6 @@ impl DesktopFappSyncCoordinator {
         )
     }
 
-    /// Downloads a `.fapp` bundle via SSRF-hardened [`SafeHttpClient`] (with DNS/private-IP
-    /// revalidation, zero unchecked redirects, and bounded streaming cap `<= 64 MiB`),
-    /// verifies `X-Fabushi-Package-Sha256`, and runs the transactional installer + Permission Diff Gate.
-    pub async fn download_and_install_from_server(
-        &self,
-        endpoints: &FappServerEndpoints,
-        app_id: &str,
-        version: &str,
-        bearer_token: Option<&str>,
-        pin_nav_rail: bool,
-    ) -> Result<DesktopFappInstallResult, String> {
-        if self.host.is_offline_mode() {
-            return Err("Desktop host is in offline mode".to_string());
-        }
-        let url = endpoints.package_download_url(app_id, version)?;
-        let client =
-            SafeHttpClient::default_pooled().map_err(|e| format!("http policy init: {e}"))?;
-        let mut headers = HeaderMap::new();
-        if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
-            let val = HeaderValue::from_str(&format!("Bearer {tok}"))
-                .map_err(|e| format!("invalid bearer token header: {e}"))?;
-            headers.insert(AUTHORIZATION, val);
-        }
-        let hdrs_opt = if headers.is_empty() {
-            None
-        } else {
-            Some(headers)
-        };
-        let resp = client
-            .send_once(
-                reqwest::Method::GET,
-                &url,
-                hdrs_opt,
-                None,
-                MAX_FAPP_COMPRESSED_BYTES,
-            )
-            .await
-            .map_err(|e| format!("safe download {url}: {e}"))?;
-        if !resp.status.is_success() {
-            return Err(format!("server returned HTTP {} for {url}", resp.status));
-        }
-        let header_sha = extract_package_sha256_header(&resp.headers)?;
-
-        self.install_downloaded_package_verified_with_version(
-            app_id,
-            Some(version),
-            &resp.body,
-            header_sha.as_deref(),
-            pin_nav_rail,
-        )
-        .map_err(|e| e.to_string())
-    }
 
     /// Performs a local-first bidirectional `storage.sync` LWW delta merge for `app_id`.
     pub fn apply_remote_sync_deltas(
@@ -305,27 +247,6 @@ impl DesktopFappSyncCoordinator {
         Ok((report, outbound))
     }
 
-    /// Queries `/api/v1/fabushi/apps/catalog` via `FabushiClient` for desktop-compatible `.fapp` apps.
-    pub async fn fetch_remote_catalog(
-        &self,
-        client: &fabushi_client::TelegramClient,
-        query_text: Option<String>,
-        category: Option<String>,
-    ) -> Result<fabushi_proto::miniapp_package_contracts::AppCatalogResponse, String> {
-        if self.host.is_offline_mode() {
-            return Err("Desktop host is in offline mode".to_string());
-        }
-        let query = fabushi_client::net::FappCatalogQuery {
-            q: query_text,
-            category,
-            platform: Some(fabushi_proto::miniapp_package_contracts::AppPlatform::Desktop),
-            trust_tier: None,
-        };
-        client
-            .list_fapp_catalog(&query)
-            .await
-            .map_err(|e| format!("list_fapp_catalog failed: {e}"))
-    }
 
     /// Downloads a `.fapp` package through `FabushiClient::download_fapp_package` (which verifies
     /// `X-Fabushi-Package-Sha256` in constant time) and installs it via the Permission Diff Gate.
@@ -355,88 +276,5 @@ impl DesktopFappSyncCoordinator {
         .map_err(|e| e.to_string())
     }
 
-    /// Pulls cross-device desired-state from `/api/v1/fabushi/apps/installed`, computes the
-    /// reconciliation plan, and pushes local desired states back when `push_local` is true.
-    pub async fn sync_desired_states_via_client(
-        &self,
-        client: &fabushi_client::TelegramClient,
-        push_local: bool,
-    ) -> Result<DesiredStateReconcilePlan, String> {
-        if self.host.is_offline_mode() {
-            return Err("Desktop host is in offline mode".to_string());
-        }
-        let remote_resp = client
-            .get_installed_fapp_apps()
-            .await
-            .map_err(|e| format!("get_installed_fapp_apps failed: {e}"))?;
-        let remote_harness: Vec<InstalledAppDesiredState> = remote_resp
-            .apps
-            .iter()
-            .filter_map(|p| {
-                serde_json::to_value(p)
-                    .ok()
-                    .and_then(|v| serde_json::from_value(v).ok())
-            })
-            .collect();
-        let plan = self.plan_desired_state_reconcile(&remote_harness);
 
-        if push_local {
-            let local_states = self
-                .host
-                .export_desired_states()
-                .map_err(|e| format!("export local desired states: {e}"))?;
-            let proto_apps: Vec<
-                fabushi_proto::miniapp_package_contracts::InstalledAppDesiredState,
-            > = local_states
-                .iter()
-                .filter_map(|s| {
-                    serde_json::to_value(s)
-                        .ok()
-                        .and_then(|v| serde_json::from_value(v).ok())
-                })
-                .collect();
-            let req = fabushi_proto::miniapp_package_contracts::UpsertInstalledAppsRequest {
-                base_revision: remote_resp.revision,
-                apps: proto_apps,
-            };
-            let _ = client
-                .upsert_installed_fapp_apps(&req)
-                .await
-                .map_err(|e| format!("upsert_installed_fapp_apps failed: {e}"))?;
-        }
-        Ok(plan)
-    }
-
-    /// Performs a full pull + LWW merge + push `storage.sync` cycle for `app_id` via `FabushiClient`.
-    pub async fn sync_app_storage_via_client(
-        &self,
-        client: &fabushi_client::TelegramClient,
-        app_id: &str,
-        since_rev: u64,
-    ) -> Result<SyncMergeReport, String> {
-        if self.host.is_offline_mode() {
-            return Err("Desktop host is in offline mode".to_string());
-        }
-        let pulled_proto = client
-            .pull_fapp_sync_deltas(app_id, since_rev)
-            .await
-            .map_err(|e| format!("pull_fapp_sync_deltas failed: {e}"))?;
-        let pulled_val =
-            serde_json::to_value(&pulled_proto).map_err(|e| format!("encode pulled batch: {e}"))?;
-        let pulled_harness: AppSyncDeltaBatch =
-            serde_json::from_value(pulled_val).map_err(|e| format!("decode pulled batch: {e}"))?;
-        let (report, outbound) = self.apply_remote_sync_deltas(app_id, &pulled_harness, since_rev)?;
-        if !outbound.entries.is_empty() {
-            let out_val = serde_json::to_value(&outbound)
-                .map_err(|e| format!("encode outbound batch: {e}"))?;
-            let out_proto: fabushi_proto::miniapp_package_contracts::AppSyncDeltaBatch =
-                serde_json::from_value(out_val)
-                    .map_err(|e| format!("decode outbound batch: {e}"))?;
-            let _ = client
-                .push_fapp_sync_deltas(app_id, &out_proto)
-                .await
-                .map_err(|e| format!("push_fapp_sync_deltas failed: {e}"))?;
-        }
-        Ok(report)
-    }
 }

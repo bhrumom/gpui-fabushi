@@ -394,10 +394,6 @@ impl RamFappMountStore {
             guard.pinned_keys.push(key);
         }
     }
-    pub fn unpin_app(&self, app_id: &str) {
-        let key = Self::normalize_key(app_id);
-        self.inner.lock().pinned_keys.retain(|k| k != &key);
-    }
     pub fn pinned_apps(&self) -> Vec<String> { self.inner.lock().pinned_keys.clone() }
 
     pub fn get(&self, app_id: &str) -> Option<Arc<RamMountedApp>> {
@@ -608,28 +604,6 @@ impl RamFappMountStore {
         .map_err(|e| format!("ram fapp mount join error: {e}"))?
     }
 
-    /// Fast-path async mount for SHA-256-matched persistent disk cache hits that already passed
-    /// full verification under the exact same [`FappVerificationPolicy::policy_fingerprint`].
-    /// Falls back transparently to full [`inspect_and_verify_fapp`] on any mismatch or error.
-    pub async fn mount_trusted_cached_fapp_bytes_async(
-        self: &Arc<Self>,
-        expected_app_id: Option<String>,
-        raw_fapp_bytes: Vec<u8>,
-        expected_package_sha256: String,
-        fallback_policy: FappVerificationPolicy,
-    ) -> Result<RamMountedAppSummary, String> {
-        let store = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let verified = match unpack_trusted_cached_fapp(&raw_fapp_bytes, &expected_package_sha256) {
-                Ok(pkg) => pkg,
-                Err(_) => inspect_and_verify_fapp(&raw_fapp_bytes, &fallback_policy)
-                    .map_err(|e| format!("ram fapp verification failed: {e}"))?,
-            };
-            store.mount_verified_fapp_package(expected_app_id.as_deref(), verified)
-        })
-        .await
-        .map_err(|e| format!("ram fapp trusted mount join error: {e}"))?
-    }
 
     /// Single-hash async mount reusing [`PreHashedFappBytes`] without rehashing the whole ZIP.
     pub async fn mount_ram_fapp_prehashed_async(

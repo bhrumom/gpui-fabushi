@@ -492,3 +492,30 @@ fn canonical_fabushi_keyring_service_and_unix_0600_nofollow_hardening() {
         );
     }
 }
+
+#[test]
+fn reopening_vault_with_a_different_master_key_fails_closed_and_preserves_data() {
+    let dir = TempDir::new().expect("temp dir");
+    let db_path = dir.path().join("vault.db");
+    let original = FileMasterKeyStore::new(dir.path().join("original.key"));
+    let other = FileMasterKeyStore::new(dir.path().join("other.key"));
+    let origin = "https://app.example.com";
+
+    let id = CredentialVault::open(&db_path, &original)
+        .expect("create vault")
+        .store_credential(origin, "alice", "correct-horse", None, None, None)
+        .expect("store credential")
+        .credential_id;
+
+    let err = CredentialVault::open(&db_path, &other)
+        .expect("schema opens without decrypting rows")
+        .decrypt_for_origin(&id, origin, None)
+        .err()
+        .expect("wrong master key must not decrypt");
+    assert!(matches!(err, BotBrowserError::Crypto(_)));
+
+    CredentialVault::open(&db_path, &original)
+        .expect("reopen with the original key")
+        .decrypt_for_origin(&id, origin, None)
+        .expect("original key still decrypts after a wrong-key attempt");
+}

@@ -107,19 +107,6 @@ pub struct UserAutomationAppRecord {
     pub last_run_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutomationAppRunRecord {
-    pub run_id: i64,
-    pub app_id: String,
-    pub user_id: i64,
-    pub version: String,
-    pub success: bool,
-    pub steps_executed: i64,
-    pub total_duration_ms: i64,
-    pub used_llm: bool,
-    pub error: Option<String>,
-    pub recorded_at_ms: i64,
-}
 
 #[derive(Debug, Clone)]
 pub enum PublishAutomationAppOutcome {

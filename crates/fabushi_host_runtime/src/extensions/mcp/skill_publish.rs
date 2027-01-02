@@ -73,10 +73,6 @@ impl SandSkillPublishService {
         let library = GlobalWorkflowLibrary::new(get_global_workflows_dir(&sand_root_dir));
         Self { sand_root_dir, client, plugin_skills, library, log: None, report_edge_failed: None }
     }
-    pub fn with_log(mut self, log: Arc<dyn Fn(String) + Send + Sync>) -> Self { self.log = Some(log); self }
-    pub fn with_edge_reporter(mut self, reporter: Arc<dyn Fn(SkillPublishEdgeFailure) + Send + Sync>) -> Self {
-        self.report_edge_failed = Some(reporter); self
-    }
     pub fn library(&self) -> &GlobalWorkflowLibrary { &self.library }
 
     pub fn list_targets(&self) -> PublishTargetsResult {

@@ -597,6 +597,13 @@ def build_macos_app_bundle(
     dest_bin = macos_dir / binary_name
     shutil.copy2(source_bin, dest_bin)
     os.chmod(dest_bin, 0o755)
+    # Gate 6.7 packaged_accepted artifacts still name the compatibility binary
+    # dist/Fabushi.app/Contents/MacOS/fabushi_desktop. Keep that anchor beside
+    # the historical gpui_telegram_desktop executable.
+    if binary_name != "fabushi_desktop":
+        compat_bin = macos_dir / "fabushi_desktop"
+        shutil.copy2(source_bin, compat_bin)
+        os.chmod(compat_bin, 0o755)
 
     # 1b. Copy CLI & daemon helper binaries into Contents/Helpers/
     for helper_bin in helper_bins or []:

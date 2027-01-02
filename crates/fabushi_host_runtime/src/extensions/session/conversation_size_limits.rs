@@ -54,11 +54,6 @@ pub fn pin_conversation_gc(enabled: bool) {
     PINNED_CONVERSATION_GC_ENABLED.store(enabled, Ordering::Release);
 }
 
-pub fn pin_conversation_gc_reporter(reporter: Option<ConversationGcReporter>) {
-    if let Ok(mut slot) = gc_reporter_slot().write() {
-        *slot = reporter;
-    }
-}
 
 pub fn current_conversation_size_limits() -> ConversationSizeLimits {
     let reader = limits_reader_slot()

@@ -724,9 +724,6 @@ impl ScreenCaptureEngine {
         self.abr.read().settings().clone()
     }
 
-    pub fn observe_network_metrics(&self, sample: NetworkMetricsSample) -> AbrDecision {
-        self.abr.write().observe(sample)
-    }
 
     pub fn telemetry_snapshot(
         &self,
@@ -1276,10 +1273,6 @@ impl ScreenCaptureEngine {
         self.capture_screen(display_index, format)
     }
 
-    pub fn invalidate_cache(&self) {
-        self.cache.write().clear();
-        self.last_rgba.write().clear();
-    }
 }
 
 /// Returns `true` when an error message represents an honest single-window capture refusal

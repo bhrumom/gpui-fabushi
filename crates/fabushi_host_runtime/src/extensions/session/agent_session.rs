@@ -405,9 +405,6 @@ impl SandAgentSessionStore {
         self.production.pending_conversation_turns()
     }
 
-    pub fn create_memory_store(&self, agent_dir: impl AsRef<Path>) -> FileMemoryStore {
-        self.production.memory_service().create_agent_store(agent_dir)
-    }
 
     pub fn agent_has_content(&self, agent_dir: impl AsRef<Path>) -> bool {
         self.production.memory_service().agent_has_content(agent_dir)
@@ -432,9 +429,6 @@ impl SandAgentSessionStore {
             .unwrap_or(false)
     }
 
-    pub fn agent_dir_exists(&self, agent_id: &str) -> bool {
-        self.get_agent_dir(agent_id).is_dir()
-    }
 
     pub fn active_agent_pointer_path(&self) -> PathBuf {
         self.get_root_dir().join(ACTIVE_AGENT_FILENAME)
@@ -513,16 +507,6 @@ impl SandAgentSessionStore {
         self.mint_agent(mint)
     }
 
-    pub fn write_agent_profile_file(
-        &self,
-        agent_id: &str,
-        update: &AgentProfileUpdate,
-    ) -> Result<(), String> {
-        let active = self.read_active_agent_id();
-        self.production
-            .update_agent_profile(agent_id, update, active.as_deref())
-            .map(|_| ())
-    }
 
     pub fn create_session(
         &self,
@@ -598,22 +582,7 @@ impl SandAgentSessionStore {
             .summarize_agent_by_id(agent_id, active.as_deref())
     }
 
-    pub fn summarize_open_session(
-        &self,
-        session: &PreparedAgentBlobStore,
-    ) -> Result<Option<AgentSummary>, String> {
-        self.production
-            .summarize_agent_by_id(&session.agent_id, Some(&session.agent_id))
-    }
 
-    pub fn summarize_session(
-        &self,
-        session: &PreparedAgentBlobStore,
-        active_agent_id: Option<&str>,
-    ) -> Result<Option<AgentSummary>, String> {
-        self.production
-            .summarize_agent_by_id(&session.agent_id, active_agent_id)
-    }
 
     pub fn update_agent_profile(
         &self,
@@ -650,13 +619,6 @@ impl SandAgentSessionStore {
             .set_agent_avatar_bytes(agent_id, png_bytes, active.as_deref())
     }
 
-    pub fn set_agent_avatar_bytes_by_id(
-        &self,
-        agent_id: &str,
-        png_bytes: Option<&[u8]>,
-    ) -> Result<Option<AgentSummary>, String> {
-        self.set_agent_avatar_bytes(agent_id, png_bytes)
-    }
 
     pub fn read_agent_transcript_entries(
         &self,
@@ -704,26 +666,8 @@ impl SandAgentSessionStore {
         self.production.read_agent_thread(agent_id, root_id)
     }
 
-    pub fn get_agent_transcript_entries(
-        &self,
-        agent_id: &str,
-    ) -> Result<Vec<Value>, String> {
-        self.production.read_agent_transcript_entries(agent_id)
-    }
 
-    pub fn get_agent_outline(
-        &self,
-        agent_id: &str,
-    ) -> Result<Vec<ConversationOutlineItem>, String> {
-        self.production.read_agent_outline(agent_id)
-    }
 
-    pub fn get_session_outline(
-        &self,
-        session: &PreparedAgentBlobStore,
-    ) -> Result<Vec<ConversationOutlineItem>, String> {
-        self.production.read_agent_outline(&session.agent_id)
-    }
 
     pub fn mark_session_viewed(
         &self,
@@ -735,22 +679,7 @@ impl SandAgentSessionStore {
             .mark_agent_viewed(&session.agent_id, at, preserve_manual_unread)
     }
 
-    pub fn mark_session_viewed_now(
-        &self,
-        session: &PreparedAgentBlobStore,
-        at: f64,
-        preserve_manual_unread: bool,
-    ) -> Result<bool, String> {
-        self.mark_session_viewed(session, at, preserve_manual_unread)
-    }
 
-    pub fn mark_session_activity(
-        &self,
-        session: &PreparedAgentBlobStore,
-        at: f64,
-    ) -> Result<bool, String> {
-        self.production.mark_agent_activity(&session.agent_id, at)
-    }
 
     pub fn mark_agent_viewed(
         &self,
@@ -894,26 +823,7 @@ impl SandAgentSessionStore {
         self.production.disconnect_channel(agent_id, platform)
     }
 
-    pub fn stat_open_db(
-        &self,
-        session: &PreparedAgentBlobStore,
-    ) -> Option<SessionDbStat> {
-        let metadata = fs::metadata(&session.session_db_path).ok()?;
-        let mtime_ms = metadata
-            .modified()
-            .ok()
-            .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs_f64() * 1000.0)
-            .unwrap_or_default();
-        Some(SessionDbStat {
-            size: metadata.len(),
-            mtime_ms,
-        })
-    }
 
-    pub fn close_worker_pool(&self) {
-        self.production.shutdown();
-    }
 }
 
 pub(crate) fn now_ms() -> f64 {

@@ -106,23 +106,3 @@ pub fn render_agent_profile_update(identity: &AgentProfileIdentity) -> String {
     .join("\n")
 }
 
-pub fn parse_latest_agent_profile_update(text: &str) -> Option<AgentProfileIdentity> {
-    let mut latest = None;
-    let mut from = 0usize;
-    loop {
-        let Some(relative_at) = text[from..].find(SAND_AGENT_PROFILE_UPDATE_MARKER) else {
-            return latest;
-        };
-        let start = from + relative_at + SAND_AGENT_PROFILE_UPDATE_MARKER.len();
-        let Some(relative_end) = text[start..].find(">>") else {
-            return latest;
-        };
-        let end = start + relative_end;
-        if let Ok(decoded) = URL_SAFE_NO_PAD.decode(&text[start..end]) {
-            if let Ok(identity) = serde_json::from_slice::<AgentProfileIdentity>(&decoded) {
-                latest = Some(normalize_agent_profile_identity(identity));
-            }
-        }
-        from = end + 2;
-    }
-}

@@ -9,11 +9,61 @@ pub const USER_VAULT_CATEGORY_BROWSER_TABS: &str = "browser_tabs";
 pub const USER_VAULT_CATEGORY_BROWSER_SETTINGS: &str = "browser_settings";
 pub const USER_VAULT_CATEGORY_FINGERPRINT_PROFILE: &str = "fingerprint_profile";
 
+// Stage 1 / Stage 2 Envelope v2 extended vault categories:
+pub const USER_VAULT_CATEGORY_VAULT_LOGIN: &str = "vault_login";
+pub const USER_VAULT_CATEGORY_VAULT_PAYMENT: &str = "vault_payment";
+pub const USER_VAULT_CATEGORY_VAULT_CONTACT: &str = "vault_contact";
+pub const USER_VAULT_CATEGORY_VAULT_ENV_SECRET: &str = "vault_env_secret";
+pub const USER_VAULT_CATEGORY_VAULT_MANAGED_ACCOUNT: &str = "vault_managed_account";
+
 pub const USER_VAULT_KDF_ALG_ARGON2ID: &str = "argon2id";
 pub const USER_VAULT_KDF_ALG_SPLIT_KEY_V2: &str = "split_key_v2";
 pub const USER_VAULT_KDF_ALG_DEVICE_KEYCHAIN_V2: &str = "device_keychain_v2";
 pub const USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1: &str = "account_key_v1";
+pub const USER_VAULT_KDF_ALG_DUAL_FACTOR_V2: &str = "dual_factor_v2";
+
+pub const USER_VAULT_TIER_0: &str = "tier0";
+pub const USER_VAULT_TIER_1: &str = "tier1";
+pub const USER_VAULT_TIER_2: &str = "tier2";
+
+pub const USER_VAULT_ENVELOPE_SCHEMA_V1: u32 = 1;
+pub const USER_VAULT_ENVELOPE_SCHEMA_V2: u32 = 2;
+
 pub const DEVICE_SYNC_CODE_DOMAIN_V1: &[u8] = b"gpui-telegram/device-sync-code/v1";
+
+/// Returns `true` if `category` belongs to the legacy v1 8-category browser sync pull set.
+/// Legacy v1 sync pull consumers skip unknown categories cleanly without overwriting or deleting them.
+pub fn is_legacy_v1_sync_pull_category(category: &str) -> bool {
+    matches!(
+        category.trim(),
+        USER_VAULT_CATEGORY_PASSWORD
+            | USER_VAULT_CATEGORY_BROWSER_COOKIE
+            | USER_VAULT_CATEGORY_AI_OAUTH
+            | USER_VAULT_CATEGORY_BROWSER_HISTORY
+            | USER_VAULT_CATEGORY_BROWSER_BOOKMARKS
+            | USER_VAULT_CATEGORY_BROWSER_TABS
+            | USER_VAULT_CATEGORY_BROWSER_SETTINGS
+            | USER_VAULT_CATEGORY_FINGERPRINT_PROFILE
+    )
+}
+
+/// Returns `true` when `category` is unconditionally classified as Tier-0 under Envelope v2.
+pub fn is_tier0_vault_v2_category(category: &str) -> bool {
+    matches!(
+        category.trim(),
+        USER_VAULT_CATEGORY_VAULT_LOGIN
+            | USER_VAULT_CATEGORY_VAULT_PAYMENT
+            | USER_VAULT_CATEGORY_VAULT_ENV_SECRET
+    )
+}
+
+fn default_envelope_schema_v1() -> u32 {
+    USER_VAULT_ENVELOPE_SCHEMA_V1
+}
+
+fn default_recovery_generation_v1() -> u32 {
+    1
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserVaultKeyEnvelopeDto {
@@ -30,6 +80,49 @@ pub struct UserVaultKeyEnvelopeDto {
     pub updated_at_ms: i64,
 }
 
+/// Stage 1 Envelope v2 wire DTO flattening [`UserVaultKeyEnvelopeDto`] so v1 and v2 JSON payloads
+/// interoperate seamlessly on `/api/v1/user-vault/envelope`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserVaultKeyEnvelopeV2Dto {
+    #[serde(flatten)]
+    pub base: UserVaultKeyEnvelopeDto,
+    #[serde(default = "default_envelope_schema_v1")]
+    pub schema_v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zk: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key_id: Option<String>,
+    #[serde(default = "default_recovery_generation_v1")]
+    pub recovery_generation: u32,
+    #[serde(default)]
+    pub recovery_used: bool,
+}
+
+impl std::ops::Deref for UserVaultKeyEnvelopeV2Dto {
+    type Target = UserVaultKeyEnvelopeDto;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+impl From<UserVaultKeyEnvelopeDto> for UserVaultKeyEnvelopeV2Dto {
+    fn from(base: UserVaultKeyEnvelopeDto) -> Self {
+        let zk = base.kdf_alg.trim() != USER_VAULT_KDF_ALG_ACCOUNT_KEY_V1;
+        Self {
+            base,
+            schema_v: USER_VAULT_ENVELOPE_SCHEMA_V1,
+            tier: None,
+            zk: Some(zk),
+            device_key_id: None,
+            recovery_generation: 1,
+            recovery_used: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserVaultItemDto {
     pub category: String,
@@ -43,6 +136,29 @@ pub struct UserVaultItemDto {
     pub updated_at_ms: i64,
 }
 
+/// Envelope v2 item wire DTO flattening [`UserVaultItemDto`] with `schema_v`, `tier`, `zk`, and `kdf_alg`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserVaultItemV2Dto {
+    #[serde(flatten)]
+    pub base: UserVaultItemDto,
+    #[serde(default = "default_envelope_schema_v1")]
+    pub schema_v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zk: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_alg: Option<String>,
+}
+
+impl std::ops::Deref for UserVaultItemV2Dto {
+    type Target = UserVaultItemDto;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertUserVaultItemRequest {
     #[serde(default)]
@@ -51,6 +167,41 @@ pub struct UpsertUserVaultItemRequest {
     pub ciphertext_b64: String,
     #[serde(default)]
     pub deleted: bool,
+}
+
+/// Envelope v2 item upsert request flattening [`UpsertUserVaultItemRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertUserVaultItemV2Request {
+    #[serde(flatten)]
+    pub base: UpsertUserVaultItemRequest,
+    #[serde(default = "default_envelope_schema_v1")]
+    pub schema_v: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zk: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_alg: Option<String>,
+}
+
+impl std::ops::Deref for UpsertUserVaultItemV2Request {
+    type Target = UpsertUserVaultItemRequest;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+impl From<UpsertUserVaultItemRequest> for UpsertUserVaultItemV2Request {
+    fn from(base: UpsertUserVaultItemRequest) -> Self {
+        Self {
+            base,
+            schema_v: USER_VAULT_ENVELOPE_SCHEMA_V1,
+            tier: None,
+            zk: None,
+            kdf_alg: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +216,11 @@ pub struct UpsertUserVaultItemResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserVaultEnvelopeResponse {
     pub envelope: Option<UserVaultKeyEnvelopeDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserVaultEnvelopeV2Response {
+    pub envelope: Option<UserVaultKeyEnvelopeV2Dto>,
 }
 
 /// Authenticated per-user 256-bit wrap key returned by `GET /api/v1/user-vault/account-wrap-key`
@@ -88,6 +244,12 @@ impl std::fmt::Debug for AccountWrapKeyResponse {
 pub struct UserVaultSyncPullResponse {
     pub latest_revision: i64,
     pub items: Vec<UserVaultItemDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserVaultSyncPullV2Response {
+    pub latest_revision: i64,
+    pub items: Vec<UserVaultItemV2Dto>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -295,4 +457,46 @@ pub struct DeviceSyncStatusResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonce_b64: Option<String>,
     pub expires_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelope_v1_and_v2_wire_json_interoperate_cleanly() {
+        let v2 = UserVaultKeyEnvelopeV2Dto {
+            base: UserVaultKeyEnvelopeDto {
+                key_version: 2,
+                kdf_alg: USER_VAULT_KDF_ALG_DUAL_FACTOR_V2.to_string(),
+                kdf_salt_b64: "AAAAAAAAAAAAAAAAAAAAAA==".to_string(),
+                kdf_m_cost_kib: 65536,
+                kdf_t_cost: 3,
+                kdf_p_cost: 1,
+                wrapped_root_key_b64: "BBBBBBBBBBBBBBBBBBBBBB==".to_string(),
+                recovery_wrapped_root_key_b64: None,
+                updated_at_ms: 999,
+            },
+            schema_v: USER_VAULT_ENVELOPE_SCHEMA_V2,
+            tier: Some(USER_VAULT_TIER_0.to_string()),
+            zk: Some(true),
+            device_key_id: Some("dkey_0123456789abcdef".to_string()),
+            recovery_generation: 2,
+            recovery_used: true,
+        };
+        let wire = serde_json::to_string(&UserVaultEnvelopeV2Response {
+            envelope: Some(v2.clone()),
+        })
+        .expect("serialize v2");
+        let as_v1: UserVaultEnvelopeResponse =
+            serde_json::from_str(&wire).expect("v1 client deserializes v2 response");
+        assert_eq!(as_v1.envelope.unwrap().kdf_alg, "dual_factor_v2");
+
+        let v1_wire = serde_json::to_string(&v2.base).unwrap();
+        let upgraded: UserVaultKeyEnvelopeV2Dto =
+            serde_json::from_str(&v1_wire).expect("v2 server deserializes v1 request");
+        assert_eq!(upgraded.schema_v, 1);
+        assert_eq!(upgraded.recovery_generation, 1);
+        assert!(!upgraded.recovery_used);
+    }
 }

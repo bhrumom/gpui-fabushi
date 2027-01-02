@@ -470,6 +470,7 @@ fn test_settings_computers_four_tabs_assist_mcp_and_cli() {
 }
 
 fn lock_shared_remote_engine_for_test() -> std::sync::MutexGuard<'static, ()> {
+    fabushi_remote_engine::set_headless_test_mode(true);
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }

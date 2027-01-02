@@ -7,7 +7,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use chrono::Utc;
 use hkdf::Hkdf;
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use uuid::Uuid;
@@ -16,6 +16,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::totp::generate_totp_with_defaults_at;
 use crate::types::{
     BotBrowserError, CredentialMeta, DecryptedSecret, NormalizedOrigin, ReusePolicy,
+};
+use crate::vault_security::{
+    CredentialSecurityRecord, TotpCustodyPolicy, VaultAssetClassification, VaultAssetTier,
+    VaultSyncPolicy,
 };
 
 pub const DEFAULT_KEYRING_SERVICE: &str = "com.fabushi.bot-browser";
@@ -108,8 +112,6 @@ impl MasterKeyStore for SystemKeyringMasterKeyStore {
                         match legacy_entry.get_password() {
                             Ok(encoded) => {
                                 let key = decode_keyring_hex_key(encoded)?;
-                                // Non-destructive migration: mirror key into canonical service while
-                                // leaving legacy entry untouched for downgrade safety.
                                 let encoded_primary = Zeroizing::new(hex::encode(&*key));
                                 let _ = entry.set_password(&encoded_primary);
                                 return Ok(key);
@@ -400,8 +402,8 @@ impl std::fmt::Debug for VaultSyncCredentialPayload {
 }
 
 pub struct CredentialVault {
-    conn: Mutex<Connection>,
-    master_key: Zeroizing<[u8; 32]>,
+    pub(crate) conn: Mutex<Connection>,
+    pub(crate) master_key: Mutex<Zeroizing<[u8; 32]>>,
 }
 
 impl CredentialVault {
@@ -495,7 +497,12 @@ impl CredentialVault {
                  nonce BLOB NOT NULL,
                  ciphertext BLOB NOT NULL,
                  created_at_ms INTEGER NOT NULL,
-                 last_used_at_ms INTEGER
+                 last_used_at_ms INTEGER,
+                 tier TEXT NOT NULL DEFAULT 'tier0',
+                 sync_policy TEXT NOT NULL DEFAULT 'cloud_zk_only',
+                 totp_custody TEXT NOT NULL DEFAULT 'none',
+                 custody_kdf_alg TEXT,
+                 updated_at_ms INTEGER
              );
              CREATE INDEX IF NOT EXISTS idx_vault_credentials_origin
                  ON vault_credentials(origin);
@@ -509,23 +516,29 @@ impl CredentialVault {
         )
         .map_err(|e| BotBrowserError::Storage(format!("failed to initialize vault schema: {e}")))?;
 
+        migrate_vault_credentials_stage1_columns(&conn)?;
+
         Ok(Self {
             conn: Mutex::new(conn),
-            master_key,
+            master_key: Mutex::new(master_key),
         })
     }
 
-    fn encrypt_secret_payload(
-        &self,
+    pub(crate) fn current_master_key(&self) -> Zeroizing<[u8; 32]> {
+        self.master_key.lock().clone()
+    }
+
+    fn encrypt_secret_payload_with_key(
+        master_key: &[u8; 32],
         credential_id: &str,
-        origin: &NormalizedOrigin,
+        canonical_origin: &str,
         payload: &SecretPayload,
     ) -> Result<([u8; 12], Vec<u8>), BotBrowserError> {
         let plaintext = Zeroizing::new(serde_json::to_vec(payload).map_err(|e| {
             BotBrowserError::Crypto(format!("failed to serialize credential payload: {e}"))
         })?);
-        let subkey = derive_credential_key(&self.master_key, credential_id)?;
-        let aad = build_aad(credential_id, origin.as_str());
+        let subkey = derive_credential_key(master_key, credential_id)?;
+        let aad = build_aad(credential_id, canonical_origin);
 
         let mut nonce_bytes = [0u8; 12];
         getrandom::getrandom(&mut nonce_bytes).map_err(|e| {
@@ -545,8 +558,18 @@ impl CredentialVault {
         Ok((nonce_bytes, ciphertext))
     }
 
-    fn decrypt_row_payload(
+    fn encrypt_secret_payload(
         &self,
+        credential_id: &str,
+        origin: &NormalizedOrigin,
+        payload: &SecretPayload,
+    ) -> Result<([u8; 12], Vec<u8>), BotBrowserError> {
+        let mk = self.current_master_key();
+        Self::encrypt_secret_payload_with_key(&mk, credential_id, origin.as_str(), payload)
+    }
+
+    fn decrypt_row_payload_with_key(
+        master_key: &[u8; 32],
         credential_id: &str,
         canonical_origin: &str,
         nonce_bytes: &[u8],
@@ -559,7 +582,7 @@ impl CredentialVault {
             )));
         }
 
-        let subkey = derive_credential_key(&self.master_key, credential_id)?;
+        let subkey = derive_credential_key(master_key, credential_id)?;
         let aad = build_aad(credential_id, canonical_origin);
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&*subkey));
 
@@ -586,6 +609,17 @@ impl CredentialVault {
         })
     }
 
+    fn decrypt_row_payload(
+        &self,
+        credential_id: &str,
+        canonical_origin: &str,
+        nonce_bytes: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<SecretPayload, BotBrowserError> {
+        let mk = self.current_master_key();
+        Self::decrypt_row_payload_with_key(&mk, credential_id, canonical_origin, nonce_bytes, ciphertext)
+    }
+
     pub fn store_credential(
         &self,
         origin_raw: &str,
@@ -595,6 +629,36 @@ impl CredentialVault {
         account_hint: Option<&str>,
         reuse_policy: Option<ReusePolicy>,
     ) -> Result<CredentialMeta, BotBrowserError> {
+        let has_totp = totp_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        let classification = VaultAssetClassification::default_for_credential(has_totp);
+        let record = self.store_credential_with_classification(
+            origin_raw,
+            username,
+            password,
+            totp_secret,
+            account_hint,
+            reuse_policy,
+            classification,
+        )?;
+        Ok(record.meta)
+    }
+
+    /// Stores a credential along with explicit Stage 1 security classification
+    /// (`tier`, `sync_policy`, `totp_custody`, `custody_kdf_alg`).
+    pub fn store_credential_with_classification(
+        &self,
+        origin_raw: &str,
+        username: &str,
+        password: &str,
+        totp_secret: Option<&str>,
+        account_hint: Option<&str>,
+        reuse_policy: Option<ReusePolicy>,
+        mut classification: VaultAssetClassification,
+    ) -> Result<CredentialSecurityRecord, BotBrowserError> {
+        classification.validate()?;
         let origin = NormalizedOrigin::parse(origin_raw)?;
         let policy = reuse_policy.unwrap_or_else(|| ReusePolicy::default_for_origin(&origin));
         let credential_id = format!("cred_{}", Uuid::new_v4().simple());
@@ -605,6 +669,9 @@ impl CredentialVault {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         let has_totp = normalized_totp.is_some();
+        if has_totp && classification.totp_custody == TotpCustodyPolicy::None {
+            classification.totp_custody = TotpCustodyPolicy::CoLocated;
+        }
 
         let resolved_hint = account_hint
             .map(str::trim)
@@ -626,8 +693,9 @@ impl CredentialVault {
         conn.execute(
             "INSERT INTO vault_credentials (
                 credential_id, origin, account_hint, has_totp, reuse_policy,
-                nonce, ciphertext, created_at_ms, last_used_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+                nonce, ciphertext, created_at_ms, last_used_at_ms,
+                tier, sync_policy, totp_custody, custody_kdf_alg, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13)",
             params![
                 credential_id,
                 origin.as_str(),
@@ -637,11 +705,16 @@ impl CredentialVault {
                 nonce_bytes.as_slice(),
                 ciphertext,
                 created_at_ms,
+                classification.tier.as_str(),
+                classification.sync_policy.as_str(),
+                classification.totp_custody.as_str(),
+                classification.custody_kdf_alg.as_deref(),
+                created_at_ms,
             ],
         )
         .map_err(|e| BotBrowserError::Storage(format!("failed to insert credential: {e}")))?;
 
-        Ok(CredentialMeta {
+        let meta = CredentialMeta {
             credential_id,
             origin: origin.as_str().to_string(),
             account_hint: resolved_hint,
@@ -649,6 +722,13 @@ impl CredentialVault {
             reuse_policy: policy,
             created_at_ms,
             last_used_at_ms: None,
+        };
+        let badge = classification.custody_badge();
+        Ok(CredentialSecurityRecord {
+            meta,
+            classification,
+            badge,
+            updated_at_ms: created_at_ms,
         })
     }
 
@@ -677,6 +757,28 @@ impl CredentialVault {
         Ok(metas)
     }
 
+    /// Lists all secret-free [`CredentialMeta`] entries without decrypting ciphertext rows.
+    pub fn list_all_metas(&self) -> Result<Vec<CredentialMeta>, BotBrowserError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT credential_id, origin, account_hint, has_totp, reuse_policy, created_at_ms, last_used_at_ms
+                 FROM vault_credentials
+                 ORDER BY created_at_ms DESC, credential_id ASC",
+            )
+            .map_err(|e| BotBrowserError::Storage(format!("failed to prepare list_all_metas: {e}")))?;
+        let rows = stmt
+            .query_map([], row_to_meta)
+            .map_err(|e| BotBrowserError::Storage(format!("failed to query list_all_metas: {e}")))?;
+        let mut metas = Vec::new();
+        for row in rows {
+            metas.push(row.map_err(|e| {
+                BotBrowserError::Storage(format!("failed to decode credential meta row: {e}"))
+            })?);
+        }
+        Ok(metas)
+    }
+
     pub fn get_meta(&self, credential_id: &str) -> Result<CredentialMeta, BotBrowserError> {
         let conn = self.conn.lock();
         conn.query_row(
@@ -689,6 +791,297 @@ impl CredentialVault {
         .optional()
         .map_err(|e| BotBrowserError::Storage(format!("failed to query credential meta: {e}")))?
         .ok_or_else(|| BotBrowserError::CredentialNotFound(credential_id.to_string()))
+    }
+
+    pub fn get_security_record(
+        &self,
+        credential_id: &str,
+    ) -> Result<CredentialSecurityRecord, BotBrowserError> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT credential_id, origin, account_hint, has_totp, reuse_policy, created_at_ms, last_used_at_ms,
+                    tier, sync_policy, totp_custody, custody_kdf_alg, COALESCE(updated_at_ms, created_at_ms)
+             FROM vault_credentials
+             WHERE credential_id = ?1",
+            params![credential_id],
+            row_to_security_record,
+        )
+        .optional()
+        .map_err(|e| BotBrowserError::Storage(format!("failed to query security record: {e}")))?
+        .ok_or_else(|| BotBrowserError::CredentialNotFound(credential_id.to_string()))
+    }
+
+    pub fn list_all_security_records(
+        &self,
+    ) -> Result<Vec<CredentialSecurityRecord>, BotBrowserError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT credential_id, origin, account_hint, has_totp, reuse_policy, created_at_ms, last_used_at_ms,
+                        tier, sync_policy, totp_custody, custody_kdf_alg, COALESCE(updated_at_ms, created_at_ms)
+                 FROM vault_credentials
+                 ORDER BY created_at_ms DESC, credential_id ASC",
+            )
+            .map_err(|e| BotBrowserError::Storage(format!("prepare list_all_security_records: {e}")))?;
+        let rows = stmt
+            .query_map([], row_to_security_record)
+            .map_err(|e| BotBrowserError::Storage(format!("query list_all_security_records: {e}")))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| {
+                BotBrowserError::Storage(format!("decode security record row: {e}"))
+            })?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_credential_classification(
+        &self,
+        credential_id: &str,
+        classification: &VaultAssetClassification,
+    ) -> Result<CredentialSecurityRecord, BotBrowserError> {
+        classification.validate()?;
+        let now_ms = Utc::now().timestamp_millis();
+        {
+            let conn = self.conn.lock();
+            let affected = conn
+                .execute(
+                    "UPDATE vault_credentials
+                     SET tier = ?1, sync_policy = ?2, totp_custody = ?3, custody_kdf_alg = ?4, updated_at_ms = ?5
+                     WHERE credential_id = ?6",
+                    params![
+                        classification.tier.as_str(),
+                        classification.sync_policy.as_str(),
+                        classification.totp_custody.as_str(),
+                        classification.custody_kdf_alg.as_deref(),
+                        now_ms,
+                        credential_id,
+                    ],
+                )
+                .map_err(|e| {
+                    BotBrowserError::Storage(format!("update credential classification: {e}"))
+                })?;
+            if affected == 0 {
+                return Err(BotBrowserError::CredentialNotFound(
+                    credential_id.to_string(),
+                ));
+            }
+        }
+        self.get_security_record(credential_id)
+    }
+
+    /// Stamps `custody_kdf_alg` onto any synced (`sync_policy != 'local_only'`) rows whose
+    /// `custody_kdf_alg` was previously unset.
+    pub fn stamp_missing_custody_kdf_alg(&self, kdf_alg: &str) -> Result<usize, BotBrowserError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE vault_credentials
+             SET custody_kdf_alg = ?1
+             WHERE (custody_kdf_alg IS NULL OR custody_kdf_alg = '')
+               AND sync_policy != 'local_only'",
+            params![kdf_alg.trim()],
+        )
+        .map_err(|e| BotBrowserError::Storage(format!("stamp custody_kdf_alg: {e}")))
+    }
+
+    /// Shared Stage 2 HKDF-SHA256 + ChaCha20-Poly1305 encryption helper reusing `VAULT_HKDF_SALT`.
+    pub(crate) fn encrypt_asset_bytes_with_key(
+        master_key: &[u8; 32],
+        hkdf_info: &str,
+        aad: &str,
+        plaintext: &[u8],
+    ) -> Result<([u8; 12], Vec<u8>), BotBrowserError> {
+        let hk = Hkdf::<Sha256>::new(Some(VAULT_HKDF_SALT), master_key);
+        let mut subkey = Zeroizing::new([0u8; 32]);
+        hk.expand(hkdf_info.as_bytes(), &mut *subkey)
+            .map_err(|e| BotBrowserError::Crypto(format!("HKDF asset subkey failed: {e}")))?;
+        let mut nonce = [0u8; 12];
+        getrandom::getrandom(&mut nonce)
+            .map_err(|e| BotBrowserError::Crypto(format!("asset nonce entropy failed: {e}")))?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*subkey));
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|e| BotBrowserError::Crypto(format!("asset AEAD encrypt failed: {e}")))?;
+        Ok((nonce, ct))
+    }
+
+    /// Shared Stage 2 HKDF-SHA256 + ChaCha20-Poly1305 decryption helper reusing `VAULT_HKDF_SALT`.
+    pub(crate) fn decrypt_asset_bytes_with_key(
+        master_key: &[u8; 32],
+        hkdf_info: &str,
+        aad: &str,
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, BotBrowserError> {
+        if nonce.len() != 12 {
+            return Err(BotBrowserError::Crypto(format!(
+                "invalid vault asset nonce length {}, expected 12",
+                nonce.len()
+            )));
+        }
+        let hk = Hkdf::<Sha256>::new(Some(VAULT_HKDF_SALT), master_key);
+        let mut subkey = Zeroizing::new([0u8; 32]);
+        hk.expand(hkdf_info.as_bytes(), &mut *subkey)
+            .map_err(|e| BotBrowserError::Crypto(format!("HKDF asset subkey failed: {e}")))?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*subkey));
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| {
+                BotBrowserError::Crypto(
+                    "vault asset AEAD authentication failed (wrong master key or AAD)".to_string(),
+                )
+            })?;
+        Ok(Zeroizing::new(pt))
+    }
+
+    /// Atomically rotates the in-memory & SQLite encryption root key to `new_master_key`,
+    /// re-encrypting every `vault_credentials` and `vault_browser_profiles` row with fresh
+    /// 96-bit CSPRNG nonces inside a single SQLite savepoint, and updates `custody_kdf_alg`.
+    pub fn rotate_master_key_and_reencrypt_all(
+        &self,
+        new_master_key: [u8; 32],
+        new_custody_kdf_alg: &str,
+    ) -> Result<usize, BotBrowserError> {
+        let mut conn = self.conn.lock();
+        let mut mk_guard = self.master_key.lock();
+        let old_key: Zeroizing<[u8; 32]> = mk_guard.clone();
+        let new_key = Zeroizing::new(new_master_key);
+        let now_ms = Utc::now().timestamp_millis();
+
+        let cred_rows: Vec<(String, String, Vec<u8>, Vec<u8>)> = {
+            let mut stmt = conn
+                .prepare("SELECT credential_id, origin, nonce, ciphertext FROM vault_credentials")
+                .map_err(|e| BotBrowserError::Storage(format!("prepare rotate creds: {e}")))?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| BotBrowserError::Storage(format!("query rotate creds: {e}")))?;
+            let mut v = Vec::new();
+            for row in mapped {
+                v.push(
+                    row.map_err(|e| BotBrowserError::Storage(format!("decode rotate cred: {e}")))?,
+                );
+            }
+            v
+        };
+
+        let profile_rows: Vec<(String, Option<String>, Vec<u8>, Vec<u8>)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT profile_key, origin, nonce, ciphertext FROM vault_browser_profiles",
+                )
+                .map_err(|e| BotBrowserError::Storage(format!("prepare rotate profiles: {e}")))?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map_err(|e| BotBrowserError::Storage(format!("query rotate profiles: {e}")))?;
+            let mut v = Vec::new();
+            for row in mapped {
+                v.push(
+                    row.map_err(|e| {
+                        BotBrowserError::Storage(format!("decode rotate profile: {e}"))
+                    })?,
+                );
+            }
+            v
+        };
+
+        let mut reencrypted_creds = Vec::with_capacity(cred_rows.len());
+        for (cid, orig, old_nonce, old_ct) in &cred_rows {
+            let payload =
+                Self::decrypt_row_payload_with_key(&old_key, cid, orig, old_nonce, old_ct)?;
+            let (new_nonce, new_ct) =
+                Self::encrypt_secret_payload_with_key(&new_key, cid, orig, &payload)?;
+            reencrypted_creds.push((cid.clone(), new_nonce, new_ct));
+        }
+
+        let mut reencrypted_profiles = Vec::with_capacity(profile_rows.len());
+        for (pkey, orig_opt, old_nonce, old_ct) in &profile_rows {
+            if old_nonce.len() != 12 {
+                return Err(BotBrowserError::Crypto(format!(
+                    "invalid profile nonce length {} during rotation",
+                    old_nonce.len()
+                )));
+            }
+            let orig_str = orig_opt.as_deref().unwrap_or("");
+            let aad = build_profile_aad(pkey, orig_str);
+            let old_subkey = derive_profile_key(&old_key, pkey)?;
+            let old_cipher = ChaCha20Poly1305::new(Key::from_slice(&*old_subkey));
+            let pt = Zeroizing::new(
+                old_cipher
+                    .decrypt(
+                        Nonce::from_slice(old_nonce),
+                        Payload {
+                            msg: old_ct,
+                            aad: aad.as_bytes(),
+                        },
+                    )
+                    .map_err(|e| {
+                        BotBrowserError::Crypto(format!("decrypt profile during rotation: {e}"))
+                    })?,
+            );
+            let new_subkey = derive_profile_key(&new_key, pkey)?;
+            let mut new_nonce = [0u8; 12];
+            getrandom::getrandom(&mut new_nonce).map_err(|e| {
+                BotBrowserError::Crypto(format!("profile rotation nonce entropy: {e}"))
+            })?;
+            let new_cipher = ChaCha20Poly1305::new(Key::from_slice(&*new_subkey));
+            let new_ct = new_cipher
+                .encrypt(
+                    Nonce::from_slice(&new_nonce),
+                    Payload {
+                        msg: &pt,
+                        aad: aad.as_bytes(),
+                    },
+                )
+                .map_err(|e| {
+                    BotBrowserError::Crypto(format!("encrypt profile during rotation: {e}"))
+                })?;
+            reencrypted_profiles.push((pkey.clone(), new_nonce, new_ct));
+        }
+
+        let sp = conn
+            .savepoint()
+            .map_err(|e| BotBrowserError::Storage(format!("begin rotation savepoint: {e}")))?;
+        let clean_alg = new_custody_kdf_alg.trim();
+        for (cid, new_nonce, new_ct) in &reencrypted_creds {
+            sp.execute(
+                "UPDATE vault_credentials
+                 SET nonce = ?1,
+                     ciphertext = ?2,
+                     custody_kdf_alg = CASE WHEN sync_policy = 'local_only' THEN custody_kdf_alg ELSE ?3 END,
+                     updated_at_ms = ?4
+                 WHERE credential_id = ?5",
+                params![new_nonce.as_slice(), new_ct, clean_alg, now_ms, cid],
+            )
+            .map_err(|e| BotBrowserError::Storage(format!("update rotated cred `{cid}`: {e}")))?;
+        }
+        for (pkey, new_nonce, new_ct) in &reencrypted_profiles {
+            sp.execute(
+                "UPDATE vault_browser_profiles
+                 SET nonce = ?1, ciphertext = ?2, updated_at_ms = ?3
+                 WHERE profile_key = ?4",
+                params![new_nonce.as_slice(), new_ct, now_ms, pkey],
+            )
+            .map_err(|e| {
+                BotBrowserError::Storage(format!("update rotated profile `{pkey}`: {e}"))
+            })?;
+        }
+        sp.commit()
+            .map_err(|e| BotBrowserError::Storage(format!("commit rotation savepoint: {e}")))?;
+
+        *mk_guard = new_key;
+        Ok(reencrypted_creds.len())
     }
 
     pub fn decrypt_for_origin(
@@ -1052,12 +1445,15 @@ impl CredentialVault {
             drop(payload);
 
             let policy_str = policy_to_db_str(record.reuse_policy);
+            let now_ms = Utc::now().timestamp_millis();
             let conn = self.conn.lock();
             conn.execute(
                 "UPDATE vault_credentials
                  SET origin = ?1, account_hint = ?2, has_totp = ?3, reuse_policy = ?4,
-                     nonce = ?5, ciphertext = ?6, created_at_ms = ?7, last_used_at_ms = ?8
-                 WHERE credential_id = ?9",
+                     nonce = ?5, ciphertext = ?6, created_at_ms = ?7, last_used_at_ms = ?8,
+                     totp_custody = CASE WHEN ?3 != 0 AND totp_custody = 'none' THEN 'co_located' ELSE totp_custody END,
+                     updated_at_ms = ?9
+                 WHERE credential_id = ?10",
                 params![
                     origin.as_str(),
                     resolved_hint,
@@ -1067,6 +1463,7 @@ impl CredentialVault {
                     ciphertext,
                     record.created_at_ms,
                     merged_last_used,
+                    now_ms,
                     credential_id,
                 ],
             )
@@ -1084,12 +1481,18 @@ impl CredentialVault {
         drop(payload);
 
         let policy_str = policy_to_db_str(record.reuse_policy);
+        let default_totp_custody = if has_totp {
+            TotpCustodyPolicy::CoLocated.as_str()
+        } else {
+            TotpCustodyPolicy::None.as_str()
+        };
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO vault_credentials (
                 credential_id, origin, account_hint, has_totp, reuse_policy,
-                nonce, ciphertext, created_at_ms, last_used_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                nonce, ciphertext, created_at_ms, last_used_at_ms,
+                tier, sync_policy, totp_custody, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'tier0', 'cloud_zk_only', ?10, ?8)",
             params![
                 credential_id,
                 origin.as_str(),
@@ -1100,6 +1503,7 @@ impl CredentialVault {
                 ciphertext,
                 record.created_at_ms,
                 record.last_used_at_ms,
+                default_totp_custody,
             ],
         )
         .map_err(|e| BotBrowserError::Storage(format!("failed to insert sync credential: {e}")))?;
@@ -1120,7 +1524,8 @@ impl CredentialVault {
             ));
         }
         let origin_str = origin.map(|o| o.as_str()).unwrap_or("");
-        let subkey = derive_profile_key(&self.master_key, key_trimmed)?;
+        let mk = self.current_master_key();
+        let subkey = derive_profile_key(&mk, key_trimmed)?;
         let aad = build_profile_aad(key_trimmed, origin_str);
 
         let mut nonce_bytes = [0u8; 12];
@@ -1209,7 +1614,8 @@ impl CredentialVault {
             )));
         }
         let origin_str = stored_origin.as_deref().unwrap_or("");
-        let subkey = derive_profile_key(&self.master_key, key_trimmed)?;
+        let mk = self.current_master_key();
+        let subkey = derive_profile_key(&mk, key_trimmed)?;
         let aad = build_profile_aad(key_trimmed, origin_str);
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&*subkey));
         let plaintext = cipher
@@ -1261,6 +1667,69 @@ impl CredentialVault {
         }
         Ok(keys)
     }
+}
+
+/// Idempotently migrates pre-Stage-1 `vault_credentials` tables to include `tier`,
+/// `sync_policy`, `totp_custody`, `custody_kdf_alg`, and `updated_at_ms`, and backfills
+/// `totp_custody = 'co_located'` for pre-existing credentials with `has_totp != 0`.
+fn migrate_vault_credentials_stage1_columns(conn: &Connection) -> Result<(), BotBrowserError> {
+    let existing_cols: std::collections::HashSet<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(vault_credentials)")
+            .map_err(|e| BotBrowserError::Storage(format!("inspect vault_credentials cols: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| BotBrowserError::Storage(format!("read vault_credentials cols: {e}")))?;
+        let mut set = std::collections::HashSet::new();
+        for col in rows {
+            set.insert(
+                col.map_err(|e| BotBrowserError::Storage(format!("decode column name: {e}")))?,
+            );
+        }
+        set
+    };
+
+    let additions: &[(&str, &str)] = &[
+        ("tier", "ALTER TABLE vault_credentials ADD COLUMN tier TEXT NOT NULL DEFAULT 'tier0'"),
+        (
+            "sync_policy",
+            "ALTER TABLE vault_credentials ADD COLUMN sync_policy TEXT NOT NULL DEFAULT 'cloud_zk_only'",
+        ),
+        (
+            "totp_custody",
+            "ALTER TABLE vault_credentials ADD COLUMN totp_custody TEXT NOT NULL DEFAULT 'none'",
+        ),
+        (
+            "custody_kdf_alg",
+            "ALTER TABLE vault_credentials ADD COLUMN custody_kdf_alg TEXT",
+        ),
+        (
+            "updated_at_ms",
+            "ALTER TABLE vault_credentials ADD COLUMN updated_at_ms INTEGER",
+        ),
+    ];
+
+    for (col_name, ddl) in additions {
+        if !existing_cols.contains(*col_name) {
+            conn.execute(ddl, []).map_err(|e| {
+                BotBrowserError::Storage(format!(
+                    "failed migrating vault_credentials column `{col_name}`: {e}"
+                ))
+            })?;
+        }
+    }
+
+    conn.execute_batch(
+        "UPDATE vault_credentials
+         SET totp_custody = 'co_located'
+         WHERE has_totp != 0 AND (totp_custody IS NULL OR totp_custody = 'none');
+         UPDATE vault_credentials
+         SET updated_at_ms = created_at_ms
+         WHERE updated_at_ms IS NULL;",
+    )
+    .map_err(|e| BotBrowserError::Storage(format!("backfill Stage 1 vault columns: {e}")))?;
+
+    Ok(())
 }
 
 fn derive_profile_key(
@@ -1327,6 +1796,39 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> Result<CredentialMeta, rusqlite::Erro
     })
 }
 
+fn row_to_security_record(
+    row: &rusqlite::Row<'_>,
+) -> Result<CredentialSecurityRecord, rusqlite::Error> {
+    let meta = row_to_meta(row)?;
+    let tier_raw: String = row.get(7)?;
+    let sync_raw: String = row.get(8)?;
+    let totp_raw: String = row.get(9)?;
+    let custody_kdf_alg: Option<String> = row.get(10)?;
+    let updated_at_ms: i64 = row.get(11)?;
+
+    let tier = VaultAssetTier::parse_str(&tier_raw).unwrap_or(VaultAssetTier::Tier0);
+    let sync_policy =
+        VaultSyncPolicy::parse_str(&sync_raw).unwrap_or(VaultSyncPolicy::CloudZkOnly);
+    let totp_custody = TotpCustodyPolicy::parse_str(&totp_raw).unwrap_or(if meta.has_totp {
+        TotpCustodyPolicy::CoLocated
+    } else {
+        TotpCustodyPolicy::None
+    });
+    let classification = VaultAssetClassification {
+        tier,
+        sync_policy,
+        totp_custody,
+        custody_kdf_alg,
+    };
+    let badge = classification.custody_badge();
+    Ok(CredentialSecurityRecord {
+        meta,
+        classification,
+        badge,
+        updated_at_ms,
+    })
+}
+
 pub fn mask_account_hint(username: &str) -> String {
     let trimmed = username.trim();
     if trimmed.is_empty() {
@@ -1352,4 +1854,104 @@ pub fn mask_account_hint(username: &str) -> String {
     let prefix_len = if char_count > 4 { 2 } else { 1 };
     let prefix: String = trimmed.chars().take(prefix_len).collect();
     format!("{prefix}***")
+}
+
+#[cfg(test)]
+mod stage1_migration_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn legacy_9_column_sqlite_vault_migrates_idempotently_to_stage1_columns() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("legacy_vault.sqlite");
+        let key_bytes = [0x44u8; 32];
+        let key_store = MemoryMasterKeyStore::from_bytes(key_bytes);
+
+        {
+            let conn = Connection::open(&db_path).expect("create legacy db");
+            conn.execute_batch(
+                "CREATE TABLE vault_credentials (
+                     credential_id TEXT PRIMARY KEY NOT NULL,
+                     origin TEXT NOT NULL,
+                     account_hint TEXT NOT NULL,
+                     has_totp INTEGER NOT NULL,
+                     reuse_policy TEXT NOT NULL,
+                     nonce BLOB NOT NULL,
+                     ciphertext BLOB NOT NULL,
+                     created_at_ms INTEGER NOT NULL,
+                     last_used_at_ms INTEGER
+                 );",
+            )
+            .unwrap();
+            let (n1, ct1) = CredentialVault::encrypt_secret_payload_with_key(
+                &key_bytes,
+                "cred_legacy_totp",
+                "https://github.com",
+                &SecretPayload {
+                    username: "alice".to_string(),
+                    password: "pw1".to_string(),
+                    totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+                },
+            )
+            .unwrap();
+            let (n2, ct2) = CredentialVault::encrypt_secret_payload_with_key(
+                &key_bytes,
+                "cred_legacy_plain",
+                "https://example.com",
+                &SecretPayload {
+                    username: "bob".to_string(),
+                    password: "pw2".to_string(),
+                    totp_secret: None,
+                },
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vault_credentials VALUES (?1, 'https://github.com', 'al***', 1, 'auto_reuse', ?2, ?3, 1000, NULL)",
+                params!["cred_legacy_totp", n1.as_slice(), ct1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vault_credentials VALUES (?1, 'https://example.com', 'bo***', 0, 'auto_reuse', ?2, ?3, 2000, NULL)",
+                params!["cred_legacy_plain", n2.as_slice(), ct2],
+            )
+            .unwrap();
+        }
+
+        let vault = CredentialVault::open(&db_path, &key_store).expect("migrate legacy db");
+        drop(vault);
+        let vault = CredentialVault::open(&db_path, &key_store).expect("reopen migrated db");
+
+        let r1 = vault
+            .get_security_record("cred_legacy_totp")
+            .expect("record 1");
+        assert_eq!(r1.classification.tier, VaultAssetTier::Tier0);
+        assert_eq!(r1.classification.sync_policy, VaultSyncPolicy::CloudZkOnly);
+        assert_eq!(
+            r1.classification.totp_custody,
+            TotpCustodyPolicy::CoLocated,
+            "legacy has_totp=1 row must backfill totp_custody=co_located"
+        );
+        assert_eq!(r1.updated_at_ms, 1000);
+
+        let r2 = vault
+            .get_security_record("cred_legacy_plain")
+            .expect("record 2");
+        assert_eq!(r2.classification.totp_custody, TotpCustodyPolicy::None);
+        assert_eq!(r2.updated_at_ms, 2000);
+
+        assert!(
+            vault
+                .update_credential_classification(
+                    "cred_legacy_plain",
+                    &VaultAssetClassification {
+                        tier: VaultAssetTier::Tier0,
+                        sync_policy: VaultSyncPolicy::CloudAllowed,
+                        totp_custody: TotpCustodyPolicy::None,
+                        custody_kdf_alg: None,
+                    }
+                )
+                .is_err()
+        );
+    }
 }

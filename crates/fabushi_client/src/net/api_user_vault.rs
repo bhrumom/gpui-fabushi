@@ -4,8 +4,10 @@ use fabushi_proto::user_vault::{
     AccountWrapKeyResponse, ApproveDeviceSyncRequest, ArchiveLocalBotReplyRequest,
     ArchiveLocalBotReplyResponse, DeviceSyncActionResponse, DeviceSyncRequestBody,
     DeviceSyncRequestResponse, DeviceSyncStatusResponse, PendingDeviceSyncListResponse,
-    UpsertUserVaultItemRequest, UpsertUserVaultItemResponse, UserVaultEnvelopeResponse,
-    UserVaultKeyEnvelopeDto, UserVaultSyncPullResponse,
+    UpsertUserVaultItemRequest, UpsertUserVaultItemResponse, UpsertUserVaultItemV2Request,
+    UserVaultEnvelopeResponse, UserVaultEnvelopeV2Response, UserVaultKeyEnvelopeDto,
+    UserVaultKeyEnvelopeV2Dto, UserVaultSyncPullResponse, UserVaultSyncPullV2Response,
+    is_legacy_v1_sync_pull_category,
 };
 use reqwest::Method;
 
@@ -14,6 +16,19 @@ impl HttpClient {
         &self,
         token: &str,
     ) -> Result<UserVaultEnvelopeResponse, HttpClientError> {
+        self.request_json(
+            Method::GET,
+            "/api/v1/user-vault/envelope",
+            Some(token),
+            None::<&()>,
+        )
+        .await
+    }
+
+    pub async fn get_user_vault_envelope_v2(
+        &self,
+        token: &str,
+    ) -> Result<UserVaultEnvelopeV2Response, HttpClientError> {
         self.request_json(
             Method::GET,
             "/api/v1/user-vault/envelope",
@@ -50,12 +65,60 @@ impl HttpClient {
         .await
     }
 
+    pub async fn put_user_vault_envelope_v2(
+        &self,
+        token: &str,
+        envelope: &UserVaultKeyEnvelopeV2Dto,
+    ) -> Result<UserVaultEnvelopeV2Response, HttpClientError> {
+        self.request_json(
+            Method::PUT,
+            "/api/v1/user-vault/envelope",
+            Some(token),
+            Some(envelope),
+        )
+        .await
+    }
+
     pub async fn pull_user_vault_items(
         &self,
         token: &str,
         since_revision: Option<i64>,
         category: Option<&str>,
     ) -> Result<UserVaultSyncPullResponse, HttpClientError> {
+        let mut params = Vec::new();
+        if let Some(rev) = since_revision {
+            params.push(format!("since_revision={rev}"));
+        }
+        let has_explicit_category = category.map(str::trim).is_some_and(|s| !s.is_empty());
+        if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(format!("category={}", percent_encode_rfc3986(cat)));
+        }
+        let path = if params.is_empty() {
+            "/api/v1/user-vault/items".to_string()
+        } else {
+            format!("/api/v1/user-vault/items?{}", params.join("&"))
+        };
+        let mut resp: UserVaultSyncPullResponse = self
+            .request_json(Method::GET, &path, Some(token), None::<&()>)
+            .await?;
+        if !has_explicit_category {
+            // Forward-compatibility for legacy v1 sync consumers: advance `latest_revision`
+            // across all items while skipping unknown Envelope v2/future categories without
+            // overwriting or deleting them.
+            let max_item_rev = resp.items.iter().map(|i| i.revision).max().unwrap_or(0);
+            resp.latest_revision = resp.latest_revision.max(max_item_rev);
+            resp.items
+                .retain(|item| is_legacy_v1_sync_pull_category(&item.category));
+        }
+        Ok(resp)
+    }
+
+    pub async fn pull_user_vault_items_v2(
+        &self,
+        token: &str,
+        since_revision: Option<i64>,
+        category: Option<&str>,
+    ) -> Result<UserVaultSyncPullV2Response, HttpClientError> {
         let mut params = Vec::new();
         if let Some(rev) = since_revision {
             params.push(format!("since_revision={rev}"));
@@ -78,6 +141,22 @@ impl HttpClient {
         category: &str,
         item_key: &str,
         req: &UpsertUserVaultItemRequest,
+    ) -> Result<UpsertUserVaultItemResponse, HttpClientError> {
+        let path = format!(
+            "/api/v1/user-vault/items/{}/{}",
+            percent_encode_rfc3986(category.trim()),
+            percent_encode_rfc3986(item_key.trim())
+        );
+        self.request_json(Method::PUT, &path, Some(token), Some(req))
+            .await
+    }
+
+    pub async fn put_user_vault_item_v2(
+        &self,
+        token: &str,
+        category: &str,
+        item_key: &str,
+        req: &UpsertUserVaultItemV2Request,
     ) -> Result<UpsertUserVaultItemResponse, HttpClientError> {
         let path = format!(
             "/api/v1/user-vault/items/{}/{}",

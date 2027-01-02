@@ -525,4 +525,3 @@ fn test_parse_binary_version_output_and_stale_bundle_rejection() {
         resolved.display()
     );
 }
-

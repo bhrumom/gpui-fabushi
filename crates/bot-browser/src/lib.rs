@@ -16,6 +16,7 @@ pub mod observer;
 pub mod orchestrator;
 pub mod page_ledger;
 pub mod proxy_bridge;
+pub mod proxy_resolve;
 pub mod readonly_eval;
 pub mod ref_registry;
 pub mod round_status;
@@ -28,6 +29,8 @@ pub mod snapshot_v2;
 pub mod totp;
 pub mod types;
 pub mod vault;
+pub mod vault_security;
+pub mod vault_security_custody;
 
 pub use browser_policy::BrowserPermissionPromptReason;
 pub use backend::{
@@ -76,6 +79,11 @@ pub use proxy_bridge::{
     ExitGeoProbeResult, LocalProxyBridge, PROXY_BRIDGE_REALM, ProxyBridgeManager,
     http_proxy_connect_handshake, parse_exit_geo_json, probe_exit_geo, socks5_handshake_connect,
     validate_resolved_proxy_addrs,
+};
+pub use proxy_resolve::{
+    AccountProxyOverride, LoopbackProxyAllowRule, LoopbackSelfProxyAllowlist,
+    ProxyResolutionSource, ProxyResolveOptions, ResolvedProxyDecision, resolve_proxy,
+    resolve_proxy_with_options,
 };
 pub use host_facts::{
     BlockedOriginEvent, BrowserHostFacts, HostFactsCollector, OriginObservation,
@@ -181,3 +189,5 @@ pub use vault::{
     LEGACY_KEYRING_SERVICE, MasterKeyStore, MemoryMasterKeyStore, SystemKeyringMasterKeyStore,
     VaultSyncCredentialPayload, mask_account_hint,
 };
+
+pub use vault_security::*;

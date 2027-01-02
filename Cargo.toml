@@ -167,6 +167,37 @@ debug = 0
 strip = "debuginfo"
 incremental = false
 
+# Cap LLVM codegen-units on the 4 largest workspace crates so dev/ci builds do not
+# spawn 256 concurrent LLVM IR units (cuts peak rustc RSS & link object fan-in).
+[profile.dev.package.fabushi_desktop]
+codegen-units = 32
+
+[profile.dev.package.fabushi_server]
+codegen-units = 32
+
+[profile.dev.package.fabushi_harness]
+codegen-units = 32
+
+[profile.dev.package.fabushi_host_runtime]
+codegen-units = 32
+
+[profile.ci.package.fabushi_desktop]
+codegen-units = 32
+
+[profile.ci.package.fabushi_server]
+codegen-units = 32
+
+[profile.ci.package.fabushi_harness]
+codegen-units = 32
+
+[profile.ci.package.fabushi_host_runtime]
+codegen-units = 32
+
+# Ultra-low-memory profile for 8-16 GiB RAM laptops and cloud sandboxes
+[profile.dev-lowmem]
+inherits = "dev"
+codegen-units = 8
+
 [profile.release-fast]
 inherits = "release"
 opt-level = 2

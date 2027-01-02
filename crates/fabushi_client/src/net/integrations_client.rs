@@ -34,8 +34,11 @@ fn build_no_redirect_client(
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     match proxy {
-        Some(cfg) if !cfg.is_direct() => match cfg.to_reqwest_proxy() {
-            Ok(Some(p)) => builder = builder.proxy(p),
+        Some(cfg) if cfg.is_direct() => {
+            builder = builder.no_proxy();
+        }
+        Some(cfg) => match cfg.to_reqwest_proxy() {
+            Ok(Some(p)) => builder = builder.no_proxy().proxy(p),
             Ok(None) => builder = builder.no_proxy(),
             Err(_) if cfg.fallback_to_direct => builder = builder.no_proxy(),
             Err(err) => {
@@ -46,7 +49,18 @@ fn build_no_redirect_client(
                 ));
             }
         },
-        _ => builder = builder.no_proxy(),
+        None => {}
+    }
+    if let Some(ca_path) = crate::net::proxy::resolve_custom_ca_cert_path()
+        && let Ok(pem_bytes) = std::fs::read(&ca_path)
+    {
+        if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem_bytes) {
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        } else if let Ok(cert) = reqwest::Certificate::from_pem(&pem_bytes) {
+            builder = builder.add_root_certificate(cert);
+        }
     }
     builder.build().map_err(|e| {
         ApiWireError::new(
@@ -132,6 +146,13 @@ impl PriorityApiTransport {
         json_body: Option<Value>,
         extra_headers: &[(&'static str, &'static str)],
     ) -> Result<(u16, String), ApiWireError> {
+        if let Err(err) = http.ensure_request_egress_allowed(&spec.method, spec.path).await {
+            return Err(ApiWireError::new(
+                WireError::new(WireKind::Unreachable, err.to_string()),
+                Some("egress_guard_blocked".to_string()),
+                None,
+            ));
+        }
         let client = self.resolve_client(http.proxy())?;
         let url = http.endpoint_url(spec.path);
         let device_id = http.device_id();

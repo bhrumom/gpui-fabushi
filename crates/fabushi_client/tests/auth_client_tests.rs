@@ -660,3 +660,449 @@ async fn test_alipay_start_fallback_uses_oauth_callback_and_poll_preserves_termi
     );
 }
 
+mod egress_guard_integration_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use axum::extract::State;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use fabushi_client::net::billing_client::BillingClient;
+    use fabushi_client::{
+        BillingPaymentRail, BillingPlanId, CheckoutRequest, ClientConfig, ClientProxyConfig, EgressGuardConfig,
+        EgressGuardMode, EgressIpKind, HttpClient, LoginRequest, RegisterRequest,
+        ResidentialProxyConfig, TelegramClient,
+    };
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[derive(Clone)]
+    struct MockEgressState {
+        probe_payload: Arc<parking_lot::RwLock<Value>>,
+        login_hits: Arc<AtomicUsize>,
+        register_hits: Arc<AtomicUsize>,
+        checkout_hits: Arc<AtomicUsize>,
+        health_hits: Arc<AtomicUsize>,
+    }
+
+    async fn spawn_mock_backend(initial_probe: Value) -> (String, MockEgressState) {
+        let state = MockEgressState {
+            probe_payload: Arc::new(parking_lot::RwLock::new(initial_probe)),
+            login_hits: Arc::new(AtomicUsize::new(0)),
+            register_hits: Arc::new(AtomicUsize::new(0)),
+            checkout_hits: Arc::new(AtomicUsize::new(0)),
+            health_hits: Arc::new(AtomicUsize::new(0)),
+        };
+        let app_state = state.clone();
+        let router = Router::new()
+            .route(
+                "/mock-ipinfo",
+                get(|State(st): State<MockEgressState>| async move {
+                    let body = st.probe_payload.read().clone();
+                    Json(body)
+                }),
+            )
+            .route(
+                "/health",
+                get(|State(st): State<MockEgressState>| async move {
+                    st.health_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"ok": true}))
+                }),
+            )
+            .route(
+                "/api/v1/auth/login",
+                post(|State(st): State<MockEgressState>| async move {
+                    st.login_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "user_id": 100001,
+                        "username": "bhrumom",
+                        "session_id": "sess_res_1",
+                        "token": "tok_res_1",
+                        "first_name": "Bhrum"
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/auth/register",
+                post(|State(st): State<MockEgressState>| async move {
+                    st.register_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "user_id": 100002,
+                        "username": "new_user",
+                        "session_id": "sess_res_2",
+                        "token": "tok_res_2"
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/billing/checkout/subscription",
+                post(|State(st): State<MockEgressState>| async move {
+                    st.checkout_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "order_id": "ord_sub_1",
+                        "rail": "stripe",
+                        "checkout_url": "https://checkout.stripe.com/c/pay/cs_test_123"
+                    }))
+                }),
+            )
+            .with_state(app_state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), state)
+    }
+
+    /// Spawns a real RFC 1928 + RFC 1929 authenticated SOCKS5 server forwarding TCP to target.
+    async fn spawn_mock_socks5_residential_proxy(
+        expected_user: &'static str,
+        expected_pass: &'static str,
+    ) -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind socks5");
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_loop = Arc::clone(&accepted);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let counter = Arc::clone(&accepted_loop);
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 2];
+                    if stream.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; hdr[1] as usize];
+                    if stream.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if !methods.contains(&0x02) {
+                        let _ = stream.write_all(&[0x05, 0xFF]).await;
+                        return;
+                    }
+                    if stream.write_all(&[0x05, 0x02]).await.is_err() {
+                        return;
+                    }
+                    let mut ver_ulen = [0u8; 2];
+                    if stream.read_exact(&mut ver_ulen).await.is_err() || ver_ulen[0] != 0x01 {
+                        return;
+                    }
+                    let mut ubytes = vec![0u8; ver_ulen[1] as usize];
+                    if stream.read_exact(&mut ubytes).await.is_err() {
+                        return;
+                    }
+                    let mut plen = [0u8; 1];
+                    if stream.read_exact(&mut plen).await.is_err() {
+                        return;
+                    }
+                    let mut pbytes = vec![0u8; plen[0] as usize];
+                    if stream.read_exact(&mut pbytes).await.is_err() {
+                        return;
+                    }
+                    if ubytes != expected_user.as_bytes() || pbytes != expected_pass.as_bytes() {
+                        let _ = stream.write_all(&[0x01, 0x01]).await;
+                        return;
+                    }
+                    if stream.write_all(&[0x01, 0x00]).await.is_err() {
+                        return;
+                    }
+                    let mut cmd = [0u8; 4];
+                    if stream.read_exact(&mut cmd).await.is_err() || cmd[1] != 0x01 {
+                        return;
+                    }
+                    let host = match cmd[3] {
+                        0x01 => {
+                            let mut ip = [0u8; 4];
+                            if stream.read_exact(&mut ip).await.is_err() {
+                                return;
+                            }
+                            std::net::Ipv4Addr::from(ip).to_string()
+                        }
+                        0x03 => {
+                            let mut dlen = [0u8; 1];
+                            if stream.read_exact(&mut dlen).await.is_err() {
+                                return;
+                            }
+                            let mut dom = vec![0u8; dlen[0] as usize];
+                            if stream.read_exact(&mut dom).await.is_err() {
+                                return;
+                            }
+                            String::from_utf8_lossy(&dom).to_string()
+                        }
+                        _ => return,
+                    };
+                    let mut pbuf = [0u8; 2];
+                    if stream.read_exact(&mut pbuf).await.is_err() {
+                        return;
+                    }
+                    let target_port = u16::from_be_bytes(pbuf);
+                    let Ok(mut upstream) = TcpStream::connect((host.as_str(), target_port)).await
+                    else {
+                        let _ = stream
+                            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        return;
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if stream
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                });
+            }
+        });
+
+        (port, accepted)
+    }
+
+    /// Spawns a 1st-hop HTTP CONNECT proxy (simulating `127.0.0.1:18081` local_proxy.py on Muse VM).
+    async fn spawn_mock_first_hop_http_connect_proxy() -> (u16, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http proxy");
+        let port = listener.local_addr().unwrap().port();
+        let connect_tunnels = Arc::new(AtomicUsize::new(0));
+        let tunnels_loop = Arc::clone(&connect_tunnels);
+
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let counter = Arc::clone(&tunnels_loop);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut b = [0u8; 1024];
+                    loop {
+                        let Ok(n) = client.read(&mut b).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&b[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let hdr = String::from_utf8_lossy(&buf);
+                    let first = hdr.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    if parts.next() != Some("CONNECT") {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let Some(authority) = parts.next() else { return };
+                    let Ok(mut upstream) = TcpStream::connect(authority).await else {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                });
+            }
+        });
+
+        (port, connect_tunnels)
+    }
+
+    #[tokio::test]
+    async fn datacenter_fastly_exit_blocks_login_register_and_card_checkout_fail_closed() {
+        let (base_url, mock_state) = spawn_mock_backend(json!({
+            "ip": "87.81.226.74",
+            "city": "New York City",
+            "region": "New York",
+            "country": "US",
+            "org": "AS394192 Fastly, Inc."
+        }))
+        .await;
+
+        let guard_cfg = EgressGuardConfig {
+            mode: EgressGuardMode::ResidentialSensitive,
+            probe_ttl_secs: 60,
+            probe_url_override: Some(format!("{base_url}/mock-ipinfo")),
+            enforce_on_loopback_targets: true,
+        };
+
+        let http = HttpClient::new_with_egress(
+            base_url.clone(),
+            Duration::from_secs(5),
+            None,
+            None,
+            None,
+            None,
+            guard_cfg,
+        );
+
+        let snap = http.probe_egress_now().await.expect("probe must return snapshot");
+        assert_eq!(snap.kind, EgressIpKind::Datacenter);
+        assert_eq!(snap.asn.as_deref(), Some("AS394192"));
+
+        // Non-sensitive health check remains permitted in ResidentialSensitive mode.
+        assert!(http.check_health().await.expect("health allowed"));
+        assert_eq!(mock_state.health_hits.load(Ordering::SeqCst), 1);
+
+        // Login MUST be blocked fail-closed BEFORE sending credentials to the server.
+        let login_err = http
+            .login(&LoginRequest {
+                username: "bhrumom".into(),
+                password: "secret".into(),
+                device_name: "test".into(),
+            })
+            .await
+            .expect_err("datacenter exit must block login");
+        let msg = login_err.to_string();
+        assert!(msg.contains("AS394192"), "error must report detected ASN: {msg}");
+        assert!(msg.contains("87.81.226.74"), "error must report detected IP: {msg}");
+        assert_eq!(
+            mock_state.login_hits.load(Ordering::SeqCst),
+            0,
+            "zero login packets may hit server when blocked by Egress Guard"
+        );
+
+        // Registration MUST be blocked fail-closed.
+        let reg_err = http
+            .register(&RegisterRequest {
+                username: "new_user".into(),
+                password: "secret".into(),
+                first_name: "New".into(),
+                device_name: "test".into(),
+            })
+            .await
+            .expect_err("datacenter exit must block register");
+        assert!(reg_err.to_string().contains("auth.register"));
+        assert_eq!(mock_state.register_hits.load(Ordering::SeqCst), 0);
+
+        // Billing subscription / card checkout MUST be blocked fail-closed.
+        let billing = BillingClient::new(http.clone()).with_token("tok_existing");
+        let bill_err = billing
+            .checkout_subscription(&CheckoutRequest {
+                plan_id: Some(BillingPlanId::GoPlus),
+                rail: BillingPaymentRail::Stripe,
+                seat_count: None,
+                amount_usd_micros: None,
+                currency: None,
+                duration_days: None,
+                idempotency_key: None,
+                success_url: None,
+                cancel_url: None,
+            })
+            .await
+            .expect_err("datacenter exit must block checkout");
+        assert_eq!(bill_err.api_code(), Some("egress_guard_blocked"));
+        assert_eq!(mock_state.checkout_hits.load(Ordering::SeqCst), 0);
+
+        // Switching to ResidentialStrictAll blocks even non-sensitive check_health!
+        http.set_egress_guard_config(EgressGuardConfig {
+            mode: EgressGuardMode::ResidentialStrictAll,
+            probe_ttl_secs: 60,
+            probe_url_override: Some(format!("{base_url}/mock-ipinfo")),
+            enforce_on_loopback_targets: true,
+        });
+        let strict_health_err = http
+            .check_health()
+            .await
+            .expect_err("strict_all must block all requests on datacenter exit");
+        assert!(strict_health_err.to_string().contains("AS394192"));
+        assert_eq!(mock_state.health_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn chained_external_socks5_residential_proxy_succeeds_and_never_falls_back_when_down() {
+        let (base_url, mock_state) = spawn_mock_backend(json!({
+            "ip": "71.83.142.19",
+            "city": "Los Angeles",
+            "region": "California",
+            "country": "US",
+            "org": "AS20115 Charter Communications Inc"
+        }))
+        .await;
+
+        let (first_hop_port, first_hop_tunnels) = spawn_mock_first_hop_http_connect_proxy().await;
+        let (socks_port, socks_tunnels) =
+            spawn_mock_socks5_residential_proxy("res_user", "res_pass_99").await;
+
+        let res_cfg = ResidentialProxyConfig::from_urls(
+            &format!("socks5://res_user:res_pass_99@127.0.0.1:{socks_port}"),
+            Some(&format!("http://127.0.0.1:{first_hop_port}")),
+        )
+        .expect("valid chained residential config");
+
+        let client_cfg = ClientConfig {
+            server_url: base_url.clone(),
+            http_timeout_secs: 5,
+            max_reconnect_attempts: 0,
+            proxy: Some(ClientProxyConfig::http("127.0.0.1", first_hop_port)),
+            residential_proxy: Some(res_cfg),
+            egress_guard: EgressGuardConfig {
+                mode: EgressGuardMode::ResidentialStrictAll,
+                probe_ttl_secs: 60,
+                probe_url_override: Some(format!("{base_url}/mock-ipinfo")),
+                enforce_on_loopback_targets: true,
+            },
+            ..Default::default()
+        };
+
+        let tg = TelegramClient::new(client_cfg);
+        let probe = tg
+            .http_client
+            .probe_egress_now()
+            .await
+            .expect("probe through chained socks5");
+        assert_eq!(probe.kind, EgressIpKind::Residential);
+        assert_eq!(probe.asn.as_deref(), Some("AS20115"));
+
+        // Login succeeds strictly through 1st-hop CONNECT -> 2nd-hop SOCKS5 residential proxy.
+        let auth = tg
+            .login(&LoginRequest {
+                username: "bhrumom".into(),
+                password: "pw".into(),
+                device_name: "vm".into(),
+            })
+            .await
+            .expect("login allowed on verified residential exit");
+        assert_eq!(auth.username, "bhrumom");
+        assert!(first_hop_tunnels.load(Ordering::SeqCst) >= 2);
+        assert!(socks_tunnels.load(Ordering::SeqCst) >= 2);
+        let hits_before_failure = mock_state.login_hits.load(Ordering::SeqCst);
+        assert_eq!(hits_before_failure, 1);
+
+        // Now point residential_proxy to an unreachable port (or wrong credentials) while keeping
+        // the working 1st-hop proxy alive: MUST fail-closed with ZERO fallback to 1st-hop or direct!
+        let dead_res = ResidentialProxyConfig::from_urls(
+            "socks5://res_user:wrong_pass@127.0.0.1:1",
+            Some(&format!("http://127.0.0.1:{first_hop_port}")),
+        )
+        .expect("parse dead residential proxy");
+        tg.apply_residential_proxy(Some(dead_res))
+            .expect("bridge updates to dead upstream");
+
+        let fail_err = tg
+            .login(&LoginRequest {
+                username: "bhrumom".into(),
+                password: "pw".into(),
+                device_name: "vm".into(),
+            })
+            .await
+            .expect_err("dead residential proxy must fail-closed without fallback");
+        assert!(
+            fail_err.to_string().contains("Fail-Closed")
+                || fail_err.to_string().contains("fail-closed"),
+            "unexpected error: {fail_err}"
+        );
+        assert_eq!(
+            mock_state.login_hits.load(Ordering::SeqCst),
+            hits_before_failure,
+            "zero requests may leak directly or via first-hop datacenter proxy when residential proxy fails"
+        );
+    }
+}

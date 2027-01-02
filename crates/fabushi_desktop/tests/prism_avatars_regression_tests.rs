@@ -660,7 +660,7 @@ fn legacy_avatar_elimination_locks_all_surfaces_to_prism_and_candy_3d() {
             .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"))
     };
 
-    let codex_plugins = read_src("src/views/content_hub/codex_plugins_view.rs");
+    let codex_plugins = read_src("../fabushi_desktop_content_hub/src/codex_plugins_view.rs");
     assert!(
         !codex_plugins.contains("render_plush_seed_avatar"),
         "Plugins Hub must use render_canonical_bot_avatar instead of legacy render_plush_seed_avatar"
@@ -672,7 +672,7 @@ fn legacy_avatar_elimination_locks_all_surfaces_to_prism_and_candy_3d() {
         "Plugins Hub -> Assistants must render canonical 3D avatars matching Chat Sidebar"
     );
 
-    let marketplace = read_src("src/views/content_hub/marketplace_view.rs");
+    let marketplace = read_src("../fabushi_desktop_content_hub/src/marketplace_view.rs");
     assert!(
         !marketplace.contains("render_plush_seed_avatar"),
         "Marketplace detail/group views must not call legacy render_plush_seed_avatar"
@@ -696,19 +696,19 @@ fn legacy_avatar_elimination_locks_all_surfaces_to_prism_and_candy_3d() {
         "Settings -> Plugins -> Assistants must render canonical 3D avatars"
     );
 
-    let dock_overlay = read_src("src/components/bots/bot_dock_overlay.rs");
+    let dock_overlay = read_src("../fabushi_desktop_bots/src/bot_dock_overlay.rs");
     assert!(
         !dock_overlay.contains("composite_plush_rgba"),
         "bot_dock_overlay must composite Prism/Candy 3D sprites instead of legacy composite_plush_rgba"
     );
 
-    let crew_pile = read_src("src/components/bloub_avatar/crew_pile.rs");
+    let crew_pile = read_src("../fabushi_desktop_ui/src/components/bloub_avatar/crew_pile.rs");
     assert!(
         !crew_pile.contains("shanhaijing_avatars") && !crew_pile.contains("openbot_plush/bloub"),
         "crew_pile must render Prism 3D avatars instead of legacy Shanhaijing/plush bitmaps"
     );
 
-    let clusters_editor = read_src("src/components/bloub_avatar/clusters_and_editor.rs");
+    let clusters_editor = read_src("../fabushi_desktop_ui/src/components/bloub_avatar/clusters_and_editor.rs");
     assert!(
         !clusters_editor.contains("cached_static_head_case_render_image")
             && !clusters_editor.contains("composite_head_case_live"),
@@ -879,7 +879,7 @@ fn group_owner_resolution_and_topbar_avatar_click_interaction_invariants() {
         "group stage header must expose clickable per-member avatars emitting InspectGroupMember"
     );
 
-    let clusters = read_src("src/components/bloub_avatar/clusters_and_editor.rs");
+    let clusters = read_src("../fabushi_desktop_ui/src/components/bloub_avatar/clusters_and_editor.rs");
     assert!(
         clusters.contains("let has_custom_photo =")
             && clusters.contains(".when(has_custom_photo, |el|"),

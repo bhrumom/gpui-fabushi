@@ -353,7 +353,7 @@ def t2_f06_05_disk_cache_zero_fsync_read_preserved(ctx: RunContext) -> None:
 
 
 def t2_f07_01_momentum_phase_tail_zero_double_jump(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     m = re.search(r"sel!\s*\(\s*scrollWheel:\s*\)\s*,\s*([A-Za-z0-9_]+)", wk)
     check(m is not None, "T2-F07: GPUIWKWebView scrollWheel: selector handler not registered")
     handler_body = extract_fn_body(wk, m.group(1))
@@ -366,7 +366,7 @@ def t2_f07_01_momentum_phase_tail_zero_double_jump(ctx: RunContext) -> None:
 
 
 def t2_f07_02_explore_mode_and_games_retain_native_wheel_zoom(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     m = re.search(r"sel!\s*\(\s*scrollWheel:\s*\)\s*,\s*([A-Za-z0-9_]+)", wk)
     check(m is not None, "T2-F07: GPUIWKWebView scrollWheel: selector handler not registered")
     handler_body = extract_fn_body(wk, m.group(1))
@@ -385,7 +385,7 @@ def t2_f07_03_swipe_wheel_controller_inertia_bounds_intact(ctx: RunContext) -> N
 
 
 def t2_f07_04_cef_explore_mode_still_sends_wheel_to_browser(ctx: RunContext) -> None:
-    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop_browser/src/engine_surface.rs")
     check_in("swipe_browse_passthrough", surf, "T2-F07: CefEngineSurface swipe_browse_passthrough required")
     check_in("send_wheel", surf, "T2-F07: CefEngineSurface must still forward wheel in Explore/non-passthrough mode")
 
@@ -443,7 +443,7 @@ def t2_f08_05_zero_sync_webkit_mutation_in_canvas_paint(ctx: RunContext) -> None
 
 
 def t2_f09_01_hosted_web_third_party_isolation_preserved(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     ws = _desktop_scenes_joined(ctx)
     check_in("pub fn hosted_web_isolated", wk, "T2-F09: hosted_web_isolated constructor must remain intact")
     check_in("hosted_web_isolated(", ws, "T2-F09: third-party HostedUrl scenes MUST keep per-app_id data store isolation")
@@ -515,7 +515,7 @@ def t2_f10_03_cef_shutdown_still_closes_all_tabs_cleanly(ctx: RunContext) -> Non
 
 
 def t2_f10_04_cef_resize_guard_still_resizes_on_real_viewport_change(ctx: RunContext) -> None:
-    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop_browser/src/engine_surface.rs")
     body = extract_fn_body(surf, "set_tab_id")
     check(body is not None, "T2-F10: set_tab_id not found")
     check_in("resize_from_ui", body, "T2-F10: set_tab_id must still send resize_from_ui when size actually differs")

@@ -6832,3 +6832,25 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
   - `check_fabushi_harness_guardrails.py --self-test`: **8/8 PASS** (`0.002s`); strict run: **7/7 PASS** (`2.226s`, H1–H7).
   - `cargo metadata --no-deps --manifest-path apps/browser-engine/Cargo.toml`: **OK**.
   - `clean_build_garbage.py`: freed **`8.94 GB`** (`161` items); single root `target/` at `42G`.
+
+---
+
+## Fabushi v3.0.0-beta.9 Packaging Bloat Fix, `[profile.beta]` & Post-Split Path Audit (`2027-01-02`, Append-Only)
+
+- **Root Cause Found & Fixed (macOS 2× DMG/ZIP Bloat)**: `scripts/package_release.py` duplicated `Contents/MacOS/gpui_telegram_desktop` (131.6 MB) into `Contents/MacOS/fabushi_desktop` for the retired Gate 6.7 ledger check (added in `0753ec40`), inflating `Fabushi-3.0.0-beta.8-macos-arm64.dmg` to `102.6 MB` (`107,582,129` bytes) vs `beta.7`'s `57.2 MB`. Removed the redundant copy (expected macOS DMG size back down to `~54 MB`).
+- **Build Profile & Release Pipeline (`Cargo.toml`, `scripts/package_release.py`, `.github/workflows/release.yml`)**:
+  - Added `[profile.beta]` (`opt-level = 1`, `codegen-units = 256`, `lto = "off"`, `panic = "abort"`, `debug = 0`, `strip = "symbols"`, `incremental = false`; external `[profile.beta.package."*"]` kept at `opt-level = 2, codegen-units = 16`).
+  - Added missing overrides for the 6 split crates (`fabushi_desktop_{ui,bots,community,browser,content_hub}`, `fabushi_server_db`) under `[profile.release-fast]` and `[profile.release]`.
+  - Added `--profile` flag (default `release`) to `scripts/package_release.py`; exported `cargo_profile` (`beta` for prereleases, `release` for stable) from `prepare-release` across macOS, Linux, and Windows release jobs; combined the two Linux `cargo build` commands into one; scoped `Swatinem/rust-cache` `shared-key` by profile (`v2`).
+  - Bumped `[workspace.package].version` `3.0.0-beta.8 -> 3.0.0-beta.9` and synced `Cargo.lock` (`24` workspace entries, `0` `3.0.0-beta.8` refs).
+- **Post-Split Stale Path Audit & Fixes**:
+  - `crates/fabushi_desktop/tests/prism_avatars_regression_tests.rs`: updated 6 stale `read_src(...)` paths to `fabushi_desktop_content_hub`, `fabushi_desktop_bots`, and `fabushi_desktop_ui`.
+  - `tests/e2e_swipe_perf/{common,tier1_features,tier2_boundaries,tier3_interactions,tier4_workloads}.py`: updated 21 stale `macos_wkwebview.rs` / `engine_surface.rs` references to `fabushi_desktop_bots` / `fabushi_desktop_browser`.
+  - Full repo scan confirmed remaining 5 stale `crates/*/src/*` references live strictly inside retired `scripts/verify_ledger_closure.py` / `scripts/test_verify_ledger_closure.py`.
+- **Verification**:
+  - `cargo check --profile beta -p fabushi_app -p fabushi_server --bins`: **exit 0** (`2m 04s`).
+  - `cargo test -p fabushi_desktop --test prism_avatars_regression_tests -- --test-threads=2`: **8/8 PASS** (`0.88s`).
+  - `python3 -m py_compile scripts/package_release.py scripts/package_windows.py tests/e2e_swipe_perf/*.py`: **OK**.
+  - `python3 -m unittest tests/e2e/test_package_release_dmg_signing.py`: **7/7 PASS** (`0.836s`).
+  - `check_opencode_guardrails.py`: **5/5 PASS** (`0.634s`); `check_fabushi_harness_guardrails.py`: **7/7 PASS** (`2.217s`).
+  - `clean_build_garbage.py`: **OK** (freed `0 B` across `1` item).

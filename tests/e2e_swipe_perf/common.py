@@ -36,10 +36,10 @@ SHELL_SCENES_RS = (
 )
 MACOS_DECK_M = REPO_ROOT / "crates" / "fabushi_desktop" / "native" / "macos_scene_deck.m"
 MACOS_WKWEBVIEW_RS = (
-    REPO_ROOT / "crates" / "fabushi_desktop" / "src" / "components" / "bots" / "macos_wkwebview.rs"
+    REPO_ROOT / "crates" / "fabushi_desktop_bots" / "src" / "macos_wkwebview.rs"
 )
 ENGINE_SURFACE_RS = (
-    REPO_ROOT / "crates" / "fabushi_desktop" / "src" / "views" / "browser" / "engine_surface.rs"
+    REPO_ROOT / "crates" / "fabushi_desktop_browser" / "src" / "engine_surface.rs"
 )
 
 CANONICAL_20_SLUGS: tuple[str, ...] = (

@@ -55,7 +55,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "3.0.0-beta.8"
+version = "3.0.0-beta.9"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Fabushi Contributors"]
@@ -203,7 +203,31 @@ codegen-units = 256
 opt-level = 0
 codegen-units = 256
 
+[profile.release-fast.package.fabushi_desktop_ui]
+opt-level = 0
+codegen-units = 256
+
+[profile.release-fast.package.fabushi_desktop_bots]
+opt-level = 0
+codegen-units = 256
+
+[profile.release-fast.package.fabushi_desktop_community]
+opt-level = 0
+codegen-units = 256
+
+[profile.release-fast.package.fabushi_desktop_browser]
+opt-level = 0
+codegen-units = 256
+
+[profile.release-fast.package.fabushi_desktop_content_hub]
+opt-level = 0
+codegen-units = 256
+
 [profile.release-fast.package.fabushi_server]
+opt-level = 0
+codegen-units = 256
+
+[profile.release-fast.package.fabushi_server_db]
 opt-level = 0
 codegen-units = 256
 
@@ -227,6 +251,110 @@ codegen-units = 16
 [profile.release.package.fabushi_desktop]
 opt-level = 1
 codegen-units = 64
+
+[profile.release.package.fabushi_desktop_ui]
+opt-level = 1
+codegen-units = 64
+
+[profile.release.package.fabushi_desktop_bots]
+opt-level = 1
+codegen-units = 64
+
+[profile.release.package.fabushi_desktop_community]
+opt-level = 1
+codegen-units = 64
+
+[profile.release.package.fabushi_desktop_browser]
+opt-level = 1
+codegen-units = 64
+
+[profile.release.package.fabushi_desktop_content_hub]
+opt-level = 1
+codegen-units = 64
+
+# Beta prerelease packaging profile: keep external crates at opt-level=2 for smooth runtime
+# while compiling heavy workspace crates at opt-level=1 with max codegen-units for faster CI releases.
+[profile.beta]
+inherits = "release"
+opt-level = 1
+codegen-units = 256
+lto = "off"
+panic = "abort"
+debug = 0
+strip = "symbols"
+incremental = false
+
+[profile.beta.package."*"]
+opt-level = 2
+codegen-units = 16
+
+[profile.beta.package.fabushi_desktop]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_desktop_ui]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_desktop_bots]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_desktop_community]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_desktop_browser]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_desktop_content_hub]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_server]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_server_db]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_agent]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_harness]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.bot-browser]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_client]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_proto]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_remote_engine]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_cli]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.fabushi_ui_specs]
+opt-level = 1
+codegen-units = 256
+
+[profile.beta.package.mahayana-host-runtime]
+opt-level = 1
+codegen-units = 256
 
 [patch.crates-io]
 gpui = { path = "vendor/gpui-0.2.2" }

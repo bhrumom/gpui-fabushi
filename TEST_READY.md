@@ -2410,3 +2410,11 @@ Every row below is verified directly against `scripts/run_tdesktop_fusion_e2e.py
 - **Verified Delta (vs `bb7fa7c1`)**: **`-309,775` Rust LOC (`-13.08%`)**, **`-2,102` `src/` files (`4,402 -> 2,300`, `-47.8%`)**, monoliths shrunk (`fabushi_desktop` `-43.2%`, `fabushi_server` `-32.6%`, `fabushi_host_runtime` `-52.0%`), **`Cargo.lock` `1,010 -> 966` (`-44`)** via `vendor/gpui-0.2.2` `image` feature trimming (`rav1e`/`av-scenechange`/`exr`/`tiff`/`imgref`/`v_frame`/`built`/`qoi` all `0`).
 - **Verified Compile Speed**: Alternating `app -> server -> app` thrash eliminated (**`~275s -> 7.51s / 0.58s`**, `0` crates rebuilt on 2nd app check); warm 1-line incremental checks `11.32s` (`fabushi_desktop`, `-41.3%`) / `5.88s` (`fabushi_server`, `-29.7%`); non-inc per-crate check `fabushi_desktop` **`67.70s` (`-55.4%`)**, `fabushi_server` **`74.53s` (`-42.8%`)**, `fabushi_harness` **`39.88s` (`-46.8%`)**, `fabushi_agent` **`47.86s` (`-25.2%`)**.
 - **Tests & Guardrails**: **`1,875 / 1,875` tests PASS** (`0` failed, `1` ignored; `cargo check --workspace --bins --keep-going` exit 0), `check_opencode_guardrails.py` **5/5 PASS** (self-test **6/6 PASS**), `check_fabushi_harness_guardrails.py` **7/7 PASS** (self-test **8/8 PASS**), `apps/browser-engine` standalone `cargo metadata` OK, `crates/browser-policy/Cargo.toml` zero `{ workspace = true }`.
+
+---
+
+## Fabushi v3.0.0-beta.9 Packaging Fix & Beta Profile Readiness Stamp (`2027-01-02`, Append-Only)
+
+- **Status**: **`READY`** (`fix/v3.0.0-beta.9-pkg-size-beta-profile`, version `3.0.0-beta.9`, `0` `3.0.0-beta.8` refs in `Cargo.lock`).
+- **Fixes**: Removed retired Gate 6.7 duplicate `Contents/MacOS/fabushi_desktop` binary copy in `scripts/package_release.py` (macOS DMG back from `102.6 MB` to `~54 MB`); added `[profile.beta]` + split crate overrides in `Cargo.toml`; wired `cargo_profile` + combined Linux build + profile-scoped cache keys in `.github/workflows/release.yml`; fixed 27 stale post-split paths across `prism_avatars_regression_tests.rs` and `tests/e2e_swipe_perf/`.
+- **Verified**: `cargo check --profile beta -p fabushi_app -p fabushi_server --bins` exit 0, `prism_avatars_regression_tests` **8/8 PASS**, `test_package_release_dmg_signing.py` **7/7 PASS**, `check_opencode_guardrails.py` **5/5 PASS**, `check_fabushi_harness_guardrails.py` **7/7 PASS**.

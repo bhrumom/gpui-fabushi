@@ -488,7 +488,7 @@ def t1_f06_05_bounded_single_entry_cover_extraction(ctx: RunContext) -> None:
 
 
 def t1_f07_01_macos_native_scroll_wheel_override(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     check_in("scrollWheel:", wk, "SP-F07: GPUIWKWebView must override `scrollWheel:`")
     check_regex(
         r"momentumPhase",
@@ -498,7 +498,7 @@ def t1_f07_01_macos_native_scroll_wheel_override(ctx: RunContext) -> None:
 
 
 def t1_f07_02_browse_vs_explore_game_scroll_gating(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     m = re.search(r"sel!\s*\(\s*scrollWheel:\s*\)\s*,\s*([A-Za-z0-9_]+)", wk)
     check(m is not None, "SP-F07: GPUIWKWebView must register a `scrollWheel:` selector handler")
     handler_body = extract_fn_body(wk, m.group(1))
@@ -536,7 +536,7 @@ def t1_f07_03_finger_drag_and_velocity_spring_handoff(ctx: RunContext) -> None:
 
 
 def t1_f07_04_cef_swipe_browse_passthrough(ctx: RunContext) -> None:
-    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop_browser/src/engine_surface.rs")
     check_in(
         "swipe_browse_passthrough",
         surf,
@@ -545,7 +545,7 @@ def t1_f07_04_cef_swipe_browse_passthrough(ctx: RunContext) -> None:
 
 
 def t1_f07_05_momentum_tail_double_jump_blocked(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     ws = _desktop_scenes_joined(ctx)
     check_regex(
         r"momentumPhase",
@@ -574,7 +574,7 @@ def t1_f08_01_off_thread_cached_cgimage_in_deck(ctx: RunContext) -> None:
 
 
 def t1_f08_02_dirty_check_in_set_slot_presentation(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     body = extract_fn_body(wk, "set_slot_presentation")
     check(body is not None, "SP-F08: MacSceneDeck::set_slot_presentation not found")
     check_regex(
@@ -585,7 +585,7 @@ def t1_f08_02_dirty_check_in_set_slot_presentation(ctx: RunContext) -> None:
 
 
 def t1_f08_03_cached_media_suspended_replaces_force_storm(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     body = extract_fn_body(wk, "sync_rust_state_for_deck_role")
     check(body is not None, "SP-F08: sync_rust_state_for_deck_role not found")
     code = strip_rust_comments(body)
@@ -630,7 +630,7 @@ def t1_f08_05_animation_only_window_and_rapid_debounce(ctx: RunContext) -> None:
 
 
 def t1_f09_01_shared_persistent_loopback_datastore(ctx: RunContext) -> None:
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     ws = _desktop_scenes_joined(ctx)
     check_in("hosted_web_isolated", wk, "SP-F09: third-party hosted_web_isolated isolation MUST remain intact")
     check_regex(
@@ -739,7 +739,7 @@ def t1_f10_01_cef_pool_recycles_tabs_no_close_churn(ctx: RunContext) -> None:
 
 
 def t1_f10_02_set_tab_id_equality_guard_before_resize(ctx: RunContext) -> None:
-    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop_browser/src/engine_surface.rs")
     body = extract_fn_body(surf, "set_tab_id")
     check(body is not None, "SP-F10: CefEngineSurface::set_tab_id not found")
     check_regex(
@@ -750,7 +750,7 @@ def t1_f10_02_set_tab_id_equality_guard_before_resize(ctx: RunContext) -> None:
 
 
 def t1_f10_03_set_palette_equality_guard_before_color_scheme(ctx: RunContext) -> None:
-    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop_browser/src/engine_surface.rs")
     body = extract_fn_body(surf, "set_palette")
     check(body is not None, "SP-F10: CefEngineSurface::set_palette not found")
     check_regex(
@@ -1085,7 +1085,7 @@ def t1_f15_05_macos_objc_arc_and_rustfmt_ast_valid(ctx: RunContext) -> None:
     arc_issues = check_objc_arc_selectors(deck_m)
     check(not arc_issues, f"SP-F15: macos_scene_deck.m ARC/MetalFX issues: {arc_issues}")
     for rel in (
-        "crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs",
+        "crates/fabushi_desktop_bots/src/macos_wkwebview.rs",
         "crates/fabushi_desktop/src/views/scenes/workspace.rs",
     ):
         proc = subprocess.run(

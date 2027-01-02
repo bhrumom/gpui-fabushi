@@ -119,7 +119,7 @@ def t4_w03_rapid_50_swipe_tiktok_burst_and_momentum_workload(ctx: RunContext) ->
     check(storm["timerLeakDelta"] <= 0 and storm["intervalLeakDelta"] <= 0 and storm["listenerLeakDelta"] <= 0, f"T4-W03: 50-swipe storm leaked resources: {storm}")
     br = run_node_vm_probe("bridge_fast_ready_and_lifecycle", repo_root=ctx.repo_root)
     check(br["hostScrollBlockedJsWheel"] and br["swipeLockBlockedMomentum"], "T4-W03: momentum double-jump protection failed")
-    wk = ctx.read_repo_file("crates/fabushi_desktop/src/components/bots/macos_wkwebview.rs")
+    wk = ctx.read_repo_file("crates/fabushi_desktop_bots/src/macos_wkwebview.rs")
     check_in("scrollWheel:", wk, "T4-W03: macOS native scrollWheel: missing")
     check_in("momentumPhase", wk, "T4-W03: macOS momentumPhase guard missing")
 
@@ -173,7 +173,7 @@ def t4_w06_complete_106_fapp_fleet_integrity_dpr_and_syntax(ctx: RunContext) -> 
 def t4_w07_headless_gpui_stress_render_budget_and_cef_recycler(ctx: RunContext) -> None:
     """T4-W07: Headless GPUI ScenesWorkspace Stress, Render-Budget & Cross-Platform CEF Recycler Workload."""
     ws = _desktop_scenes_joined(ctx)
-    surf = ctx.read_repo_file("crates/fabushi_desktop/src/views/browser/engine_surface.rs")
+    surf = ctx.read_repo_file("crates/fabushi_desktop_browser/src/engine_surface.rs")
     check_regex(r"cef_pool\.recycle_outside|cef_pool\.take_recycled_handle", ws, "T4-W07: CEF recycler missing")
     check_in("swipe_browse_passthrough", surf, "T4-W07: CEF swipe_browse_passthrough missing")
     rc1, o1, e1 = run_cargo_serialized(

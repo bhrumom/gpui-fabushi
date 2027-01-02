@@ -13075,14 +13075,15 @@ impl BrowserSessionBackend for WkWebViewBackend {
             self.ensure_alive()?;
             let js = build_wk_select_options_multi_js(locator, selections)?;
             let val = self.eval_js(&js).await?;
-            let resolved: ResolvedWkLocator = parse_wk_json_value(val, "select_options_multi")?;
+            let mut resolved: ResolvedWkLocator = parse_wk_json_value(val, "select_options_multi")?;
             if !resolved.found || !resolved.acted {
                 return Err(BotBrowserError::LocatorNotFound(format!(
                     "could not match requested select option(s) on {label}"
                 )));
             }
+            let extracted_text = resolved.text.take();
             let duration_ms = self.record_op("select_options_multi", &label, started, true, None);
-            Ok(resolved.into_ok_outcome("select_options_multi", duration_ms, resolved.text))
+            Ok(resolved.into_ok_outcome("select_options_multi", duration_ms, extracted_text))
         })
     }
 

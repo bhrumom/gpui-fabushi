@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use fabushi_desktop::app::{
     AvailableUpdateInfo, CURRENT_APP_VERSION, DesktopUpdateState, DesktopUpdater,
-    UpdaterNetworkOptions, compare_semver, is_newer_version, parse_github_release_json,
-    parse_release_manifest,
+    UpdaterNetworkOptions, compare_semver, is_newer_version, is_prerelease_version,
+    parse_github_release_json, parse_release_manifest,
 };
 use fabushi_desktop::views::boxes::AboutBox;
 use fabushi_desktop::views::settings::sections::SettingsAdvancedSections;
@@ -514,14 +514,14 @@ fn test_parse_binary_version_output_and_stale_bundle_rejection() {
         resolved, translocated_app,
         "translocated app bundle must fall back to Applications install target"
     );
-    let expected_bundle = if env!("CARGO_PKG_VERSION").contains('-') {
+    let expected_bundle = if is_prerelease_version(CURRENT_APP_VERSION) {
         "Fabushi Beta.app"
     } else {
         "Fabushi.app"
     };
     assert!(
         resolved.ends_with(expected_bundle),
-        "fallback target must end with {expected_bundle}, got {}",
+        "fallback target must end with {expected_bundle} for version {CURRENT_APP_VERSION}, got {}",
         resolved.display()
     );
 }

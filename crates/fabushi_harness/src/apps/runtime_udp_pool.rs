@@ -36,13 +36,12 @@ pub(super) const LOOPBACK_SOCKET_BUF_BYTES: usize = 1024 * 1024;
 const MAX_STAGE_CHUNK_BYTES: usize = 1024 * 1024;
 
 const MAX_POOLED_LOOPBACK_PAIRS: usize = 4;
-const LOOPBACK_SEND_BATCH: usize = 1;
-const LOOPBACK_YIELD_STRIDE: usize = 8;
-const LOOPBACK_MAX_IN_FLIGHT: usize = 2;
+const LOOPBACK_SEND_BATCH: usize = 4;
+const LOOPBACK_YIELD_STRIDE: usize = 32;
 const LOOPBACK_MAX_STALE_DRAIN_PACKETS: usize = 512;
-const LOOPBACK_TOTAL_TIMEOUT: Duration = Duration::from_millis(10_000);
-const LOOPBACK_INITIAL_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
-const LOOPBACK_TAIL_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+const LOOPBACK_TOTAL_TIMEOUT: Duration = Duration::from_millis(3_000);
+const LOOPBACK_INITIAL_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+const LOOPBACK_TAIL_WAIT_TIMEOUT: Duration = Duration::from_millis(40);
 
 /// Returns `true` when an OS UDP send/recv error reflects transient kernel buffer pressure
 /// (`WouldBlock`, `Interrupted`, `ENOBUFS`, or `EAGAIN`).
@@ -588,10 +587,6 @@ impl LoopbackUdpPairPool {
                     break;
                 }
                 if batch_sent % LOOPBACK_SEND_BATCH == 0 {
-                    pair.drain_ready(&mut packets_received, &mut bytes_received);
-                }
-                if round_packets_sent.saturating_sub(packets_received.saturating_sub(round_start_packets_recv)) >= LOOPBACK_MAX_IN_FLIGHT {
-                    let _ = tokio::time::timeout(Duration::from_millis(25), pair.receiver.readable()).await;
                     pair.drain_ready(&mut packets_received, &mut bytes_received);
                 }
                 if batch_sent % LOOPBACK_YIELD_STRIDE == 0 {

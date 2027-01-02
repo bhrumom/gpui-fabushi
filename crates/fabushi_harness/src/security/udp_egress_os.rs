@@ -244,8 +244,6 @@ pub(super) fn tune_udp_socket_buffers(socket: &UdpSocket, target_bytes: usize) {
         target_bytes,
         target_bytes.min(512 * 1024),
         target_bytes.min(256 * 1024),
-        target_bytes.min(128 * 1024),
-        target_bytes.min(64 * 1024),
     ];
     for optname in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
         let mut last_tried = 0usize;

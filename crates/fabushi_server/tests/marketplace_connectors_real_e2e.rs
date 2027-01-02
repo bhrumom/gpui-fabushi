@@ -538,7 +538,10 @@ async fn publish_custom_http_mcp_connector_connect_discover_call_and_persist_acr
     )
     .await;
     assert_eq!(st_mcall, StatusCode::OK, "direct marketplace tool call: {mcall_val}");
-    assert!(mcall_val.to_string().contains("Osaka: 22C sunny (live upstream)"));
+    assert!(
+        mcall_val.to_string().contains("Osaka: 22C sunny (live upstream)"),
+        "direct marketplace tool call body: {mcall_val}"
+    );
 
     // Verify real MCP methods were invoked over HTTP.
     {

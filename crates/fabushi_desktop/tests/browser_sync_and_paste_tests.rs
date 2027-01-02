@@ -723,14 +723,17 @@ fn run_cef_surface_view_transition_and_atomic_visibility_sync(cx: &mut App) {
     }
 
     cx.spawn(async move |app: &mut gpui::AsyncApp| {
-        app.background_executor()
-            .timer(Duration::from_millis(220))
-            .await;
-
-        let watchdog_sent_nudge = {
+        // Watchdog retries at 90/180/350/650ms. Poll instead of a single 220ms sample so a
+        // loaded CI runner still observes the forced 1pt nudge once the watchdog fires.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut watchdog_sent_nudge = false;
+        while Instant::now() < deadline {
+            app.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
             let msgs = msgs_for_async.lock().unwrap();
             let tail = &msgs[mark_before_switch..];
-            tail.iter().any(|m| {
+            watchdog_sent_nudge = tail.iter().any(|m| {
                 matches!(
                     m,
                     HostMsg::Resize { tab_id: tid, width_pt, height_pt, .. }
@@ -746,8 +749,11 @@ fn run_cef_surface_view_transition_and_atomic_visibility_sync(cx: &mut App) {
                             && (*width_pt - 460.0).abs() < 0.5
                             && (*height_pt - 729.0).abs() < 0.5
                 )
-            })
-        };
+            });
+            if watchdog_sent_nudge {
+                break;
+            }
+        }
         assert!(
             watchdog_sent_nudge,
             "CefEngineSurface convergence watchdog must fire forced 1pt nudge resize (459x729 -> 460x729) when stale wide frame persists"

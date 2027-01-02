@@ -14,6 +14,9 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use browser_policy::{
     AuditGrade, ExitGeoHint, FingerprintAuditReport, FingerprintProfileSpec,
@@ -41,6 +44,33 @@ pub const FINGERPRINT_PROFILES_DIR_NAME: &str = "fingerprint-profiles";
 pub const FINGERPRINT_PROFILE_E2EE_SCHEMA_VERSION: u32 = 1;
 const SCHEMA_USER_VERSION: i32 = 1;
 const DEFAULT_COLOR_HUES: &[u16] = &[210, 158, 28, 276, 342, 188, 44, 128];
+const KEYRING_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn open_keyring_vault_with_timeout(
+    vault_db_path: &Path,
+    timeout: Duration,
+) -> Result<CredentialVault, BotBrowserError> {
+    let vault_db_path = vault_db_path.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("fabushi-fp-keyring".into())
+        .spawn(move || {
+            let keyring_store = SystemKeyringMasterKeyStore::default();
+            let result = CredentialVault::open(&vault_db_path, &keyring_store);
+            let _ = tx.send(result);
+        })
+        .map_err(|e| BotBrowserError::Keyring(format!("failed to start keyring opener: {e}")))?;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(BotBrowserError::Keyring(format!(
+            "OS keyring timed out after {}ms",
+            timeout.as_millis()
+        ))),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(BotBrowserError::Keyring(
+            "OS keyring opener exited before returning a result".into(),
+        )),
+    }
+}
 
 /// Returns the canonical opaque vault reference for a profile's proxy credentials.
 pub fn proxy_credential_ref_for_profile(profile_id: &str) -> String {
@@ -360,33 +390,20 @@ impl FingerprintProfileManager {
 
     /// Production fail-closed opener backed by native OS Keyring first, then a strict `0o600`
     /// `FileMasterKeyStore` under `<data_dir>/vault-master.key`. Never falls back to memory keys.
+    /// Keyring access is bounded so a hung OS credential prompt cannot stall callers indefinitely.
     pub fn open_default(data_dir: impl AsRef<Path>) -> Result<Self, BotBrowserError> {
         let data_dir = data_dir.as_ref();
         ensure_private_dir(data_dir)?;
         let vault_db_path = data_dir.join("vault.db");
-        let skip_os_keyring = ["CI", "FABUSHI_DISABLE_OS_KEYRING"].iter().any(|var| {
-            std::env::var(var).ok().is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-        });
-        let vault = if skip_os_keyring {
-            let file_store = FileMasterKeyStore::new(data_dir.join("vault-master.key"));
-            CredentialVault::open(&vault_db_path, &file_store)?
-        } else {
-            let keyring_store = SystemKeyringMasterKeyStore::default();
-            match CredentialVault::open(&vault_db_path, &keyring_store) {
-                Ok(v) => v,
-                Err(keyring_err) => {
-                    tracing::debug!(
-                        error = %keyring_err,
-                        "OS keyring unavailable for fingerprint profile vault; using 0o600 file master key store"
-                    );
-                    let file_store = FileMasterKeyStore::new(data_dir.join("vault-master.key"));
-                    CredentialVault::open(&vault_db_path, &file_store)?
-                }
+        let vault = match open_keyring_vault_with_timeout(&vault_db_path, KEYRING_OPEN_TIMEOUT) {
+            Ok(v) => v,
+            Err(keyring_err) => {
+                tracing::debug!(
+                    error = %keyring_err,
+                    "OS keyring unavailable for fingerprint profile vault; using 0o600 file master key store"
+                );
+                let file_store = FileMasterKeyStore::new(data_dir.join("vault-master.key"));
+                CredentialVault::open(&vault_db_path, &file_store)?
             }
         };
         Self::open(data_dir, Arc::new(vault))
@@ -961,15 +978,6 @@ impl FingerprintProfileManager {
             .collect())
     }
 
-    pub fn bot_accessible_profiles(
-        &self,
-    ) -> Result<Vec<FingerprintProfileRecord>, BotBrowserError> {
-        Ok(self
-            .list_profiles()?
-            .into_iter()
-            .filter(|rec| rec.spec.bot_accessible)
-            .collect())
-    }
 
     pub fn profile_for_space(
         &self,

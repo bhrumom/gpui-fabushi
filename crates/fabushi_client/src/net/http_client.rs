@@ -2143,102 +2143,103 @@ impl HttpClient {
 
     /// Fetches the user's active chats via GET /api/v1/chats
     pub async fn get_chats(&self, token: &str) -> Result<Vec<ChatSummary>, HttpClientError> {
-        #[derive(Debug, Deserialize)]
-        struct WireChatSummary {
-            chat_id: u64,
-            title: String,
-            #[serde(default)]
-            chat_type: u8,
-            #[serde(default)]
-            unread_count: u32,
-            #[serde(default)]
-            last_message: Option<String>,
-            #[serde(default)]
-            is_group: Option<bool>,
-            #[serde(default)]
-            is_bot: Option<bool>,
-            #[serde(default)]
-            avatar_color: Option<u32>,
-            #[serde(default, deserialize_with = "deserialize_flexible_date")]
-            updated_at: Option<i64>,
-            #[serde(default)]
-            peer_display_name: Option<String>,
-        }
+        let (chats, _) = self.get_chats_with_rich(token).await?;
+        Ok(chats)
+    }
 
-        #[derive(Debug, Deserialize)]
-        #[serde(untagged)]
-        enum WireChatsListResponse {
-            Wrapped { chats: Vec<WireChatSummary> },
-            List(Vec<WireChatSummary>),
-        }
-
-        impl WireChatSummary {
-            fn into_summary(self) -> ChatSummary {
-                let is_bot_direct = (self.is_bot.unwrap_or(false) || self.chat_type == 4)
-                    && !self.is_group.unwrap_or(false)
-                    && !matches!(self.chat_type, 1 | 2 | 3 | 5);
-                let title = if is_bot_direct {
-                    if let Some(peer_name) = self
-                        .peer_display_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let is_default_welcome = (700_000_000..750_000_000)
-                            .contains(&self.chat_id)
-                            && self.title == "Telegram Official Bot"
-                            && peer_name == "Fabushi AI";
-                        if is_default_welcome {
-                            self.title
+    /// Fetches GET /api/v1/chats once and parses both the summary list and rich chat DTOs.
+    pub async fn get_chats_with_rich(
+        &self,
+        token: &str,
+    ) -> Result<
+        (
+            Vec<ChatSummary>,
+            Option<Vec<crate::net::hermes_client::HermesRichChatDto>>,
+        ),
+        HttpClientError,
+    > {
+        let url = format!("{}/api/v1/chats", self.base_url);
+        let text = self.get_authorized_text(token, &url).await?;
+        let summaries = {
+            #[derive(Debug, Deserialize)]
+            struct WireChatSummary {
+                chat_id: u64,
+                title: String,
+                #[serde(default)]
+                chat_type: u8,
+                #[serde(default)]
+                unread_count: u32,
+                #[serde(default)]
+                last_message: Option<String>,
+                #[serde(default)]
+                is_group: Option<bool>,
+                #[serde(default)]
+                is_bot: Option<bool>,
+                #[serde(default)]
+                avatar_color: Option<u32>,
+                #[serde(default, deserialize_with = "deserialize_flexible_date")]
+                updated_at: Option<i64>,
+                #[serde(default)]
+                peer_display_name: Option<String>,
+            }
+            #[derive(Debug, Deserialize)]
+            #[serde(untagged)]
+            enum WireChatsListResponse {
+                Wrapped { chats: Vec<WireChatSummary> },
+                List(Vec<WireChatSummary>),
+            }
+            let data = serde_json::from_str::<WireChatsListResponse>(&text)?;
+            let raw = match data {
+                WireChatsListResponse::Wrapped { chats } => chats,
+                WireChatsListResponse::List(chats) => chats,
+            };
+            raw.into_iter()
+                .map(|row| {
+                    let is_bot_direct = (row.is_bot.unwrap_or(false) || row.chat_type == 4)
+                        && !row.is_group.unwrap_or(false)
+                        && !matches!(row.chat_type, 1 | 2 | 3 | 5);
+                    let title = if is_bot_direct {
+                        if let Some(peer_name) = row
+                            .peer_display_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let is_default_welcome = (700_000_000..750_000_000).contains(&row.chat_id)
+                                && row.title == "Telegram Official Bot"
+                                && peer_name == "Fabushi AI";
+                            if is_default_welcome {
+                                row.title
+                            } else {
+                                peer_name.to_string()
+                            }
                         } else {
-                            peer_name.to_string()
+                            row.title
                         }
                     } else {
-                        self.title
+                        row.title
+                    };
+                    ChatSummary {
+                        chat_id: row.chat_id,
+                        title,
+                        chat_type: row.chat_type,
+                        unread_count: row.unread_count,
+                        last_message: row.last_message,
+                        is_group: row.is_group,
+                        is_bot: row.is_bot,
+                        avatar_color: row.avatar_color,
+                        updated_at: row.updated_at,
                     }
-                } else {
-                    self.title
-                };
-                ChatSummary {
-                    chat_id: self.chat_id,
-                    title,
-                    chat_type: self.chat_type,
-                    unread_count: self.unread_count,
-                    last_message: self.last_message,
-                    is_group: self.is_group,
-                    is_bot: self.is_bot,
-                    avatar_color: self.avatar_color,
-                    updated_at: self.updated_at,
-                }
-            }
-        }
-
-        let client = self.client.clone();
-        let url = format!("{}/api/v1/chats", self.base_url);
-        let token_owned = token.to_string();
-
-        self.run_on_tokio(async move {
-            let resp = client.get(&url).bearer_auth(&token_owned).send().await?;
-            let status = resp.status();
-            if status == StatusCode::OK {
-                let data = resp.json::<WireChatsListResponse>().await?;
-                let raw = match data {
-                    WireChatsListResponse::Wrapped { chats } => chats,
-                    WireChatsListResponse::List(chats) => chats,
-                };
-                Ok(raw.into_iter().map(WireChatSummary::into_summary).collect())
-            } else if status == StatusCode::UNAUTHORIZED {
-                Err(HttpClientError::Unauthorized(
-                    resp.text().await.unwrap_or_default(),
-                ))
-            } else {
-                Err(HttpClientError::Api {
-                    status: status.as_u16(),
-                    message: resp.text().await.unwrap_or_default(),
                 })
-            }
-        })
-        .await
+                .collect()
+        };
+        let rich = crate::net::http_helpers::decode_vec_or_field(
+            StatusCode::OK,
+            text,
+            &["chats"],
+        )
+        .ok();
+        Ok((summaries, rich))
     }
 
     /// Fetches chat message history, trying GET /api/v1/chats/:id/messages
@@ -2312,6 +2313,84 @@ impl HttpClient {
                 Err(HttpClientError::Api {
                     status: status2.as_u16(),
                     message: resp2.text().await.unwrap_or_default(),
+                })
+            }
+        })
+        .await
+    }
+
+    /// Fetches chat history once and parses both historical messages and rich metadata.
+    pub async fn get_chat_messages_in_topic_with_rich(
+        &self,
+        token: &str,
+        chat_id: u64,
+        limit: Option<usize>,
+        topic_id: Option<i64>,
+    ) -> Result<
+        (
+            Vec<HistoricalMessage>,
+            Option<Vec<crate::net::hermes_client::HermesRichMessageDto>>,
+        ),
+        HttpClientError,
+    > {
+        let client = self.client.clone();
+        let primary_url = format!("{}/api/v1/chats/{}/messages", self.base_url, chat_id);
+        let fallback_url = format!(
+            "{}/api/v1/messages/history?chat_id={}",
+            self.base_url, chat_id
+        );
+        let token_owned = token.to_string();
+        let valid_topic_id = topic_id.filter(|&tid| tid > 0);
+
+        self.run_on_tokio(async move {
+            let build_get = |url: &str| {
+                let mut req = client.get(url).bearer_auth(&token_owned);
+                if let Some(l) = limit {
+                    req = req.query(&[("limit", l.to_string())]);
+                }
+                if let Some(tid) = valid_topic_id {
+                    req = req.query(&[("topic_id", tid.to_string())]);
+                }
+                req
+            };
+
+            let parse_body = |text: String| {
+                let data = serde_json::from_str::<MessagesHistoryResponse>(&text)?;
+                let messages = data.into_messages();
+                let rich = crate::net::http_helpers::decode_vec_or_field(
+                    StatusCode::OK,
+                    text,
+                    &["messages"],
+                )
+                .ok();
+                Ok((messages, rich))
+            };
+
+            let resp = build_get(&primary_url).send().await;
+            match resp {
+                Ok(r) if r.status() == StatusCode::OK => {
+                    let text = r.text().await?;
+                    return parse_body(text);
+                }
+                Ok(r) if r.status() == StatusCode::UNAUTHORIZED => {
+                    return Err(HttpClientError::Unauthorized(
+                        r.text().await.unwrap_or_default(),
+                    ));
+                }
+                _ => {}
+            }
+
+            let resp2 = build_get(&fallback_url).send().await?;
+            let status2 = resp2.status();
+            let text2 = resp2.text().await?;
+            if status2 == StatusCode::OK {
+                parse_body(text2)
+            } else if status2 == StatusCode::UNAUTHORIZED {
+                Err(HttpClientError::Unauthorized(text2))
+            } else {
+                Err(HttpClientError::Api {
+                    status: status2.as_u16(),
+                    message: text2,
                 })
             }
         })
@@ -2822,6 +2901,25 @@ impl HttpClient {
             }
         })
         .await
+    }
+
+    /// Fetches GET /api/v1/chats/{chat_id} once and parses both detail and rich DTOs.
+    pub async fn get_chat_with_rich(
+        &self,
+        token: &str,
+        chat_id: i64,
+    ) -> Result<
+        (
+            Option<ChatDetails>,
+            Option<crate::net::hermes_client::HermesRichChatDto>,
+        ),
+        HttpClientError,
+    > {
+        let url = format!("{}/api/v1/chats/{}", self.base_url, chat_id);
+        let text = self.get_authorized_text(token, &url).await?;
+        let details = serde_json::from_str::<ChatDetails>(&text).ok();
+        let rich = serde_json::from_str::<crate::net::hermes_client::HermesRichChatDto>(&text).ok();
+        Ok((details, rich))
     }
 
     /// Updates chat information via PUT /api/v1/chats/{chat_id}

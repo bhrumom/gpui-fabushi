@@ -342,6 +342,54 @@ impl TelegramClient {
             .await
     }
 
+    pub async fn get_chat_messages_in_topic_with_rich_for_session(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        chat_id: u64,
+        limit: Option<usize>,
+        topic_id: Option<i64>,
+    ) -> std::result::Result<
+        (
+            Vec<HistoricalMessage>,
+            Option<Vec<crate::net::hermes_client::HermesRichMessageDto>>,
+        ),
+        HttpClientError,
+    > {
+        self.ensure_pinned_session(expected_epoch, token)?;
+        let (mut msgs, rich) = self
+            .http_client
+            .get_chat_messages_in_topic_with_rich(token, chat_id, limit, topic_id)
+            .await?;
+        if self.ensure_pinned_session(expected_epoch, token).is_err() {
+            return Ok((msgs, rich));
+        }
+        let cid = ChatId(chat_id as i64);
+        for hm in &mut msgs {
+            let mid = MessageId(hm.message_id as i64);
+            if hm.has_authoritative_reactions() {
+                let counts: Vec<ReactionCount> = hm
+                    .reactions
+                    .iter()
+                    .map(|r| ReactionCount::new(r.emoji.clone(), r.count, r.chosen))
+                    .collect();
+                self.local_store.update_reactions(cid, mid, counts);
+            } else if let Some(cached) = self.local_store.get_reactions(cid, mid) {
+                hm.reactions = cached
+                    .into_iter()
+                    .map(|r| HistoricalReaction {
+                        emoji: r.emoji,
+                        count: r.count,
+                        chosen: r.is_chosen_by_me,
+                        user_ids: Vec::new(),
+                    })
+                    .collect();
+                hm.reactions_authoritative = true;
+            }
+        }
+        Ok((msgs, rich))
+    }
+
     async fn get_chat_messages_in_topic_inner(
         &self,
         token: &str,

@@ -2008,8 +2008,7 @@ impl AppShell {
             }
             let cid_i64 = chat_id as i64;
             let (
-                details_res,
-                rich_chat_res,
+                details_and_rich_res,
                 members_res,
                 invites_res,
                 pins_res,
@@ -2018,8 +2017,7 @@ impl AppShell {
                 send_as_res,
                 scheduled_res,
             ) = futures::join!(
-                call_fence.client.get_chat_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
-                call_fence.client.hermes.get_chat_rich(&call_fence.token, cid_i64),
+                call_fence.client.get_chat_with_rich_for_session(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.get_chat_members_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.list_invites_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
                 call_fence.client.list_pinned_messages_with_token(&call_fence.token, call_fence.client_epoch, cid_i64),
@@ -2042,8 +2040,7 @@ impl AppShell {
                 call_fence.client.http_client.get_send_as_peers(&call_fence.token, cid_i64),
                 call_fence.client.http_client.list_scheduled_messages(&call_fence.token, cid_i64),
             );
-            let details = details_res.ok();
-            let rich_chat = rich_chat_res.ok();
+            let (details, rich_chat) = details_and_rich_res.unwrap_or((None, None));
             let members = members_res.ok();
             let invites = invites_res.ok();
             let pins = pins_res.ok();

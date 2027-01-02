@@ -569,6 +569,7 @@ mod tests {
 
     #[test]
     fn test_cli_precedence() {
+        let _env = CleanEnv::new();
         let args = vec![
             "gpui_telegram".to_string(),
             "--server-url".to_string(),
@@ -581,6 +582,7 @@ mod tests {
 
     #[test]
     fn test_cli_equals_syntax() {
+        let _env = CleanEnv::new();
         let args = vec![
             "gpui_telegram".to_string(),
             "--server-url=http://custom-eq.cloud:8080/".to_string(),
@@ -592,6 +594,7 @@ mod tests {
 
     #[test]
     fn test_cli_short_flag() {
+        let _env = CleanEnv::new();
         let args = vec![
             "gpui_telegram".to_string(),
             "-s".to_string(),
@@ -619,6 +622,7 @@ mod tests {
 
     #[test]
     fn test_cli_empty_url_falls_through() {
+        let _env = CleanEnv::new();
         let args = vec![
             "gpui_telegram".to_string(),
             "--server-url".to_string(),
@@ -631,6 +635,7 @@ mod tests {
 
     #[test]
     fn test_cli_whitespace_url_falls_through() {
+        let _env = CleanEnv::new();
         let args = vec!["gpui_telegram".to_string(), "--server-url=   ".to_string()];
         let cfg = ClientConfig::resolve_with_args(&args);
         assert_eq!(cfg.server_url, DEFAULT_SERVER_URL);
@@ -660,6 +665,35 @@ mod tests {
                     Some(val) => env::set_var(self.key, val),
                     None => env::remove_var(self.key),
                 }
+            }
+        }
+    }
+
+    /// Serializes with the env-mutating tests and hides any ambient server URL or saved config.
+    /// Field order matters: variables are restored before the lock is released.
+    struct CleanEnv {
+        _guards: [EnvGuard; 3],
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl CleanEnv {
+        fn new() -> Self {
+            let lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let guards = [
+                EnvGuard::capture("GPUI_TELEGRAM_SERVER_URL"),
+                EnvGuard::capture("FABUSHI_SERVER_URL"),
+                EnvGuard::capture("GPUI_TELEGRAM_CONFIG_DIR"),
+            ];
+            let empty_dir =
+                env::temp_dir().join(format!("fabushi_clean_env_{}", std::process::id()));
+            unsafe {
+                env::remove_var("GPUI_TELEGRAM_SERVER_URL");
+                env::remove_var("FABUSHI_SERVER_URL");
+                env::set_var("GPUI_TELEGRAM_CONFIG_DIR", &empty_dir);
+            }
+            Self {
+                _guards: guards,
+                _lock: lock,
             }
         }
     }

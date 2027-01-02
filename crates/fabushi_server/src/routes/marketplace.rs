@@ -288,6 +288,37 @@ pub fn resolve_target_connection_app_id(
         return (target.app_id.clone(), is_def);
     }
 
+    // Auto mode (`add_account: None`): completing sign-in or reconnecting the same
+    // connector must update the primary row. Allocate `@acct` only when the caller
+    // presents a distinct external identity that does not match any sibling.
+    if add_account != Some(true) {
+        let incoming_identity = alias_clean.or(verified_clean).or(ext_clean);
+        let distinct_new_account = incoming_identity.is_some_and(|incoming| {
+            let incoming_norm = normalize_account_identity(incoming);
+            siblings.iter().any(|c| {
+                c.account_label
+                    .as_deref()
+                    .map(normalize_account_identity)
+                    .or_else(|| {
+                        c.metadata
+                            .get(META_EXTERNAL_ACCOUNT_ID)
+                            .map(|s| normalize_account_identity(s))
+                    })
+                    .is_some_and(|existing| existing != incoming_norm)
+            })
+        });
+        if !distinct_new_account {
+            let target = siblings
+                .iter()
+                .copied()
+                .find(|c| is_default_account_connection(c))
+                .or_else(|| siblings.iter().copied().find(|c| c.app_id == base_id))
+                .unwrap_or(siblings[0]);
+            let is_def = set_default.unwrap_or(is_default_account_connection(target));
+            return (target.app_id.clone(), is_def);
+        }
+    }
+
     // Allocate a new unique scoped app_id (`<base_app_id>@<key>`).
     let raw_key_source = alias_clean
         .or(verified_clean)
@@ -415,6 +446,16 @@ pub fn is_http_mcp_transport(transport: &str) -> bool {
 /// remote HTTP/SSE/Streamable-HTTP MCP plugins). Desktop-local STDIO/CLI/loopback-HTTP connectors
 /// return `false`.
 pub fn is_remote_executable_connector(conn: &MarketplaceConnectionDto) -> bool {
+    is_remote_executable_connector_for_server(conn, false)
+}
+
+/// Same remote-execution gate as [`is_remote_executable_connector`], except a server that
+/// explicitly allows private nets may execute verified loopback HTTP MCP endpoints.
+/// Desktop-local `local_http` / `local_only` connectors stay non-executable on the server.
+pub fn is_remote_executable_connector_for_server(
+    conn: &MarketplaceConnectionDto,
+    allow_private_nets: bool,
+) -> bool {
     if conn.metadata.get("local_only").map(String::as_str) == Some("true")
         || conn.transport.eq_ignore_ascii_case("local_http")
     {
@@ -434,7 +475,7 @@ pub fn is_remote_executable_connector(conn: &MarketplaceConnectionDto) -> bool {
             && conn.endpoint.as_deref().is_some_and(|ep| {
                 let t = ep.trim();
                 (t.starts_with("http://") || t.starts_with("https://"))
-                    && !fabushi_harness::mcp::is_loopback_url_str(t)
+                    && (allow_private_nets || !fabushi_harness::mcp::is_loopback_url_str(t))
             })
     }
 }
@@ -1990,6 +2031,20 @@ pub async fn marketplace_apps_publish(
             urls.push(u.trim().to_string());
         }
     }
+    // Public Stage-1 moderation rejects loopback URLs. When this server is explicitly
+    // configured to dial private nets, loopback URLs that already passed the publish SSRF
+    // gate are omitted from the public-URL scan so a local e2e listener can be listed.
+    // IMDS and other unsafe non-loopback URLs stay in `urls`.
+    if state.config.ssrf_allow_private_nets {
+        urls.retain(|url| {
+            if fabushi_harness::moderation::is_safe_moderation_url(url) {
+                return true;
+            }
+            // Keep IMDS and other non-loopback unsafe URLs in the Stage-1 scan.
+            !(fabushi_harness::mcp::is_loopback_url_str(url)
+                && crate::security::ssrf::validate_url_syntax(url, true).is_ok())
+        });
+    }
     let submission = fabushi_harness::moderation::ModerationSubmission {
         domain: fabushi_proto::ModerationContentDomain::MarketplaceApp,
         target_id: req
@@ -2499,6 +2554,13 @@ pub async fn marketplace_connections_connect(
         }
         verified_at_ms = Some(now_ms);
     } else if is_http_mcp_transport(&stored_transport) {
+        if let Some(ref target_url) = endpoint {
+            if let Err(reason) =
+                ssrf_client_for_url(target_url, state.config.ssrf_allow_private_nets).await
+            {
+                return err_resp(StatusCode::BAD_REQUEST, "ssrf_blocked", &reason);
+            }
+        }
         if !req.verify_live {
             return err_resp(
                 StatusCode::BAD_REQUEST,
@@ -3172,7 +3234,12 @@ pub async fn execute_user_marketplace_connection_tool(
 
     if hydrated.dto.kind == "connector" {
         let connector_id = connector_id_for_connection(&hydrated.dto);
-        if enforce_remote_ssrf && !is_remote_executable_connector(&hydrated.dto) {
+        if enforce_remote_ssrf
+            && !is_remote_executable_connector_for_server(
+                &hydrated.dto,
+                state.config.ssrf_allow_private_nets,
+            )
+        {
             return Err(format!(
                 "Connector `{}` uses a local desktop CLI (`{}`) and cannot execute on the remote server.",
                 hydrated.dto.name, hydrated.dto.transport
@@ -5536,6 +5603,27 @@ mod multi_account_tests {
         );
         assert_eq!(id_ow, "connector:github");
         assert!(def_ow);
+
+        // 6. Completing sign-in on a needs_sign_in placeholder must reuse the base row
+        //    instead of allocating `<base>@acct` and leaving the placeholder without secrets.
+        let placeholder = vec![mk_conn(
+            "published:acme-weather-mcp",
+            "Acme Weather MCP",
+            None,
+            None,
+            true,
+        )];
+        let (id_complete, def_complete) = resolve_target_connection_app_id(
+            &placeholder,
+            "published:acme-weather-mcp",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(id_complete, "published:acme-weather-mcp");
+        assert!(def_complete);
     }
 
     #[test]

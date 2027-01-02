@@ -203,6 +203,64 @@ pub fn proxy_matches_challenge(
         && realm_ok
 }
 
+fn set_pref_manager_bool(mgr: &impl ImplPreferenceManager, name: &str, value: bool) -> bool {
+    let key = CefString::from(name);
+    if mgr.has_preference(Some(&key)) == 0 || mgr.can_set_preference(Some(&key)) == 0 {
+        return false;
+    }
+    let Some(mut val) = cef::value_create() else {
+        return false;
+    };
+    val.set_bool(i32::from(value));
+    let mut err = CefString::from(" ");
+    mgr.set_preference(Some(&key), Some(&mut val), Some(&mut err)) != 0
+}
+
+fn set_pref_manager_string(mgr: &impl ImplPreferenceManager, name: &str, value: &str) -> bool {
+    let key = CefString::from(name);
+    if mgr.has_preference(Some(&key)) == 0 || mgr.can_set_preference(Some(&key)) == 0 {
+        return false;
+    }
+    let Some(mut val) = cef::value_create() else {
+        return false;
+    };
+    val.set_string(Some(&CefString::from(value)));
+    let mut err = CefString::from(" ");
+    mgr.set_preference(Some(&key), Some(&mut val), Some(&mut err)) != 0
+}
+
+/// Applies proxy/TLS compatibility preferences (`ssl.ech_enabled`, `net.quic_allowed`,
+/// `dns_over_https.mode`) to Chromium's global `local_state` PreferenceManager (and, when
+/// registered, the global `RequestContext`).
+///
+/// Cloud/corporate TLS-intercepting HTTP egress proxies commonly reset connections
+/// (`ERR_CONNECTION_CLOSED`) on TLS 1.3 ECH / ECH GREASE (`0xfe0d`) ClientHellos or
+/// HTTP/3 QUIC upgrade attempts. Disabling ECH, QUIC, and DoH while a fixed egress proxy or
+/// custom CA is active keeps TLS verification fail-closed while preventing proxy resets.
+pub fn apply_proxy_tls_compat_prefs(global_ctx: Option<&RequestContext>, active: bool) {
+    if let Some(global_prefs) = cef::preference_manager_get_global() {
+        let ech_set = set_pref_manager_bool(&global_prefs, "ssl.ech_enabled", !active);
+        let quic_set = set_pref_manager_bool(&global_prefs, "net.quic_allowed", !active);
+        let doh_set = if active {
+            set_pref_manager_string(&global_prefs, "dns_over_https.mode", "off")
+        } else {
+            false
+        };
+        if active {
+            eprintln!(
+                "context: applied proxy/TLS compat local_state prefs (ssl.ech_enabled=false:{ech_set}, net.quic_allowed=false:{quic_set}, dns_over_https.mode=off:{doh_set})"
+            );
+        }
+    }
+    if let Some(ctx) = global_ctx {
+        let _ = set_optional_bool_pref(ctx, "ssl.ech_enabled", !active);
+        let _ = set_optional_bool_pref(ctx, "net.quic_allowed", !active);
+        if active {
+            let _ = set_optional_string_pref(ctx, "dns_over_https.mode", "off");
+        }
+    }
+}
+
 /// Applies the inherited client default egress proxy (`DefaultEgressProxy`) to a `RequestContext`
 /// and verifies the written Chromium `proxy` preference via read-back.
 pub fn apply_default_egress_proxy(ctx: &RequestContext, spec: &DefaultEgressProxy) -> bool {
@@ -332,6 +390,9 @@ fn apply_context_prefs(
     ok &= set_optional_bool_pref(ctx, "webrtc.nonproxied_udp_enabled", false);
     ok &= set_optional_string_pref(ctx, "dns_over_https.mode", "off");
     ok &= set_optional_bool_pref(ctx, "dns_prefetching.enabled", false);
+    if proxy.is_some() || default_proxy.is_some_and(|d| d.is_fixed()) {
+        let _ = set_optional_bool_pref(ctx, "ssl.ech_enabled", false);
+    }
     // Lock all 7 hardware-device and File System Access guards to `BLOCK` (2) on isolated contexts.
     for pref in crate::permissions::DEVICE_GUARD_PREFS {
         ok &= set_optional_int_pref(ctx, pref, 2);
@@ -1064,6 +1125,8 @@ pub struct ContextPool {
     default_proxy_watcher: DefaultProxyWatcher,
     /// Fail-closed gate for `Default` tabs when an explicit `Fixed` default egress proxy failed to apply.
     default_proxy_ok: bool,
+    /// True when custom local/system CAs are loaded (keeps proxy/TLS compat prefs active).
+    has_custom_ca: bool,
     /// Engine's `root_cache_path` (parent for persistent `<root_cache_path>/profiles/<slug>` dirs).
     profile_root: PathBuf,
     /// Outcomes promoted by `on_request_context_initialized` ready for `EngineManager::poll_picks`.
@@ -1094,11 +1157,13 @@ pub struct ResolvedContext {
 }
 
 impl ContextPool {
-    pub fn new(pump: Sender<crate::Event>, profile_root: PathBuf) -> Self {
+    pub fn new(pump: Sender<crate::Event>, profile_root: PathBuf, has_custom_ca: bool) -> Self {
         let default_proxy_watcher = DefaultProxyWatcher::new(profile_root.clone());
         let initial_proxy = default_proxy_watcher.current().clone();
+        let proxy_compat = initial_proxy.is_fixed() || has_custom_ca;
         let default_proxy_ok = match cef::request_context_get_global_context() {
             Some(global) => {
+                apply_proxy_tls_compat_prefs(Some(&global), proxy_compat);
                 let ok = apply_default_egress_proxy(&global, &initial_proxy);
                 if !ok && initial_proxy.is_fixed() {
                     eprintln!(
@@ -1109,7 +1174,10 @@ impl ContextPool {
                     true
                 }
             }
-            None => !initial_proxy.is_fixed(),
+            None => {
+                apply_proxy_tls_compat_prefs(None, proxy_compat);
+                !initial_proxy.is_fixed()
+            }
         };
         Self {
             entries: HashMap::new(),
@@ -1121,6 +1189,7 @@ impl ContextPool {
             default_egress_proxy: Arc::new(Mutex::new(initial_proxy)),
             default_proxy_watcher,
             default_proxy_ok,
+            has_custom_ca,
             profile_root,
             ready_loads: Arc::new(Mutex::new(Vec::new())),
             next_generation: 1,
@@ -1140,8 +1209,10 @@ impl ContextPool {
     pub fn refresh_default_proxy(&mut self) -> Option<Option<RemoteProxyConfig>> {
         let next = self.default_proxy_watcher.check_changed()?;
         *self.default_egress_proxy.lock().unwrap() = next.clone();
+        let proxy_compat = next.is_fixed() || self.has_custom_ca;
         self.default_proxy_ok = match cef::request_context_get_global_context() {
             Some(global) => {
+                apply_proxy_tls_compat_prefs(Some(&global), proxy_compat);
                 let ok = apply_default_egress_proxy(&global, &next);
                 close_connections(&global);
                 if !ok && next.is_fixed() {
@@ -1153,7 +1224,10 @@ impl ContextPool {
                     true
                 }
             }
-            None => !next.is_fixed(),
+            None => {
+                apply_proxy_tls_compat_prefs(None, proxy_compat);
+                !next.is_fixed()
+            }
         };
         for entry in self.entries.values() {
             if entry.inherits_default_proxy

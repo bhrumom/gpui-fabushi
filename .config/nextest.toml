@@ -5,7 +5,7 @@ final-status-level = "flaky"
 slow-timeout = { period = "30s", terminate-after = 2 }
 
 [profile.ci]
-fail-fast = true
+fail-fast = false
 retries = 1
 status-level = "fail"
 final-status-level = "fail"

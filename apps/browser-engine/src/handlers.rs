@@ -438,6 +438,41 @@ fn emit_web_nav(
     }));
 }
 
+/// Returns `true` when an incoming `about:blank` address notification should be suppressed
+/// because a real non-blank top-level navigation is still deferred or in flight.
+pub(crate) fn should_suppress_blank_address(
+    deferred_initial: bool,
+    pending_top_url: Option<&str>,
+    incoming_url: &str,
+) -> bool {
+    if !incoming_url.trim().eq_ignore_ascii_case("about:blank") {
+        return false;
+    }
+    if deferred_initial {
+        return true;
+    }
+    pending_top_url.is_some_and(|pending| {
+        let trimmed = pending.trim();
+        !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("about:blank")
+    })
+}
+
+/// Returns `true` when the tab is still sitting on an empty/`about:blank` document while a
+/// non-blank top-level navigation is in flight, so `on_loading_state_change(false)` from the
+/// initial placeholder `about:blank` must not settle `loading = false` or clear `pending_top_url`.
+pub(crate) fn has_inflight_non_blank_nav(
+    current_url: &str,
+    pending_top_url: Option<&str>,
+) -> bool {
+    let current_is_blank =
+        current_url.trim().is_empty() || current_url.trim().eq_ignore_ascii_case("about:blank");
+    current_is_blank
+        && pending_top_url.is_some_and(|pending| {
+            let trimmed = pending.trim();
+            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("about:blank")
+        })
+}
+
 wrap_display_handler! {
     pub struct TabDisplayHandler {
         tab_id: u64,
@@ -471,12 +506,14 @@ wrap_display_handler! {
             if let Some(url) = url {
                 let raw = url.to_string();
                 let url = self.preview.as_ref().map_or(raw.clone(), |g| g.sanitize_reported_url(&raw));
-                // While an agent-driven or context-deferred initial URL is still waiting to load
-                // over the placeholder `about:blank` document, do not clobber `snap.url` back to
-                // `about:blank` (which would also break Reload recovery).
-                if self.deferred_initial.load(Ordering::Acquire)
-                    && url.trim().eq_ignore_ascii_case("about:blank")
-                {
+                // While an agent-driven, context-deferred, or in-flight non-blank navigation is
+                // still waiting to commit over the placeholder `about:blank` document, do not
+                // clobber `snap.url` back to `about:blank` (which would also break Reload recovery).
+                if should_suppress_blank_address(
+                    self.deferred_initial.load(Ordering::Acquire),
+                    self.prompts.pending_top_url().as_deref(),
+                    &url,
+                ) {
                     return;
                 }
                 // Guard 2 (commit-side eviction): run BEFORE locking `self.snap` so `stop_load()` /
@@ -662,12 +699,14 @@ wrap_load_handler! {
             can_go_forward: i32,
         ) {
             let loading = is_loading != 0;
-            if !loading {
+            let mut s = self.snap.lock().unwrap();
+            let inflight_non_blank = !loading
+                && has_inflight_non_blank_nav(&s.url, self.prompts.pending_top_url().as_deref());
+            let waiting_deferred = !loading && self.deferred_initial.load(Ordering::Acquire);
+            let effective_loading = loading || waiting_deferred || inflight_non_blank;
+            if !effective_loading {
                 self.prompts.set_pending_top_url(None);
             }
-            let mut s = self.snap.lock().unwrap();
-            let waiting_deferred = !loading && self.deferred_initial.load(Ordering::Acquire);
-            let effective_loading = loading || waiting_deferred;
             s.loading = effective_loading;
             s.can_go_back = can_go_back != 0;
             s.can_go_forward = can_go_forward != 0;
@@ -1727,4 +1766,48 @@ pub fn named_codes(name: &str) -> Option<(i32, i32, Option<u16>)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suppresses_blank_address_while_deferred_or_pending_non_blank() {
+        assert!(should_suppress_blank_address(true, None, "about:blank"));
+        assert!(should_suppress_blank_address(
+            false,
+            Some("https://gemini.google.com/"),
+            "about:blank"
+        ));
+        assert!(!should_suppress_blank_address(
+            false,
+            Some("about:blank"),
+            "about:blank"
+        ));
+        assert!(!should_suppress_blank_address(false, None, "about:blank"));
+        assert!(!should_suppress_blank_address(
+            true,
+            Some("https://gemini.google.com/"),
+            "https://gemini.google.com/"
+        ));
+    }
+
+    #[test]
+    fn inflight_non_blank_nav_keeps_placeholder_blank_loading() {
+        assert!(has_inflight_non_blank_nav(
+            "about:blank",
+            Some("https://gemini.google.com/")
+        ));
+        assert!(has_inflight_non_blank_nav(
+            "",
+            Some("https://gemini.google.com/")
+        ));
+        assert!(!has_inflight_non_blank_nav(
+            "https://gemini.google.com/",
+            Some("https://gemini.google.com/")
+        ));
+        assert!(!has_inflight_non_blank_nav("about:blank", Some("about:blank")));
+        assert!(!has_inflight_non_blank_nav("about:blank", None));
+    }
 }

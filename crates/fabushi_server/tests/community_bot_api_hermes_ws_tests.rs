@@ -691,8 +691,10 @@ async fn test_hermes_tool_executor_server_platform_im_bridge_e2e_bot_and_human()
     let mut cfg = ServerConfig::default();
     cfg.database_url = db_path.display().to_string();
     cfg.media_storage_path = dir.path().join("media").display().to_string();
-    // Deliberately construct AppState::with_db WITHOUT build_router_with_state (self_weak unset!)
+    // Public community posts require AppState for official moderation. Search still goes
+    // through Weak<CommunitySearchIndexer>; set self_weak the same way the router does.
     let state = Arc::new(AppState::with_db(cfg, db.clone()));
+    let _ = state.self_weak.set(Arc::downgrade(&state));
 
     let now_ms = Utc::now().timestamp_millis();
     let alice_uid = fabushi_core::types::UserId(100_501);
@@ -819,7 +821,7 @@ async fn test_hermes_tool_executor_server_platform_im_bridge_e2e_bot_and_human()
     assert_eq!(post_val["post"]["author_actor_id"], bot_actor_id);
     assert_eq!(post_val["post"]["author_kind"], ActorKind::Bot.as_str());
 
-    // 2. Search finds the bot's post immediately via Weak<CommunitySearchIndexer> (even with self_weak=None!)
+    // 2. Search finds the bot's post immediately via Weak<CommunitySearchIndexer>
     let r_search = HermesToolExecutor::execute(
         "community_search",
         json!({ "query": "HermesNebulaPost", "tab": "top" }),

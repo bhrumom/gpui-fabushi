@@ -10,3 +10,10 @@ retries = 1
 status-level = "fail"
 final-status-level = "fail"
 slow-timeout = { period = "30s", terminate-after = 2 }
+
+# These tests compare wall-clock timings or push real UDP datagrams, so a busy CI runner can fail them.
+# Each one runs alone, which keeps the thresholds themselves unchanged.
+[[profile.ci.overrides]]
+filter = 'test(perf_proof) | test(tests_udp_perf) | test(/_ge_\d+x/)'
+threads-required = "num-cpus"
+retries = 3

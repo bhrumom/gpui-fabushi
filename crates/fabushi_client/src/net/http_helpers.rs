@@ -117,6 +117,7 @@ impl HttpClient {
         body: Option<&B>,
         timeout: Option<std::time::Duration>,
     ) -> Result<R, HttpClientError> {
+        self.ensure_request_egress_allowed(&method, path).await?;
         let client = self.client.clone();
         let url = self.endpoint_url(path);
         let bearer = token.map(|t| t.to_string());
@@ -150,6 +151,7 @@ impl HttpClient {
         token: Option<&str>,
         fields: &'static [&'static str],
     ) -> Result<Vec<T>, HttpClientError> {
+        self.ensure_request_egress_allowed(&method, path).await?;
         let client = self.client.clone();
         let url = self.endpoint_url(path);
         let bearer = token.map(|t| t.to_string());
@@ -194,6 +196,7 @@ impl HttpClient {
         token: Option<&str>,
         body: Option<&B>,
     ) -> Result<(), HttpClientError> {
+        self.ensure_request_egress_allowed(&method, path).await?;
         let client = self.client.clone();
         let url = self.endpoint_url(path);
         let bearer = token.map(|t| t.to_string());
@@ -227,6 +230,7 @@ impl HttpClient {
         token: Option<&str>,
         range_header: Option<&str>,
     ) -> Result<(u16, Vec<u8>, Option<String>), HttpClientError> {
+        self.ensure_request_egress_allowed(&method, path).await?;
         let client = self.client.clone();
         let url = self.endpoint_url(path);
         let bearer = token.map(|t| t.to_string());

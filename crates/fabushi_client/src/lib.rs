@@ -49,7 +49,7 @@ pub use net::{
     AuthStepOutcome, AuthorizedControllerEntry, AuthorizedControllerKind, BlockedUserDto,
     BotComputerProfileDto, CallInviteRequest, CallRecordDto, CallSignalRequest, CapabilityEntryDto,
     ChannelStatisticsDto, ChatDetailDto, ChatDetails, ChatFolderDto, ChatMemberItem, ChatSummary,
-    ChunkedUploadInitRequest, ChunkedUploadStatusResponse, ClientProxyConfig, ClientProxyType,
+    ChunkedUploadInitRequest, ChunkedUploadStatusResponse, ClientProxyConfig, ClientProxyType, EgressGuardConfig, EgressGuardMode, EgressIpKind, EgressProbeSnapshot, PersistedEgressGuardState, ResidentialProxyConfig, EGRESS_GUARD_STATE_FILENAME,
     CloudAuthMethod, CommunityApiError, CommunityAuth, ComputerListResponse, RegisterBotActorResult,
     COMMUNITY_ACTOR_HEADER, HEADER_COMMUNITY_ACTOR_ID,
     ComputerNodeDto, ComputerNodeKind, ComputerRunPolicy, ConnectionStatus, ContactDto,

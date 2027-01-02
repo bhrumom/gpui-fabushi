@@ -15,6 +15,7 @@ pub mod api_miniapps;
 pub mod api_moderation;
 pub mod api_user_vault;
 pub mod billing_client;
+pub mod egress_guard;
 pub mod fabushi_client;
 pub mod hermes_client;
 pub mod http_client;
@@ -74,6 +75,13 @@ pub use api_atproto::{
 pub use api_community::{
     CommunityApiError, CommunityAuth, RegisterBotActorResult, COMMUNITY_ACTOR_HEADER,
     HEADER_COMMUNITY_ACTOR_ID,
+};
+pub use egress_guard::{
+    classify_egress_identity, classify_sensitive_api_path, parse_egress_probe_json,
+    read_persisted_egress_state_in_dir, write_persisted_egress_state_in_dir,
+    EgressGuardConfig, EgressGuardMode, EgressGuardRuntime, EgressIpKind,
+    EgressProbeSnapshot, PersistedEgressGuardState, ResidentialEgressBridge,
+    ResidentialProxyConfig, DEFAULT_EGRESS_PROBE_TTL_SECS, EGRESS_GUARD_STATE_FILENAME,
 };
 pub use proxy::{ClientProxyConfig, ClientProxyType, ProxyHealthReport};
 

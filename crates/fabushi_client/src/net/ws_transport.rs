@@ -92,12 +92,19 @@ impl ConnectionStatus {
 pub const WS_HEARTBEAT_PING_INTERVAL: Duration = Duration::from_secs(45);
 pub const WS_PONG_LIVENESS_TIMEOUT: Duration = Duration::from_secs(20);
 
+pub type WsEgressGateFn = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct WsTransport {
     server_url: String,
     token: Arc<RwLock<Option<String>>>,
     token_notify: Arc<Notify>,
     device_id: Arc<RwLock<Option<String>>>,
     proxy: Arc<RwLock<Option<ClientProxyConfig>>>,
+    egress_gate: Arc<RwLock<Option<WsEgressGateFn>>>,
     status_tx: watch::Sender<ConnectionStatus>,
     status_rx: watch::Receiver<ConnectionStatus>,
     ws_channel: WsChannel,
@@ -158,6 +165,7 @@ impl WsTransport {
             token_notify: Arc::new(Notify::new()),
             device_id: Arc::new(RwLock::new(None)),
             proxy: Arc::new(RwLock::new(None)),
+            egress_gate: Arc::new(RwLock::new(None)),
             status_tx,
             status_rx,
             ws_channel,
@@ -183,6 +191,15 @@ impl WsTransport {
 
     pub fn with_proxy(self, proxy: Option<ClientProxyConfig>) -> Self {
         self.set_proxy(proxy);
+        self
+    }
+
+    pub fn set_egress_gate(&self, gate: Option<WsEgressGateFn>) {
+        *self.egress_gate.write() = gate;
+    }
+
+    pub fn with_egress_gate(self, gate: Option<WsEgressGateFn>) -> Self {
+        self.set_egress_gate(gate);
         self
     }
 
@@ -258,6 +275,7 @@ impl WsTransport {
 
         let server_url = self.server_url.clone();
         let token_slot = self.token.clone();
+        let egress_gate_slot = self.egress_gate.clone();
         let token_notify = Arc::clone(&self.token_notify);
         let device_id_slot = self.device_id.clone();
         let proxy_slot = self.proxy.clone();
@@ -309,14 +327,28 @@ impl WsTransport {
                 if !is_active() { break; }
                 let _ = status_tx.send(ConnectionStatus::Connecting);
 
-                let connect_res = tokio::select! {
-                    res = connect_ws_with_proxy_and_headers(
-                        &ws_url,
-                        active_proxy.as_ref(),
-                        Some(&token),
-                        active_device_id.as_deref(),
-                    ) => res,
-                    _ = gen_rx.changed() => break,
+                let maybe_gate = egress_gate_slot.read().clone();
+                let gate_err = if let Some(gate) = maybe_gate {
+                    tokio::select! {
+                        res = (gate)() => res.err(),
+                        _ = gen_rx.changed() => break,
+                    }
+                } else {
+                    None
+                };
+
+                let connect_res = if let Some(reason) = gate_err {
+                    Err(WsConnectError::Proxy(reason))
+                } else {
+                    tokio::select! {
+                        res = connect_ws_with_proxy_and_headers(
+                            &ws_url,
+                            active_proxy.as_ref(),
+                            Some(&token),
+                            active_device_id.as_deref(),
+                        ) => res,
+                        _ = gen_rx.changed() => break,
+                    }
                 };
 
                 match connect_res {

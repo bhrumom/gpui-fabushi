@@ -1,3 +1,4 @@
+use crate::net::egress_guard::{EgressGuardConfig, EgressGuardMode, ResidentialProxyConfig};
 use crate::net::proxy::ClientProxyConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -74,9 +75,15 @@ pub struct ClientConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ClientProxyConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residential_proxy: Option<ResidentialProxyConfig>,
+    #[serde(default)]
+    pub egress_guard: EgressGuardConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_cert_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_feed_url: Option<String>,
+    #[serde(skip)]
+    pub residential_proxy_error: Option<String>,
     #[serde(skip)]
     pub config_source: ConfigSource,
 }
@@ -89,8 +96,11 @@ impl Default for ClientConfig {
             ws_ping_interval_secs: DEFAULT_WS_PING_INTERVAL_SECS,
             max_reconnect_attempts: DEFAULT_MAX_RECONNECT_ATTEMPTS,
             proxy: None,
+            residential_proxy: None,
+            egress_guard: EgressGuardConfig::default(),
             ca_cert_path: None,
             update_feed_url: None,
+            residential_proxy_error: None,
             config_source: ConfigSource::DefaultFallback,
         }
     }
@@ -98,15 +108,23 @@ impl Default for ClientConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UserConfigFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ws_ping_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_reconnect_attempts: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ClientProxyConfig>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residential_proxy: Option<ResidentialProxyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_guard: Option<EgressGuardConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_cert_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_feed_url: Option<String>,
 }
 
@@ -137,6 +155,9 @@ impl ClientConfig {
     pub fn resolve_with_args(args: &[String]) -> Self {
         let mut cli_url: Option<String> = None;
         let mut cli_proxy: Option<String> = None;
+        let mut cli_residential_proxy: Option<String> = None;
+        let mut cli_residential_via_proxy: Option<String> = None;
+        let mut cli_egress_guard: Option<String> = None;
         let mut cli_ca_cert_path: Option<String> = None;
         let mut i = 1;
         while i < args.len() {
@@ -156,6 +177,27 @@ impl ClientConfig {
                 }
             } else if let Some(stripped) = args[i].strip_prefix("--proxy-url=") {
                 cli_proxy = Some(stripped.to_string());
+            } else if args[i] == "--residential-proxy-url" {
+                if i + 1 < args.len() {
+                    cli_residential_proxy = Some(args[i + 1].clone());
+                    i += 1;
+                }
+            } else if let Some(stripped) = args[i].strip_prefix("--residential-proxy-url=") {
+                cli_residential_proxy = Some(stripped.to_string());
+            } else if args[i] == "--residential-via-proxy-url" {
+                if i + 1 < args.len() {
+                    cli_residential_via_proxy = Some(args[i + 1].clone());
+                    i += 1;
+                }
+            } else if let Some(stripped) = args[i].strip_prefix("--residential-via-proxy-url=") {
+                cli_residential_via_proxy = Some(stripped.to_string());
+            } else if args[i] == "--egress-guard" {
+                if i + 1 < args.len() {
+                    cli_egress_guard = Some(args[i + 1].clone());
+                    i += 1;
+                }
+            } else if let Some(stripped) = args[i].strip_prefix("--egress-guard=") {
+                cli_egress_guard = Some(stripped.to_string());
             } else if args[i] == "--ca-cert-file" {
                 if i + 1 < args.len() {
                     cli_ca_cert_path = Some(args[i + 1].clone());
@@ -173,6 +215,9 @@ impl ClientConfig {
         let mut ws_ping_interval_secs = DEFAULT_WS_PING_INTERVAL_SECS;
         let mut max_reconnect_attempts = DEFAULT_MAX_RECONNECT_ATTEMPTS;
         let mut proxy_cfg: Option<ClientProxyConfig> = None;
+        let mut residential_proxy_cfg: Option<ResidentialProxyConfig> = None;
+        let mut residential_proxy_error: Option<String> = None;
+        let mut egress_guard_cfg = EgressGuardConfig::default();
         let mut ca_cert_path: Option<String> = None;
         let mut update_feed_url: Option<String> = None;
         let mut source = ConfigSource::DefaultFallback;
@@ -181,6 +226,24 @@ impl ClientConfig {
         let config_path = Self::get_config_path();
         if config_path.is_file() {
             if let Ok(content) = fs::read_to_string(&config_path) {
+                if let Ok(raw_json) = serde_json::from_str::<serde_json::Value>(&content) {
+                    if let Some(res_val) = raw_json.get("residential_proxy")
+                        && !res_val.is_null()
+                    {
+                        match serde_json::from_value::<ResidentialProxyConfig>(res_val.clone()) {
+                            Ok(parsed) => match parsed.validate() {
+                                Ok(()) => residential_proxy_cfg = Some(parsed),
+                                Err(e) => residential_proxy_error = Some(e.to_string()),
+                            },
+                            Err(e) => {
+                                residential_proxy_error = Some(format!(
+                                    "Invalid residential_proxy in {}: {e}",
+                                    config_path.display()
+                                ));
+                            }
+                        }
+                    }
+                }
                 if let Ok(cfg_file) = serde_json::from_str::<UserConfigFile>(&content) {
                     if let Some(url) = cfg_file.server_url {
                         let trimmed = url.trim();
@@ -200,6 +263,18 @@ impl ClientConfig {
                     }
                     if let Some(p) = cfg_file.proxy {
                         proxy_cfg = Some(p);
+                    }
+                    if let Some(res) = cfg_file.residential_proxy {
+                        match res.validate() {
+                            Ok(()) => {
+                                residential_proxy_cfg = Some(res);
+                                residential_proxy_error = None;
+                            }
+                            Err(e) => residential_proxy_error = Some(e.to_string()),
+                        }
+                    }
+                    if let Some(eg) = cfg_file.egress_guard {
+                        egress_guard_cfg = eg;
                     }
                     if let Some(ca) = cfg_file.ca_cert_path {
                         let trimmed = ca.trim();
@@ -269,6 +344,70 @@ impl ClientConfig {
                 }
             }
         }
+        let env_res_via = env::var("FABUSHI_RESIDENTIAL_VIA_PROXY_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        if let Ok(env_res_url) = env::var("FABUSHI_RESIDENTIAL_PROXY_URL") {
+            let trimmed = env_res_url.trim();
+            if !trimmed.is_empty() {
+                match ResidentialProxyConfig::from_urls(trimmed, env_res_via.as_deref()) {
+                    Ok(parsed) => {
+                        residential_proxy_cfg = Some(parsed);
+                        residential_proxy_error = None;
+                    }
+                    Err(e) => {
+                        residential_proxy_cfg = None;
+                        residential_proxy_error = Some(format!(
+                            "Invalid FABUSHI_RESIDENTIAL_PROXY_URL (fail-closed): {e}"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Ok(env_guard_mode) = env::var("FABUSHI_EGRESS_GUARD") {
+            let trimmed = env_guard_mode.trim();
+            if !trimmed.is_empty() {
+                if let Some(mode) = EgressGuardMode::parse_str(trimmed) {
+                    egress_guard_cfg.mode = mode;
+                }
+            }
+        }
+        if let Ok(env_probe_url) = env::var("FABUSHI_EGRESS_PROBE_URL") {
+            let trimmed = env_probe_url.trim();
+            if !trimmed.is_empty() {
+                egress_guard_cfg.probe_url_override = Some(trimmed.to_string());
+            }
+        }
+
+        if let Some(raw_cli_res) = cli_residential_proxy {
+            let trimmed = raw_cli_res.trim();
+            if !trimmed.is_empty() {
+                let via_effective = cli_residential_via_proxy
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(env_res_via.as_deref());
+                match ResidentialProxyConfig::from_urls(trimmed, via_effective) {
+                    Ok(parsed) => {
+                        residential_proxy_cfg = Some(parsed);
+                        residential_proxy_error = None;
+                    }
+                    Err(e) => {
+                        residential_proxy_cfg = None;
+                        residential_proxy_error = Some(format!(
+                            "Invalid --residential-proxy-url (fail-closed): {e}"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(raw_cli_guard) = cli_egress_guard {
+            let trimmed = raw_cli_guard.trim();
+            if !trimmed.is_empty() {
+                if let Some(mode) = EgressGuardMode::parse_str(trimmed) {
+                    egress_guard_cfg.mode = mode;
+                }
+            }
+        }
         if let Some(raw_cli_ca) = cli_ca_cert_path {
             let trimmed = raw_cli_ca.trim();
             if !trimmed.is_empty() {
@@ -282,8 +421,11 @@ impl ClientConfig {
             ws_ping_interval_secs,
             max_reconnect_attempts,
             proxy: proxy_cfg,
+            residential_proxy: residential_proxy_cfg,
+            egress_guard: egress_guard_cfg,
             ca_cert_path,
             update_feed_url,
+            residential_proxy_error,
             config_source: source,
         }
     }
@@ -388,6 +530,68 @@ impl ClientConfig {
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         fs::write(&config_path, json.as_bytes())?;
         Ok(normalized)
+    }
+
+    /// Persists user-configured external residential proxy and egress guard policy to `<dir>/config.json`.
+    pub fn save_egress_settings_in_dir(
+        dir: &std::path::Path,
+        residential_proxy: Option<&ResidentialProxyConfig>,
+        egress_guard: Option<&EgressGuardConfig>,
+    ) -> Result<(), std::io::Error> {
+        fs::create_dir_all(dir)?;
+        let config_path = dir.join("config.json");
+        let mut root = if config_path.is_file() {
+            fs::read_to_string(&config_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| serde_json::json!({}))
+        } else {
+            serde_json::json!({})
+        };
+        if let Some(obj) = root.as_object_mut() {
+            match residential_proxy {
+                Some(res) => {
+                    let val = serde_json::to_value(res)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    obj.insert("residential_proxy".to_string(), val);
+                }
+                None => {
+                    obj.remove("residential_proxy");
+                }
+            }
+            if let Some(eg) = egress_guard {
+                let val = serde_json::to_value(eg)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                obj.insert("egress_guard".to_string(), val);
+            }
+        }
+        let json = serde_json::to_string_pretty(&root)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!(".config.tmp.{}.{}", std::process::id(), seq));
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &config_path)?;
+        Ok(())
+    }
+
+    pub fn save_egress_settings(
+        residential_proxy: Option<&ResidentialProxyConfig>,
+        egress_guard: Option<&EgressGuardConfig>,
+    ) -> Result<(), std::io::Error> {
+        let dir = Self::get_app_dir();
+        Self::save_egress_settings_in_dir(&dir, residential_proxy, egress_guard)
     }
 
     /// Returns path to session persistence file (~/.config/gpui_telegram/session.json).

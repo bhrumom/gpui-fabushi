@@ -97,6 +97,36 @@ impl ClientProxyConfig {
         }
     }
 
+    /// Guaranteed fail-closed loopback blackhole proxy (`http://127.0.0.1:1`, `fallback_to_direct = false`)
+    /// used when a required residential proxy fails validation or bridge startup so neither `HttpClient`,
+    /// `WsTransport`, nor out-of-process CEF (`browser-egress-proxy.json`) ever degrades to direct or
+    /// datacenter environment proxies.
+    pub fn fail_closed_blackhole() -> Self {
+        Self {
+            proxy_type: ClientProxyType::Http,
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: None,
+            password: None,
+            fallback_to_direct: false,
+        }
+    }
+
+    /// Formats a credential-redacted proxy URL (`http://host:port`, `socks5://***@host:port`, or `direct`).
+    pub fn redacted_url(&self) -> String {
+        let scheme = match self.proxy_type {
+            ClientProxyType::Direct => return "direct".to_string(),
+            ClientProxyType::Http => "http",
+            ClientProxyType::Socks5 => "socks5",
+        };
+        let host = format_host_for_url(&self.host);
+        if self.username.as_deref().is_some_and(|u| !u.is_empty()) {
+            format!("{scheme}://***@{host}:{}", self.port)
+        } else {
+            format!("{scheme}://{host}:{}", self.port)
+        }
+    }
+
     pub fn is_direct(&self) -> bool {
         self.proxy_type == ClientProxyType::Direct
     }
@@ -413,7 +443,7 @@ pub fn sync_runtime_browser_egress_proxy_in_dir(
                 proxy: Some(cfg.clone()),
                 ca_cert_path,
             }
-        }
+        },
         None => BrowserEgressProxyFile {
             schema: 1,
             mode: "inherit".to_string(),
@@ -582,6 +612,25 @@ async fn open_http_connect_tunnel(
     proxy: &ClientProxyConfig,
 ) -> Result<TcpStream, HttpClientError> {
     proxy.validate()?;
+    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
+        .await
+        .map_err(|e| {
+            HttpClientError::Proxy(format!(
+                "Failed to connect to HTTP proxy {}:{}: {e}",
+                proxy.host, proxy.port
+            ))
+        })?;
+    handshake_http_connect_over_stream(&mut stream, target_host, target_port, proxy).await?;
+    Ok(stream)
+}
+
+pub(crate) async fn handshake_http_connect_over_stream(
+    stream: &mut TcpStream,
+    target_host: &str,
+    target_port: u16,
+    proxy: &ClientProxyConfig,
+) -> Result<(), HttpClientError> {
+    proxy.validate()?;
     if target_host.trim().is_empty()
         || target_host
             .chars()
@@ -592,14 +641,6 @@ async fn open_http_connect_tunnel(
             "Invalid HTTP CONNECT target host or port".into(),
         ));
     }
-    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
-        .await
-        .map_err(|e| {
-            HttpClientError::Proxy(format!(
-                "Failed to connect to HTTP proxy {}:{}: {e}",
-                proxy.host, proxy.port
-            ))
-        })?;
 
     let authority = format!("{}:{}", format_host_for_url(target_host), target_port);
     let mut req = format!(
@@ -657,7 +698,7 @@ async fn open_http_connect_tunnel(
             "HTTP proxy CONNECT rejected with status '{status_line}'"
         )));
     }
-    Ok(stream)
+    Ok(())
 }
 
 async fn open_socks5_tunnel(
@@ -665,6 +706,7 @@ async fn open_socks5_tunnel(
     target_port: u16,
     proxy: &ClientProxyConfig,
 ) -> Result<TcpStream, HttpClientError> {
+    proxy.validate()?;
     let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port))
         .await
         .map_err(|e| {
@@ -673,6 +715,17 @@ async fn open_socks5_tunnel(
                 proxy.host, proxy.port
             ))
         })?;
+    handshake_socks5_over_stream(&mut stream, target_host, target_port, proxy).await?;
+    Ok(stream)
+}
+
+pub(crate) async fn handshake_socks5_over_stream(
+    stream: &mut TcpStream,
+    target_host: &str,
+    target_port: u16,
+    proxy: &ClientProxyConfig,
+) -> Result<(), HttpClientError> {
+    proxy.validate()?;
 
     let has_auth = proxy.username.is_some();
     let greeting: Vec<u8> = if has_auth {
@@ -831,7 +884,7 @@ async fn open_socks5_tunnel(
         }
     }
 
-    Ok(stream)
+    Ok(())
 }
 
 #[cfg(test)]

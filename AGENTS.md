@@ -12,7 +12,7 @@
 |---|---|---|
 | **Layer 0（纯底座）** | `crates/browser-policy`、`crates/opencode_core`、`crates/fabushi_ui_specs` | URL/SSRF/CDP/本地路径策略；`#![forbid(unsafe_code)]` 状态机/排队/流式原语；零 GPUI 依赖的头像/主题/UI 探针纯逻辑 |
 | **Layer 1（唯一内核）** | **`crates/fabushi_harness`** + 唯一浏览器栈 **`crates/bot-browser`** | 统一品牌解析、安全策略/沙盒/值绑定审批、两级渐进工具目录、统一 MCP Hub & Loopback Relay、Skills 事务管理、3-Tier Memory、响应式事件驱动调度、OS Keyring Vault、版本化 SQLite 状态库、真 Git Worktree 隔离编排、宿主权威 `BrowserHostFacts` |
-| **Layer 2（薄适配层）** | `fabushi_agent`、`openbot_runtime`、`orca_bots`、`orca_ide`、`fabushi_coding` | 仅做方案 A 向后兼容薄转发与账本/Gate 6.7 入口保留，**严禁承载独立业务逻辑或第二套实现** |
+| **Layer 2（薄适配层）** | `fabushi_agent`、`openbot_runtime`、`orca_bots`、`orca_ide`、`fabushi_coding` | 仅做方案 A 向后兼容薄转发与兼容入口保留，**严禁承载独立业务逻辑或第二套实现** |
 | **Layer 3（统一接入面）** | `fabushi_desktop`、`fabushi_server`、`fabushi_cli`、`fabushi_proto` | Desktop 收口至单一本地 Harness；Server 收口至单一 `FabushiHarnessService` + `/api/v1/fabushi/*`；**CLI 严禁反向依赖 `fabushi_desktop`** |
 
 **架构绝对禁令**：
@@ -39,27 +39,36 @@
 
 ---
 
-## 3. 不可触碰的 6 条工程保护红线
+## 3. 核心工程保护红线
 
-任意一条红线破坏均视为阻塞级缺陷（P0），严禁合入：
+> **已正式解除的历史锁（v3.0.0-beta.8 瘦身与并行拆分授权）**：
+> 为支持清理无调用死桩并将 `fabushi_desktop` / `fabushi_server` 拆分为并行 crate，以下历史对齐锁定规则已**正式退役**，不再阻塞重构、删除或 CI 合入：
+> - 3,441 条 tdesktop Ledger 文件路径锁定（`docs/specs/ledger/shards/*.json` 映射的 1,897 个目标 `.rs` 路径与导出符号锁，Gate 1–6.2 / 6.6）
+> - 194 条迁移后 `inherited/` 路径锁定（`scripts/verify_ledger_closure.py` Gate 6.1a）
+> - Mandate #10 强制依赖与 re-export 锁定（`fabushi-messaging-core`、`mahayana-node-agent-coordinator`、`mahayana-host-runtime` 强制依赖及 `use` 锚点，Gate 6.4 / 6.5）
+> - Gate 6.7 (`CAP-01..05`) `bare_pub_use_shim` 包装形式锁定（`verify_ledger_closure.py` 已从 `.github/workflows/ci.yml` 的阻塞 CI 任务中移除，仅作为历史工具留存）
+> - R5 桌面固定文件路径 `pub const` 布局常量锁（已从 `scripts/check_opencode_guardrails.py` 移除，允许 `fabushi_desktop` 视图自由拆分至子 crate）
 
-1. **迁移后的 inherited 账本路径原样锁定**
-   - `inherited/` 已迁入 workspace crates。194 条账本锁定路径现位于 `crates/fabushi_messaging_core`、`crates/fabushi_host_runtime`、`crates/fabushi_node_coordinator`（以及 `crates/fabushi_host_protocol`）。Gate 6.1a 必须在这些新位置核验同等文件，严禁删除或放宽任何条目。保留 6 个 workspace crate 对 `fabushi-messaging-core`、`mahayana-node-agent-coordinator`、`mahayana-host-runtime` 的依赖声明及 5 个 crate 的 `use` 引用（`verify_ledger_closure.py` Gate 6.1a / 6.4 / 6.5）。
-2. **3,441 条 tdesktop Ledger 零破坏**
-   - 严禁删除、重命名或破坏 28 个 ledger shard 映射的 1,897 个目标 `.rs` 文件与导出 `pub` 符号（包括 `fabushi_agent/src/wallet/*` + `assets/*`、`fabushi_server/src/statistics/*` 等，Gate 1–6.2 / 6.6）。
-3. **Gate 6.7 (`CAP-01..05`) 严禁裸 `pub use` 转发**
-   - `fabushi_agent/src/{acp/runner.rs, tasks/fsm.rs, mcp/registry.rs, computer/cua_executor.rs, talk/coordinator.rs}` 与 `fabushi_server/src/routes/acp.rs`（`tasks_list`、`mcp_servers_list`、`computer_lease_acquire`）等 capability 入口必须保留真实 Rust `pub struct`/`pub fn` 包装实现（严禁 `bare_pub_use_shim`）并维持从 `lib.rs` 的 `mod` 可达性。
-   - 发布打包保留 `fabushi_desktop` 内部二进制名与 `dist/Fabushi.app` 兼容锚点（`scripts/package_release.py`）。
-4. **`scripts/check_opencode_guardrails.py` 6 条不变式全绿（含 R3 / R5）**
+以下 **4 条核心工程保护红线** 仍然严格生效；任意一条破坏均视为阻塞级缺陷（P0），严禁合入：
+
+1. **`scripts/check_opencode_guardrails.py` 5 条活跃不变式全绿（R1 / R2 / R3 / R4 / R6）**
    - **R1**：全仓 `crates/*/src/**/*.rs` 零 `#![allow(dead_code)]` / `#![allow(unused)]`。
    - **R2**：纯 Rust 核心 crate（`opencode_core` 及 `fabushi_subscription`）强制 `#![forbid(unsafe_code)]`。
    - **R3**：零账单/鉴权绕过与 P0 稳定性回归——`crates/fabushi_server/src/server.rs` 必须保留带 `AuthBearer` 的 `alipay_create_order` / `alipay_query_order`，禁 `UserId(10001)` 回退、`sign_mock`、`sign == "invalid"`/`"tampered"`、`.expect("Failed to initialize user-isolated Orca`；桌面端保留 `shell_observers.rs`（禁 `dto.is_premium = true`）与 `shell_orca.rs` 薄壳（禁 `.expect("open OrcaDesktopRuntime")`）。
    - **R4**：全仓生产代码零 Fabushi 运行时域名/IP/外发 `https://t.me/` 回归（仅允许本地入站深链解析白名单）。
-   - **R5**：6 个桌面文件中的 9 个导出 `pub const` 布局契约（路径 + 精确值）不可篡改：`NAV_RAIL_WIDTH = 52.0`、`chat_sidebar::DEFAULT_WIDTH = 288.0`、`ROW_HEIGHT = 62.0`、`context_inspector::DRAWER_WIDTH = 320.0`、`MSG_MIN_WIDTH = 160.0`、`MSG_MAX_WIDTH = 430.0`、`apple_sidebar::OPENBOT_PAGE_RAIL_WIDTH = 52.0`。
-   - **R6**：纯 Rust 新 crate（`opencode_core` 等）单文件 ≤ 800 行。
-5. **`TEST_INFRA.md` 与 `TEST_READY.md` 严格 append-only**
+   - **R6**：纯 Rust 新 crate（`opencode_core` 及 `fabushi_subscription`）单文件 ≤ 800 行。
+   - *（注：原 R5 固定文件路径布局常量检查已退役。）*
+2. **`scripts/check_fabushi_harness_guardrails.py` 7 条内核不变式全绿（H1–H7）**
+   - **H1**：`crates/fabushi_harness/src/**/*.rs` 单文件 ≤ 800 行。
+   - **H2**：`crates/fabushi_harness/src/**` 生产路径零 `#![allow(dead_code|unused)]` 与零 `simulate_*` 测试开关。
+   - **H3**：`crates/orca_ide/src/facade.rs` 与 `crates/fabushi_harness/src/vault.rs` 生产路径零 `InMemoryKeyringProvider::generate_available()` 静默退化。
+   - **H4**：零硬编码 `default_app_ax_nodes` 与零 `synthesize_turn_answer` 假 LLM 合成。
+   - **H5**：CLI 依赖隔离——`crates/fabushi_cli/Cargo.toml` 不得依赖 `fabushi_desktop`。
+   - **H6**：根目录 `AGENTS.md` 完整性校验（≥ 1,000 字节并保留全部必需治理锚点）。
+   - **H7**：`crates/fabushi_harness/Cargo.toml` 生产 `[dependencies]` 真实依赖 `opencode_core`、`browser-policy`、`bot-browser`。
+3. **`TEST_INFRA.md` 与 `TEST_READY.md` 严格 append-only**
    - 两份 E2E 基准文档只允许在文件末尾追加新章节，**严禁覆盖、裁剪或修改既有验证记录与就绪声明**。
-6. **`crates/browser-policy/Cargo.toml` 严禁使用 `{ workspace = true }`**
+4. **`crates/browser-policy/Cargo.toml` 严禁使用 `{ workspace = true }`**
    - `apps/browser-engine` 位于根 `Cargo.toml` 的 `exclude` 中，作为独立子 Cargo 项目通过 `path = "../../crates/browser-policy"` 复用 `browser-policy`。一旦 `crates/browser-policy/Cargo.toml` 引入 `{ workspace = true }`，独立构建 `apps/browser-engine` 将立即失败。
 
 ---
@@ -95,11 +104,11 @@
    python3 scripts/clean_build_garbage.py
    ```
    自动回收 `*.dSYM`、中间 `*.rcgu.o`、陈旧测试可执行文件以及临时 SQLite/Tantivy/CAS 残留，同时安全保留 `.rlib`/`.rmeta`/`.fingerprint`。本地 `target/debug/incremental` 与 `target/release-fast/incremental` 在总量上限内保留；`target/ci`、`target/release` 及其他 profile 的 incremental 缓存仍删除，超出上限时按最旧 crate 缓存裁剪。
-4. **交付前必跑三大门禁（全部 PASS 方可交付）**：
+4. **交付前必跑两大护栏门禁（全部 PASS 方可交付）**：
    ```bash
    python3 scripts/check_opencode_guardrails.py
    python3 scripts/check_fabushi_harness_guardrails.py
-   python3 scripts/verify_ledger_closure.py --ci-without-upstream --skip-cargo
    ```
+   - 历史脚本 `scripts/verify_ledger_closure.py` 已从阻塞 CI 与默认交付门禁退役，仅按需作历史审计参考。
    - 修改护栏脚本后必须额外通过 `python3 scripts/check_fabushi_harness_guardrails.py --self-test` 与 `python3 scripts/check_opencode_guardrails.py --self-test`。
    - 阶段性并行开发（如 CLI 解耦合并前）若需区分待合入里程碑状态，可使用 `python3 scripts/check_fabushi_harness_guardrails.py --allow-pending-m4` 做显式分层预检；正式合入与发布阶段严禁跳过 H5。

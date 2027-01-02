@@ -4,8 +4,6 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 
-use crate::cursor_backend::fetch_sand_user_full_name;
-use crate::host_secret_store::get_or_create_host_machine_id;
 use crate::sand_user_identity::normalize_sand_user_full_name;
 
 pub const GET_ME_TIMEOUT_MS: u64 = 10_000;

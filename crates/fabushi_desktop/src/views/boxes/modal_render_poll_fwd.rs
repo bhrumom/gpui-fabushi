@@ -13,6 +13,34 @@ use crate::views::stage::cards::{PollOption, PollType};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
+fn modal_footer_actions<V: 'static>(
+    lang: &str,
+    pal: crate::theme::TdesktopThemePalette,
+    on_close: DialogClose<V>,
+    primary_label: &str,
+    on_submit: impl Fn(&mut V, &MouseDownEvent, &mut Window, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> Div {
+    div()
+        .flex()
+        .justify_end()
+        .gap(px(8.0))
+        .child(modal_footer_cancel(lang, pal, on_close, cx))
+        .child(
+            div()
+                .cursor_pointer()
+                .px(px(16.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(rgb(pal.accent))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(pal.active_button_fg))
+                .on_mouse_down(MouseButton::Left, cx.listener(on_submit))
+                .child(primary_label.to_string()),
+        )
+}
+
 pub fn render_create_poll<V: 'static>(
     dlg: &ActiveModalDialog,
     access: DialogMut<V>,
@@ -271,25 +299,12 @@ pub fn render_create_poll<V: 'static>(
             ))
         })
         .child(modal_error_banner(dlg.validation_error.as_ref(), pal))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(modal_footer_cancel(lang, pal, on_close, cx))
-                .child(
-                    div()
-                        .cursor_pointer()
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(pal.accent))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.active_button_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _e, _w, cx| {
+        .child(modal_footer_actions(
+            lang,
+            pal,
+            on_close,
+            tr_str(lang, "创建", "Create"),
+            move |this, _e, _w, cx| {
                                 let d = access(this);
                                 let q = d.primary_input.trim().to_string();
                                 let valid_opts: Vec<String> = d
@@ -347,11 +362,9 @@ pub fn render_create_poll<V: 'static>(
                                 });
                                 on_close(this);
                                 cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "创建", "Create").to_string()),
-                ),
-        )
+            },
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -635,25 +648,12 @@ pub fn render_schedule_message<V: 'static>(
                 )),
         )
         .child(modal_error_banner(dlg.validation_error.as_ref(), pal))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(modal_footer_cancel(lang, pal, on_close, cx))
-                .child(
-                    div()
-                        .cursor_pointer()
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(pal.accent))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.active_button_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+        .child(modal_footer_actions(
+            lang,
+            pal,
+            on_close,
+            tr_str(lang, "确认定时", "Schedule"),
+            move |this, _, _, cx| {
                                 let d = access(this);
                                 let body = d.secondary_input.trim().to_string();
                                 if body.is_empty() {
@@ -684,11 +684,9 @@ pub fn render_schedule_message<V: 'static>(
                                 });
                                 on_close(this);
                                 cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "确认定时", "Schedule").to_string()),
-                ),
-        )
+            },
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -799,25 +797,12 @@ pub fn render_send_location<V: 'static>(
             ))
         })
         .child(modal_error_banner(dlg.validation_error.as_ref(), pal))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(modal_footer_cancel(lang, pal, on_close, cx))
-                .child(
-                    div()
-                        .cursor_pointer()
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(pal.accent))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.active_button_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+        .child(modal_footer_actions(
+            lang,
+            pal,
+            on_close,
+            tr_str(lang, "发送", "Send"),
+            move |this, _, _, cx| {
                                 let d = access(this);
                                 let Ok(lat) = d.primary_input.trim().parse::<f64>() else {
                                     d.validation_error = Some("Invalid latitude (-90..90)".into());
@@ -858,11 +843,9 @@ pub fn render_send_location<V: 'static>(
                                 });
                                 on_close(this);
                                 cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "发送", "Send").to_string()),
-                ),
-        )
+            },
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -949,25 +932,12 @@ pub fn render_share_contact<V: 'static>(
             )
         })
         .child(modal_error_banner(dlg.validation_error.as_ref(), pal))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(modal_footer_cancel(lang, pal, on_close, cx))
-                .child(
-                    div()
-                        .cursor_pointer()
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(pal.accent))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.active_button_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+        .child(modal_footer_actions(
+            lang,
+            pal,
+            on_close,
+            tr_str(lang, "分享", "Share"),
+            move |this, _, _, cx| {
                                 let d = access(this);
                                 let phone = d.primary_input.trim().to_string();
                                 let first = d.secondary_input.trim().to_string();
@@ -988,11 +958,9 @@ pub fn render_share_contact<V: 'static>(
                                 });
                                 on_close(this);
                                 cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "分享", "Share").to_string()),
-                ),
-        )
+            },
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -1098,25 +1066,12 @@ pub fn render_create_todo<V: 'static>(
             )
         })
         .child(modal_error_banner(dlg.validation_error.as_ref(), pal))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(modal_footer_cancel(lang, pal, on_close, cx))
-                .child(
-                    div()
-                        .cursor_pointer()
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(pal.accent))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.active_button_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+        .child(modal_footer_actions(
+            lang,
+            pal,
+            on_close,
+            tr_str(lang, "发送清单", "Create"),
+            move |this, _, _, cx| {
                                 let d = access(this);
                                 let title = d.primary_input.trim().to_string();
                                 let clean_items: Vec<String> = d
@@ -1138,11 +1093,9 @@ pub fn render_create_todo<V: 'static>(
                                 });
                                 on_close(this);
                                 cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "发送清单", "Create").to_string()),
-                ),
-        )
+            },
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -1184,25 +1137,12 @@ pub fn render_append_todo_item<V: 'static>(
             cx,
         ))
         .child(modal_error_banner(dlg.validation_error.as_ref(), pal))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(modal_footer_cancel(lang, pal, on_close, cx))
-                .child(
-                    div()
-                        .cursor_pointer()
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(pal.accent))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.active_button_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+        .child(modal_footer_actions(
+            lang,
+            pal,
+            on_close,
+            tr_str(lang, "添加", "Add"),
+            move |this, _, _, cx| {
                                 let d = access(this);
                                 let title = d.primary_input.trim().to_string();
                                 if title.is_empty() {
@@ -1221,11 +1161,9 @@ pub fn render_append_todo_item<V: 'static>(
                                 });
                                 on_close(this);
                                 cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "添加", "Add").to_string()),
-                ),
-        )
+            },
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -1398,25 +1336,12 @@ pub fn render_add_saved_tag<V: 'static>(
             access,
             cx,
         ))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(modal_footer_cancel(lang, pal, on_close, cx))
-                .child(
-                    div()
-                        .cursor_pointer()
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(pal.accent))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.active_button_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+        .child(modal_footer_actions(
+            lang,
+            pal,
+            on_close,
+            tr_str(lang, "保存标签", "Save Tag"),
+            move |this, _, _, cx| {
                                 let d = access(this);
                                 let title = (!d.primary_input.trim().is_empty())
                                     .then(|| d.primary_input.trim().to_string());
@@ -1427,11 +1352,9 @@ pub fn render_add_saved_tag<V: 'static>(
                                 });
                                 on_close(this);
                                 cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "保存标签", "Save Tag").to_string()),
-                ),
-        )
+            },
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -1482,25 +1405,12 @@ pub fn render_create_sticker_set<V: 'static>(
             cx,
         ))
         .child(modal_error_banner(dlg.validation_error.as_ref(), pal))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(modal_footer_cancel(lang, pal, on_close, cx))
-                .child(
-                    div()
-                        .cursor_pointer()
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(pal.accent))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.active_button_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+        .child(modal_footer_actions(
+            lang,
+            pal,
+            on_close,
+            tr_str(lang, "创建", "Create"),
+            move |this, _, _, cx| {
                                 let d = access(this);
                                 let short_name = d.primary_input.trim().to_string();
                                 let title = d.secondary_input.trim().to_string();
@@ -1524,11 +1434,9 @@ pub fn render_create_sticker_set<V: 'static>(
                                 });
                                 on_close(this);
                                 cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "创建", "Create").to_string()),
-                ),
-        )
+            },
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -1579,25 +1487,12 @@ pub fn render_upload_gif<V: 'static>(
             cx,
         ))
         .child(modal_error_banner(dlg.validation_error.as_ref(), pal))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(modal_footer_cancel(lang, pal, on_close, cx))
-                .child(
-                    div()
-                        .cursor_pointer()
-                        .px(px(16.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(pal.accent))
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(pal.active_button_fg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+        .child(modal_footer_actions(
+            lang,
+            pal,
+            on_close,
+            tr_str(lang, "上传", "Upload"),
+            move |this, _, _, cx| {
                                 let d = access(this);
                                 let title = d.primary_input.trim().to_string();
                                 let file_ref = d.tertiary_input.trim().to_string();
@@ -1621,10 +1516,8 @@ pub fn render_upload_gif<V: 'static>(
                                 });
                                 on_close(this);
                                 cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "上传", "Upload").to_string()),
-                ),
-        )
+            },
+            cx,
+        ))
         .into_any_element()
 }

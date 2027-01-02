@@ -125,15 +125,19 @@ pub fn render_file_context_block(params: RenderFileContextParams<'_>) -> String 
     let normalized_name = params
         .filename
         .map(|name| {
-            let re_ws = Regex::new(r"[\r\n\t]+").expect("valid regex");
+            static RE_WS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+            let re_ws = RE_WS.get_or_init(|| Regex::new(r"[\r\n\t]+").expect("valid regex"));
             re_ws.replace_all(name, " ").into_owned()
         })
         .unwrap_or_default();
 
     let safe_name = sanitize_untrusted_file_name(&normalized_name, fallback);
 
-    let re_closing = Regex::new(r"(?i)<\s*/\s*file\s*>").expect("valid regex");
-    let re_opening = Regex::new(r"(?i)<\s*file\b").expect("valid regex");
+    static RE_CLOSING: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static RE_OPENING: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re_closing =
+        RE_CLOSING.get_or_init(|| Regex::new(r"(?i)<\s*/\s*file\s*>").expect("valid regex"));
+    let re_opening = RE_OPENING.get_or_init(|| Regex::new(r"(?i)<\s*file\b").expect("valid regex"));
 
     let content_after_closing = re_closing.replace_all(params.content, "&lt;/file&gt;");
     let safe_content = re_opening.replace_all(&content_after_closing, "&lt;file");

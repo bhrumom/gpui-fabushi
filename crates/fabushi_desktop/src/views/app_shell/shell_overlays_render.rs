@@ -2461,6 +2461,30 @@ impl AppShell {
                         pal,
                         lang,
                         cx,
+                        |this, action, cx| {
+                            use crate::views::content_hub::content_report_modal::ContentReportModalAction;
+                            match action {
+                                ContentReportModalAction::Close => this.close_content_report_modal(cx),
+                                ContentReportModalAction::SelectCategory(cat) => {
+                                    if let Some(m) = this.overlays.content_report_modal.as_mut() {
+                                        if !m.is_submitting {
+                                            m.reason_category = cat;
+                                            m.error_message = None;
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                                ContentReportModalAction::FocusDetail => {
+                                    if let Some(m) = this.overlays.content_report_modal.as_mut() {
+                                        if !m.is_submitting {
+                                            m.detail_focused = true;
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                                ContentReportModalAction::Submit => this.submit_content_report_modal(cx),
+                            }
+                        },
                     ),
                 )
                 .into_any_element(),

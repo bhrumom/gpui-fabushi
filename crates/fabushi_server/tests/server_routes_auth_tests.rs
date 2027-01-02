@@ -16,6 +16,27 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tower::ServiceExt;
 
+async fn send_req(
+    app: &axum::Router,
+    method: &str,
+    uri: impl AsRef<str>,
+    auth_header: Option<&str>,
+    json_body: Option<Body>,
+) -> axum::response::Response {
+    let mut req = Request::builder().method(method).uri(uri.as_ref());
+    if let Some(a) = auth_header {
+        req = req.header(header::AUTHORIZATION, a);
+    }
+    let body = match json_body {
+        Some(b) => {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            b
+        }
+        None => Body::empty(),
+    };
+    app.clone().oneshot(req.body(body).unwrap()).await.unwrap()
+}
+
 #[tokio::test]
 async fn test_health_and_status() {
     let app = build_router();
@@ -74,14 +95,7 @@ async fn test_auth_registration_and_login() {
         "device_name": "Alice Desktop"
     });
 
-    let req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/register")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&register_body).unwrap()))
-        .unwrap();
-
-    let res = app.clone().oneshot(req).await.unwrap();
+    let res = send_req(&app, "POST", "/api/v1/auth/register", None, Some(Body::from(serde_json::to_vec(&register_body).unwrap()))).await;
     assert_eq!(res.status(), StatusCode::CREATED);
     let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
     let reg_json: Value = serde_json::from_slice(&body).unwrap();
@@ -90,14 +104,7 @@ async fn test_auth_registration_and_login() {
     assert_eq!(reg_json["username"], "alice_test");
 
     // 2. Reject duplicate registration
-    let req_dup = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/register")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&register_body).unwrap()))
-        .unwrap();
-
-    let res_dup = app.clone().oneshot(req_dup).await.unwrap();
+    let res_dup = send_req(&app, "POST", "/api/v1/auth/register", None, Some(Body::from(serde_json::to_vec(&register_body).unwrap()))).await;
     assert_eq!(res_dup.status(), StatusCode::CONFLICT);
 
     // 3. Login with correct credentials
@@ -107,14 +114,7 @@ async fn test_auth_registration_and_login() {
         "device_name": "Alice Laptop"
     });
 
-    let req_login = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&login_body).unwrap()))
-        .unwrap();
-
-    let res_login = app.clone().oneshot(req_login).await.unwrap();
+    let res_login = send_req(&app, "POST", "/api/v1/auth/login", None, Some(Body::from(serde_json::to_vec(&login_body).unwrap()))).await;
     assert_eq!(res_login.status(), StatusCode::OK);
     let body = to_bytes(res_login.into_body(), usize::MAX).await.unwrap();
     let login_json: Value = serde_json::from_slice(&body).unwrap();
@@ -127,25 +127,11 @@ async fn test_auth_registration_and_login() {
         "device_name": "Alice Laptop"
     });
 
-    let req_bad = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&bad_login_body).unwrap()))
-        .unwrap();
-
-    let res_bad = app.clone().oneshot(req_bad).await.unwrap();
+    let res_bad = send_req(&app, "POST", "/api/v1/auth/login", None, Some(Body::from(serde_json::to_vec(&bad_login_body).unwrap()))).await;
     assert_eq!(res_bad.status(), StatusCode::UNAUTHORIZED);
 
     // 5. Access protected /api/v1/auth/me with Bearer token
-    let req_me = Request::builder()
-        .method("GET")
-        .uri("/api/v1/auth/me")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .body(Body::empty())
-        .unwrap();
-
-    let res_me = app.clone().oneshot(req_me).await.unwrap();
+    let res_me = send_req(&app, "GET", "/api/v1/auth/me", Some(&format!("Bearer {}", token)), None).await;
     assert_eq!(res_me.status(), StatusCode::OK);
     let body = to_bytes(res_me.into_body(), usize::MAX).await.unwrap();
     let me_json: Value = serde_json::from_slice(&body).unwrap();
@@ -158,24 +144,11 @@ async fn test_auth_bearer_rejection_on_invalid_or_missing_tokens() {
     let app = build_router();
 
     // 1. Missing token
-    let req_missing = Request::builder()
-        .method("GET")
-        .uri("/api/v1/auth/me")
-        .body(Body::empty())
-        .unwrap();
-
-    let res_missing = app.clone().oneshot(req_missing).await.unwrap();
+    let res_missing = send_req(&app, "GET", "/api/v1/auth/me", None, None).await;
     assert_eq!(res_missing.status(), StatusCode::UNAUTHORIZED);
 
     // 2. Invalid token
-    let req_invalid = Request::builder()
-        .method("GET")
-        .uri("/api/v1/auth/me")
-        .header(header::AUTHORIZATION, "Bearer invalid_nonexistent_token_123")
-        .body(Body::empty())
-        .unwrap();
-
-    let res_invalid = app.clone().oneshot(req_invalid).await.unwrap();
+    let res_invalid = send_req(&app, "GET", "/api/v1/auth/me", Some("Bearer invalid_nonexistent_token_123"), None).await;
     assert_eq!(res_invalid.status(), StatusCode::UNAUTHORIZED);
 
     // 3. Query param token works for protected route
@@ -193,13 +166,7 @@ async fn test_auth_bearer_rejection_on_invalid_or_missing_tokens() {
         )
         .unwrap();
 
-    let req_query = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/auth/me?token={}", raw_token))
-        .body(Body::empty())
-        .unwrap();
-
-    let res_query = app_with_state.oneshot(req_query).await.unwrap();
+    let res_query = send_req(&app_with_state, "GET", format!("/api/v1/auth/me?token={}", raw_token), None, None).await;
     assert_eq!(res_query.status(), StatusCode::OK);
 }
 
@@ -243,34 +210,18 @@ async fn test_multi_device_session_revocation() {
     assert_eq!(app.clone().oneshot(req2).await.unwrap().status(), StatusCode::OK);
 
     // Check sessions endpoint
-    let req_sessions = Request::builder()
-        .uri("/api/v1/auth/sessions")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token1))
-        .body(Body::empty())
-        .unwrap();
-    let res_sessions = app.clone().oneshot(req_sessions).await.unwrap();
+    let res_sessions = send_req(&app, "GET", "/api/v1/auth/sessions", Some(&format!("Bearer {}", token1)), None).await;
     assert_eq!(res_sessions.status(), StatusCode::OK);
     let body = to_bytes(res_sessions.into_body(), usize::MAX).await.unwrap();
     let sess_json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(sess_json["sessions"].as_array().unwrap().len(), 2);
 
     // Revoke session 1
-    let req_revoke = Request::builder()
-        .method("DELETE")
-        .uri(format!("/api/v1/auth/sessions/{}", session1.session_id))
-        .header(header::AUTHORIZATION, format!("Bearer {}", token1))
-        .body(Body::empty())
-        .unwrap();
-    let res_revoke = app.clone().oneshot(req_revoke).await.unwrap();
+    let res_revoke = send_req(&app, "DELETE", format!("/api/v1/auth/sessions/{}", session1.session_id), Some(&format!("Bearer {}", token1)), None).await;
     assert_eq!(res_revoke.status(), StatusCode::OK);
 
     // Now token1 MUST be rejected as revoked
-    let req_revoked_check = Request::builder()
-        .uri("/api/v1/auth/me")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token1))
-        .body(Body::empty())
-        .unwrap();
-    let res_revoked = app.clone().oneshot(req_revoked_check).await.unwrap();
+    let res_revoked = send_req(&app, "GET", "/api/v1/auth/me", Some(&format!("Bearer {}", token1)), None).await;
     assert_eq!(res_revoked.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -356,91 +307,40 @@ async fn test_protected_routes_matrix() {
     let bearer = format!("Bearer {}", token);
 
     // 1. POST /api/v1/chats/create (create durable group chat before sending message)
-    let req_chat = Request::builder()
-        .method("POST")
-        .uri("/api/v1/chats/create")
-        .header(header::AUTHORIZATION, &bearer)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"title": "Rust Developers"}"#))
-        .unwrap();
-    let res = app.clone().oneshot(req_chat).await.unwrap();
+    let res = send_req(&app, "POST", "/api/v1/chats/create", Some(&bearer), Some(Body::from(r#"{"title": "Rust Developers"}"#))).await;
     assert_eq!(res.status(), StatusCode::CREATED);
     let chat_bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
     let chat_json: serde_json::Value = serde_json::from_slice(&chat_bytes).unwrap();
     let created_chat_id = chat_json["chat_id"].as_i64().unwrap();
 
     // 2. POST /api/v1/messages/send
-    let req_send = Request::builder()
-        .method("POST")
-        .uri("/api/v1/messages/send")
-        .header(header::AUTHORIZATION, &bearer)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
+    let res = send_req(&app, "POST", "/api/v1/messages/send", Some(&bearer), Some(Body::from(
             serde_json::json!({"chat_id": created_chat_id, "text": "Hello world"}).to_string(),
-        ))
-        .unwrap();
-    let res = app.clone().oneshot(req_send).await.unwrap();
+        ))).await;
     assert_eq!(res.status(), StatusCode::OK);
 
     // 3. GET /api/v1/sync/difference
-    let req_sync = Request::builder()
-        .method("GET")
-        .uri("/api/v1/sync/difference")
-        .header(header::AUTHORIZATION, &bearer)
-        .body(Body::empty())
-        .unwrap();
-    let res = app.clone().oneshot(req_sync).await.unwrap();
+    let res = send_req(&app, "GET", "/api/v1/sync/difference", Some(&bearer), None).await;
     assert_eq!(res.status(), StatusCode::OK);
 
     // 4. POST /api/v1/media/upload/init
-    let req_media = Request::builder()
-        .method("POST")
-        .uri("/api/v1/media/upload/init")
-        .header(header::AUTHORIZATION, &bearer)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"filename": "doc.pdf", "size_bytes": 1024}"#))
-        .unwrap();
-    let res = app.clone().oneshot(req_media).await.unwrap();
+    let res = send_req(&app, "POST", "/api/v1/media/upload/init", Some(&bearer), Some(Body::from(r#"{"filename": "doc.pdf", "size_bytes": 1024}"#))).await;
     assert_eq!(res.status(), StatusCode::CREATED);
 
     // 5. GET /api/v1/webrtc/turn_credentials
-    let req_turn = Request::builder()
-        .method("GET")
-        .uri("/api/v1/webrtc/turn_credentials")
-        .header(header::AUTHORIZATION, &bearer)
-        .body(Body::empty())
-        .unwrap();
-    let res = app.clone().oneshot(req_turn).await.unwrap();
+    let res = send_req(&app, "GET", "/api/v1/webrtc/turn_credentials", Some(&bearer), None).await;
     assert_eq!(res.status(), StatusCode::OK);
 
     // 6. GET /api/v1/search/messages
-    let req_search = Request::builder()
-        .method("GET")
-        .uri("/api/v1/search/messages?q=rust")
-        .header(header::AUTHORIZATION, &bearer)
-        .body(Body::empty())
-        .unwrap();
-    let res = app.clone().oneshot(req_search).await.unwrap();
+    let res = send_req(&app, "GET", "/api/v1/search/messages?q=rust", Some(&bearer), None).await;
     assert_eq!(res.status(), StatusCode::OK);
 
     // 7. POST /api/v1/auth/passkey/challenge (Public)
-    let req_pk = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/passkey/challenge")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"username": "dan_test"}"#))
-        .unwrap();
-    let res = app.clone().oneshot(req_pk).await.unwrap();
+    let res = send_req(&app, "POST", "/api/v1/auth/passkey/challenge", None, Some(Body::from(r#"{"username": "dan_test"}"#))).await;
     assert_eq!(res.status(), StatusCode::OK);
 
     // 8. POST /api/v1/auth/pair/init (Public)
-    let req_pair = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/pair/init")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"device_name": "Companion"}"#))
-        .unwrap();
-    let res = app.clone().oneshot(req_pair).await.unwrap();
+    let res = send_req(&app, "POST", "/api/v1/auth/pair/init", None, Some(Body::from(r#"{"device_name": "Companion"}"#))).await;
     assert_eq!(res.status(), StatusCode::OK);
 }
 
@@ -606,14 +506,7 @@ async fn test_sqlite_persistence_across_restart() {
             "device_name": "Instance 1"
         });
 
-        let req = Request::builder()
-            .method("POST")
-            .uri("/api/v1/auth/register")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(serde_json::to_vec(&register_body).unwrap()))
-            .unwrap();
-
-        let res = app1.oneshot(req).await.unwrap();
+        let res = send_req(&app1, "POST", "/api/v1/auth/register", None, Some(Body::from(serde_json::to_vec(&register_body).unwrap()))).await;
         assert_eq!(res.status(), StatusCode::CREATED);
         // state1 and app1 are dropped here
     }
@@ -630,14 +523,7 @@ async fn test_sqlite_persistence_across_restart() {
             "device_name": "Instance 2 Post Restart"
         });
 
-        let req_login = Request::builder()
-            .method("POST")
-            .uri("/api/v1/auth/login")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(serde_json::to_vec(&login_body).unwrap()))
-            .unwrap();
-
-        let res_login = app2.clone().oneshot(req_login).await.unwrap();
+        let res_login = send_req(&app2, "POST", "/api/v1/auth/login", None, Some(Body::from(serde_json::to_vec(&login_body).unwrap()))).await;
         assert_eq!(res_login.status(), StatusCode::OK);
 
         let body = to_bytes(res_login.into_body(), usize::MAX).await.unwrap();
@@ -646,14 +532,7 @@ async fn test_sqlite_persistence_across_restart() {
         assert_eq!(login_json["username"], "restart_persisted_user");
 
         // Verify GET /api/v1/auth/me works with restored session
-        let req_me = Request::builder()
-            .method("GET")
-            .uri("/api/v1/auth/me")
-            .header(header::AUTHORIZATION, format!("Bearer {}", token))
-            .body(Body::empty())
-            .unwrap();
-
-        let res_me = app2.oneshot(req_me).await.unwrap();
+        let res_me = send_req(&app2, "GET", "/api/v1/auth/me", Some(&format!("Bearer {}", token)), None).await;
         assert_eq!(res_me.status(), StatusCode::OK);
         let me_body = to_bytes(res_me.into_body(), usize::MAX).await.unwrap();
         let me_json: Value = serde_json::from_slice(&me_body).unwrap();
@@ -668,14 +547,7 @@ async fn test_email_challenge_flow() {
     let app = fabushi_server::server::build_router_with_state(state.clone());
 
     // 1. Send code to valid email
-    let req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/email/send-code")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"email": "test_user@example.com"}"#))
-        .unwrap();
-
-    let res = app.clone().oneshot(req).await.unwrap();
+    let res = send_req(&app, "POST", "/api/v1/auth/email/send-code", None, Some(Body::from(r#"{"email": "test_user@example.com"}"#))).await;
     assert_eq!(res.status(), StatusCode::OK);
     let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
     let json: Value = serde_json::from_slice(&body).unwrap();
@@ -684,25 +556,11 @@ async fn test_email_challenge_flow() {
     assert!(json["resend_after_ms"].is_number());
 
     // 2. Immediate resend must be rejected with 429 Too Many Requests
-    let req_rate = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/email/send-code")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"email": "test_user@example.com"}"#))
-        .unwrap();
-
-    let res_rate = app.clone().oneshot(req_rate).await.unwrap();
+    let res_rate = send_req(&app, "POST", "/api/v1/auth/email/send-code", None, Some(Body::from(r#"{"email": "test_user@example.com"}"#))).await;
     assert_eq!(res_rate.status(), StatusCode::TOO_MANY_REQUESTS);
 
     // 3. Invalid email format must be rejected with 400 Bad Request
-    let req_bad = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/email/send-code")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"email": "not-an-email"}"#))
-        .unwrap();
-
-    let res_bad = app.clone().oneshot(req_bad).await.unwrap();
+    let res_bad = send_req(&app, "POST", "/api/v1/auth/email/send-code", None, Some(Body::from(r#"{"email": "not-an-email"}"#))).await;
     assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -715,14 +573,7 @@ async fn test_email_registration_flow() {
     let app = fabushi_server::server::build_router_with_state(state.clone());
 
     // 1. Request verification code
-    let req_send = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/email/send-code")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"email": "alice_register@example.com"}"#))
-        .unwrap();
-
-    let res_send = app.clone().oneshot(req_send).await.unwrap();
+    let res_send = send_req(&app, "POST", "/api/v1/auth/email/send-code", None, Some(Body::from(r#"{"email": "alice_register@example.com"}"#))).await;
     assert_eq!(res_send.status(), StatusCode::OK);
     let body_send = to_bytes(res_send.into_body(), usize::MAX).await.unwrap();
     let json_send: Value = serde_json::from_slice(&body_send).unwrap();
@@ -736,13 +587,7 @@ async fn test_email_registration_flow() {
         "password": "PasswordAlice123!",
         "first_name": "Alice"
     });
-    let req_bad_code = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/email/register")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&bad_code_body).unwrap()))
-        .unwrap();
-    let res_bad_code = app.clone().oneshot(req_bad_code).await.unwrap();
+    let res_bad_code = send_req(&app, "POST", "/api/v1/auth/email/register", None, Some(Body::from(serde_json::to_vec(&bad_code_body).unwrap()))).await;
     assert_eq!(res_bad_code.status(), StatusCode::BAD_REQUEST);
 
     // 3. Successful registration with valid code
@@ -754,13 +599,7 @@ async fn test_email_registration_flow() {
         "first_name": "Alice",
         "device_name": "Alice Laptop"
     });
-    let req_reg = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/email/register")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&valid_body).unwrap()))
-        .unwrap();
-    let res_reg = app.clone().oneshot(req_reg).await.unwrap();
+    let res_reg = send_req(&app, "POST", "/api/v1/auth/email/register", None, Some(Body::from(serde_json::to_vec(&valid_body).unwrap()))).await;
     assert_eq!(res_reg.status(), StatusCode::CREATED);
     let body_reg = to_bytes(res_reg.into_body(), usize::MAX).await.unwrap();
     let json_reg: Value = serde_json::from_slice(&body_reg).unwrap();
@@ -768,23 +607,11 @@ async fn test_email_registration_flow() {
     assert_eq!(json_reg["username"], "alice_registered");
 
     // 4. Access /api/v1/auth/me with Bearer token
-    let req_me = Request::builder()
-        .method("GET")
-        .uri("/api/v1/auth/me")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .body(Body::empty())
-        .unwrap();
-    let res_me = app.clone().oneshot(req_me).await.unwrap();
+    let res_me = send_req(&app, "GET", "/api/v1/auth/me", Some(&format!("Bearer {}", token)), None).await;
     assert_eq!(res_me.status(), StatusCode::OK);
 
     // 5. Duplicate registration with same email or username rejected
-    let req_dup = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/email/register")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&valid_body).unwrap()))
-        .unwrap();
-    let res_dup = app.clone().oneshot(req_dup).await.unwrap();
+    let res_dup = send_req(&app, "POST", "/api/v1/auth/email/register", None, Some(Body::from(serde_json::to_vec(&valid_body).unwrap()))).await;
     assert_eq!(res_dup.status(), StatusCode::BAD_REQUEST); // Challenge already consumed or conflict
 }
 
@@ -794,14 +621,7 @@ async fn test_alipay_oauth_start_and_poll_pending() {
     let app = fabushi_server::server::build_router_with_state(state.clone());
 
     // 1. Start OAuth attempt
-    let req_start = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/alipay/start")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"device_name": "Test Client"}"#))
-        .unwrap();
-
-    let res_start = app.clone().oneshot(req_start).await.unwrap();
+    let res_start = send_req(&app, "POST", "/api/v1/auth/alipay/start", None, Some(Body::from(r#"{"device_name": "Test Client"}"#))).await;
     assert_eq!(res_start.status(), StatusCode::OK);
     let body_start = to_bytes(res_start.into_body(), usize::MAX).await.unwrap();
     let json_start: Value = serde_json::from_slice(&body_start).unwrap();
@@ -809,24 +629,14 @@ async fn test_alipay_oauth_start_and_poll_pending() {
     assert!(json_start["auth_url"].as_str().unwrap().contains("openauth.alipay.com"));
 
     // 2. Poll initial pending status
-    let req_poll = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id))
-        .body(Body::empty())
-        .unwrap();
-    let res_poll = app.clone().oneshot(req_poll).await.unwrap();
+    let res_poll = send_req(&app, "GET", format!("/api/v1/auth/alipay/poll/{}", attempt_id), None, None).await;
     assert_eq!(res_poll.status(), StatusCode::OK);
     let body_poll = to_bytes(res_poll.into_body(), usize::MAX).await.unwrap();
     let json_poll: Value = serde_json::from_slice(&body_poll).unwrap();
     assert_eq!(json_poll["status"], "pending");
 
     // 3. Poll non-existent attempt returns 404
-    let req_missing = Request::builder()
-        .method("GET")
-        .uri("/api/v1/auth/alipay/poll/non-existent-attempt-id")
-        .body(Body::empty())
-        .unwrap();
-    let res_missing = app.clone().oneshot(req_missing).await.unwrap();
+    let res_missing = send_req(&app, "GET", "/api/v1/auth/alipay/poll/non-existent-attempt-id", None, None).await;
     assert_eq!(res_missing.status(), StatusCode::NOT_FOUND);
 }
 
@@ -836,13 +646,7 @@ async fn test_alipay_oauth_simulate_scan_and_atomic_destruction() {
     let app = fabushi_server::server::build_router_with_state(state.clone());
 
     // 1. Start OAuth
-    let req_start = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/alipay/start")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{}"#))
-        .unwrap();
-    let res_start = app.clone().oneshot(req_start).await.unwrap();
+    let res_start = send_req(&app, "POST", "/api/v1/auth/alipay/start", None, Some(Body::from(r#"{}"#))).await;
     let body_start = to_bytes(res_start.into_body(), usize::MAX).await.unwrap();
     let json_start: Value = serde_json::from_slice(&body_start).unwrap();
     let attempt_id = json_start["attempt_id"].as_str().unwrap();
@@ -854,13 +658,7 @@ async fn test_alipay_oauth_simulate_scan_and_atomic_destruction() {
         "mock_alipay_user_id": "alipay_scan_user_1",
         "mock_nickname": "支付宝扫码用户"
     });
-    let req_sim = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/alipay/simulate-scan")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&sim_body).unwrap()))
-        .unwrap();
-    let res_sim = app.clone().oneshot(req_sim).await.unwrap();
+    let res_sim = send_req(&app, "POST", "/api/v1/auth/alipay/simulate-scan", None, Some(Body::from(serde_json::to_vec(&sim_body).unwrap()))).await;
     assert_eq!(res_sim.status(), StatusCode::NOT_FOUND);
 
     let (user, session, token) = state.session_manager.login_or_register_alipay(
@@ -883,12 +681,7 @@ async fn test_alipay_oauth_simulate_scan_and_atomic_destruction() {
         .expect("complete oauth attempt in test");
 
     // 3. First poll: completed with session delivery
-    let req_poll1 = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id))
-        .body(Body::empty())
-        .unwrap();
-    let res_poll1 = app.clone().oneshot(req_poll1).await.unwrap();
+    let res_poll1 = send_req(&app, "GET", format!("/api/v1/auth/alipay/poll/{}", attempt_id), None, None).await;
     assert_eq!(res_poll1.status(), StatusCode::OK);
     let body_poll1 = to_bytes(res_poll1.into_body(), usize::MAX).await.unwrap();
     let json_poll1: Value = serde_json::from_slice(&body_poll1).unwrap();
@@ -905,12 +698,7 @@ async fn test_alipay_oauth_simulate_scan_and_atomic_destruction() {
     assert_eq!(app.clone().oneshot(req_me).await.unwrap().status(), StatusCode::OK);
 
     // 5. Second poll: MUST be rejected with 410 Gone (One-time destruction)
-    let req_poll2 = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id))
-        .body(Body::empty())
-        .unwrap();
-    let res_poll2 = app.clone().oneshot(req_poll2).await.unwrap();
+    let res_poll2 = send_req(&app, "GET", format!("/api/v1/auth/alipay/poll/{}", attempt_id), None, None).await;
     assert_eq!(res_poll2.status(), StatusCode::GONE);
 }
 
@@ -920,13 +708,7 @@ async fn test_alipay_oauth_callback_flow() {
     let app = fabushi_server::server::build_router_with_state(state.clone());
 
     // 1. Start OAuth
-    let req_start = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/alipay/start")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{}"#))
-        .unwrap();
-    let res_start = app.clone().oneshot(req_start).await.unwrap();
+    let res_start = send_req(&app, "POST", "/api/v1/auth/alipay/start", None, Some(Body::from(r#"{}"#))).await;
     let body_start = to_bytes(res_start.into_body(), usize::MAX).await.unwrap();
     let json_start: Value = serde_json::from_slice(&body_start).unwrap();
     let attempt_id = json_start["attempt_id"].as_str().unwrap();
@@ -947,22 +729,11 @@ async fn test_alipay_oauth_callback_flow() {
         "auth_code": "auth_code_99999",
         "state": state_param
     });
-    let req_cb = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/alipay/callback")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&cb_body).unwrap()))
-        .unwrap();
-    let res_cb = app.clone().oneshot(req_cb).await.unwrap();
+    let res_cb = send_req(&app, "POST", "/api/v1/auth/alipay/callback", None, Some(Body::from(serde_json::to_vec(&cb_body).unwrap()))).await;
     assert_eq!(res_cb.status(), StatusCode::OK);
 
     // 3. Poll completed session
-    let req_poll = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/auth/alipay/poll/{}", attempt_id))
-        .body(Body::empty())
-        .unwrap();
-    let res_poll = app.clone().oneshot(req_poll).await.unwrap();
+    let res_poll = send_req(&app, "GET", format!("/api/v1/auth/alipay/poll/{}", attempt_id), None, None).await;
     assert_eq!(res_poll.status(), StatusCode::OK);
     let body_poll = to_bytes(res_poll.into_body(), usize::MAX).await.unwrap();
     let json_poll: Value = serde_json::from_slice(&body_poll).unwrap();
@@ -978,12 +749,7 @@ async fn test_migrated_google_cloud_alipay_routes_and_email_code_contract() {
     let app = fabushi_server::server::build_router_with_state(state.clone());
 
     // 1. Verify /api/auth/alipay/login-url -> /api/auth/alipay/callback -> /api/auth/alipay/cli-session
-    let req_login_url = Request::builder()
-        .method("GET")
-        .uri("/api/auth/alipay/login-url?platform=cli")
-        .body(Body::empty())
-        .unwrap();
-    let res_login_url = app.clone().oneshot(req_login_url).await.unwrap();
+    let res_login_url = send_req(&app, "GET", "/api/auth/alipay/login-url?platform=cli", None, None).await;
     assert_eq!(res_login_url.status(), StatusCode::OK);
     let body_login_url = to_bytes(res_login_url.into_body(), usize::MAX).await.unwrap();
     let json_login_url: Value = serde_json::from_slice(&body_login_url).unwrap();
@@ -992,12 +758,7 @@ async fn test_migrated_google_cloud_alipay_routes_and_email_code_contract() {
     assert!(state_token.starts_with("fbs_"));
 
     // Poll cli-session while pending
-    let req_cli_pending = Request::builder()
-        .method("GET")
-        .uri(format!("/api/auth/alipay/cli-session?state={}", state_token))
-        .body(Body::empty())
-        .unwrap();
-    let res_cli_pending = app.clone().oneshot(req_cli_pending).await.unwrap();
+    let res_cli_pending = send_req(&app, "GET", format!("/api/auth/alipay/cli-session?state={}", state_token), None, None).await;
     assert_eq!(res_cli_pending.status(), StatusCode::OK);
     let json_cli_pending: Value = serde_json::from_slice(
         &to_bytes(res_cli_pending.into_body(), usize::MAX).await.unwrap(),
@@ -1023,12 +784,7 @@ async fn test_migrated_google_cloud_alipay_routes_and_email_code_contract() {
     assert!(!html_str.contains("flutter.ombhrum.com"));
 
     // Claim completed cli-session
-    let req_cli_done = Request::builder()
-        .method("GET")
-        .uri(format!("/api/auth/alipay/cli-session?state={}", state_token))
-        .body(Body::empty())
-        .unwrap();
-    let res_cli_done = app.clone().oneshot(req_cli_done).await.unwrap();
+    let res_cli_done = send_req(&app, "GET", format!("/api/auth/alipay/cli-session?state={}", state_token), None, None).await;
     assert_eq!(res_cli_done.status(), StatusCode::OK);
     let json_cli_done: Value = serde_json::from_slice(
         &to_bytes(res_cli_done.into_body(), usize::MAX).await.unwrap(),
@@ -1038,32 +794,15 @@ async fn test_migrated_google_cloud_alipay_routes_and_email_code_contract() {
     assert!(json_cli_done["accessToken"].as_str().unwrap().len() > 10);
 
     // 2. Verify /api/auth/alipay/sdk-login & /api/auth/alipay/register & /api/auth/alipay/auth-string
-    let req_sdk = Request::builder()
-        .method("POST")
-        .uri("/api/auth/alipay/sdk-login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"authCode":"mock_sdk_code_123"}"#))
-        .unwrap();
-    let res_sdk = app.clone().oneshot(req_sdk).await.unwrap();
+    let res_sdk = send_req(&app, "POST", "/api/auth/alipay/sdk-login", None, Some(Body::from(r#"{"authCode":"mock_sdk_code_123"}"#))).await;
     assert_eq!(res_sdk.status(), StatusCode::OK);
 
-    let req_reg = Request::builder()
-        .method("POST")
-        .uri("/api/auth/alipay/register")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
+    let res_reg = send_req(&app, "POST", "/api/auth/alipay/register", None, Some(Body::from(
             r#"{"alipayUserId":"2088102188887777","nickname":"迁移测试用户"}"#,
-        ))
-        .unwrap();
-    let res_reg = app.clone().oneshot(req_reg).await.unwrap();
+        ))).await;
     assert_eq!(res_reg.status(), StatusCode::CREATED);
 
-    let req_auth_str = Request::builder()
-        .method("GET")
-        .uri("/api/auth/alipay/auth-string")
-        .body(Body::empty())
-        .unwrap();
-    let res_auth_str = app.clone().oneshot(req_auth_str).await.unwrap();
+    let res_auth_str = send_req(&app, "GET", "/api/auth/alipay/auth-string", None, None).await;
     assert_eq!(res_auth_str.status(), StatusCode::OK);
 }
 
@@ -1079,26 +818,14 @@ async fn test_welcome_bot_provisioning_contacts_groups_and_categorized_search() 
         "last_name": "Durov",
         "device_name": "Telegram GPUI Mac"
     });
-    let req_reg = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/register")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&reg_body).unwrap()))
-        .unwrap();
-    let res_reg = app.clone().oneshot(req_reg).await.unwrap();
+    let res_reg = send_req(&app, "POST", "/api/v1/auth/register", None, Some(Body::from(serde_json::to_vec(&reg_body).unwrap()))).await;
     assert_eq!(res_reg.status(), StatusCode::CREATED);
     let reg_json: Value =
         serde_json::from_slice(&to_bytes(res_reg.into_body(), usize::MAX).await.unwrap()).unwrap();
     let token = reg_json["token"].as_str().unwrap().to_string();
 
     // 2. Fetch /api/v1/chats -> newly registered account starts clean (empty chats), then opt-in via POST /api/v1/chats/welcome
-    let req_chats_init = Request::builder()
-        .method("GET")
-        .uri("/api/v1/chats")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .body(Body::empty())
-        .unwrap();
-    let res_chats_init = app.clone().oneshot(req_chats_init).await.unwrap();
+    let res_chats_init = send_req(&app, "GET", "/api/v1/chats", Some(&format!("Bearer {}", token)), None).await;
     assert_eq!(res_chats_init.status(), StatusCode::OK);
     let chats_init_json: Value =
         serde_json::from_slice(&to_bytes(res_chats_init.into_body(), usize::MAX).await.unwrap())
@@ -1106,22 +833,10 @@ async fn test_welcome_bot_provisioning_contacts_groups_and_categorized_search() 
     assert_eq!(chats_init_json["chats"].as_array().unwrap().len(), 0);
     assert_eq!(chats_init_json["total"], 0);
 
-    let req_welcome = Request::builder()
-        .method("POST")
-        .uri("/api/v1/chats/welcome")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .body(Body::empty())
-        .unwrap();
-    let res_welcome = app.clone().oneshot(req_welcome).await.unwrap();
+    let res_welcome = send_req(&app, "POST", "/api/v1/chats/welcome", Some(&format!("Bearer {}", token)), None).await;
     assert_eq!(res_welcome.status(), StatusCode::CREATED);
 
-    let req_chats = Request::builder()
-        .method("GET")
-        .uri("/api/v1/chats")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .body(Body::empty())
-        .unwrap();
-    let res_chats = app.clone().oneshot(req_chats).await.unwrap();
+    let res_chats = send_req(&app, "GET", "/api/v1/chats", Some(&format!("Bearer {}", token)), None).await;
     assert_eq!(res_chats.status(), StatusCode::OK);
     let chats_json: Value =
         serde_json::from_slice(&to_bytes(res_chats.into_body(), usize::MAX).await.unwrap())
@@ -1136,13 +851,7 @@ async fn test_welcome_bot_provisioning_contacts_groups_and_categorized_search() 
     let welcome_chat_id = welcome_chat["chat_id"].as_i64().unwrap();
 
     // Verify welcome messages exist in /api/v1/messages/history
-    let req_hist = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/messages/history?chat_id={}", welcome_chat_id))
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .body(Body::empty())
-        .unwrap();
-    let res_hist = app.clone().oneshot(req_hist).await.unwrap();
+    let res_hist = send_req(&app, "GET", format!("/api/v1/messages/history?chat_id={}", welcome_chat_id), Some(&format!("Bearer {}", token)), None).await;
     assert_eq!(res_hist.status(), StatusCode::OK);
     let hist_json: Value =
         serde_json::from_slice(&to_bytes(res_hist.into_body(), usize::MAX).await.unwrap()).unwrap();
@@ -1156,14 +865,7 @@ async fn test_welcome_bot_provisioning_contacts_groups_and_categorized_search() 
         "is_bot": true,
         "bot_system_prompt": "Expert Rust GPUI engineer"
     });
-    let req_add_bot = Request::builder()
-        .method("POST")
-        .uri("/api/v1/contacts/add")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&add_bot_body).unwrap()))
-        .unwrap();
-    let res_add_bot = app.clone().oneshot(req_add_bot).await.unwrap();
+    let res_add_bot = send_req(&app, "POST", "/api/v1/contacts/add", Some(&format!("Bearer {}", token)), Some(Body::from(serde_json::to_vec(&add_bot_body).unwrap()))).await;
     assert_eq!(res_add_bot.status(), StatusCode::CREATED);
     let bot_json: Value =
         serde_json::from_slice(&to_bytes(res_add_bot.into_body(), usize::MAX).await.unwrap())
@@ -1179,14 +881,7 @@ async fn test_welcome_bot_provisioning_contacts_groups_and_categorized_search() 
         "phone": "+15550199",
         "is_bot": false
     });
-    let req_add_friend = Request::builder()
-        .method("POST")
-        .uri("/api/v1/contacts/add")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&add_friend_body).unwrap()))
-        .unwrap();
-    let res_add_friend = app.clone().oneshot(req_add_friend).await.unwrap();
+    let res_add_friend = send_req(&app, "POST", "/api/v1/contacts/add", Some(&format!("Bearer {}", token)), Some(Body::from(serde_json::to_vec(&add_friend_body).unwrap()))).await;
     assert_eq!(res_add_friend.status(), StatusCode::CREATED);
 
     // 5. Create group with member_usernames and about via POST /api/v1/chats/create
@@ -1195,24 +890,11 @@ async fn test_welcome_bot_provisioning_contacts_groups_and_categorized_search() 
         "member_usernames": ["@rust_code_bot", "nikolai_d"],
         "about": "Full SourceFiles 1:1 migration"
     });
-    let req_group = Request::builder()
-        .method("POST")
-        .uri("/api/v1/chats/create")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&create_group_body).unwrap()))
-        .unwrap();
-    let res_group = app.clone().oneshot(req_group).await.unwrap();
+    let res_group = send_req(&app, "POST", "/api/v1/chats/create", Some(&format!("Bearer {}", token)), Some(Body::from(serde_json::to_vec(&create_group_body).unwrap()))).await;
     assert_eq!(res_group.status(), StatusCode::CREATED);
 
     // 6. Categorized search via GET /api/v1/search/messages
-    let req_search_apps = Request::builder()
-        .method("GET")
-        .uri("/api/v1/search/messages?q=&category=Apps")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token))
-        .body(Body::empty())
-        .unwrap();
-    let res_search_apps = app.clone().oneshot(req_search_apps).await.unwrap();
+    let res_search_apps = send_req(&app, "GET", "/api/v1/search/messages?q=&category=Apps", Some(&format!("Bearer {}", token)), None).await;
     assert_eq!(res_search_apps.status(), StatusCode::OK);
     let search_apps_json: Value =
         serde_json::from_slice(&to_bytes(res_search_apps.into_body(), usize::MAX).await.unwrap())
@@ -1239,25 +921,13 @@ async fn test_welcome_bot_provisioning_contacts_groups_and_categorized_search() 
         "device_name": "Telegram GPUI Mac 2",
         "auto_welcome": true
     });
-    let req_reg2 = Request::builder()
-        .method("POST")
-        .uri("/api/v1/auth/register")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::to_vec(&reg2_body).unwrap()))
-        .unwrap();
-    let res_reg2 = app.clone().oneshot(req_reg2).await.unwrap();
+    let res_reg2 = send_req(&app, "POST", "/api/v1/auth/register", None, Some(Body::from(serde_json::to_vec(&reg2_body).unwrap()))).await;
     assert_eq!(res_reg2.status(), StatusCode::CREATED);
     let reg2_json: Value =
         serde_json::from_slice(&to_bytes(res_reg2.into_body(), usize::MAX).await.unwrap()).unwrap();
     let token2 = reg2_json["token"].as_str().unwrap().to_string();
 
-    let req_chats2 = Request::builder()
-        .method("GET")
-        .uri("/api/v1/chats")
-        .header(header::AUTHORIZATION, format!("Bearer {}", token2))
-        .body(Body::empty())
-        .unwrap();
-    let res_chats2 = app.clone().oneshot(req_chats2).await.unwrap();
+    let res_chats2 = send_req(&app, "GET", "/api/v1/chats", Some(&format!("Bearer {}", token2)), None).await;
     assert_eq!(res_chats2.status(), StatusCode::OK);
     let chats2_json: Value =
         serde_json::from_slice(&to_bytes(res_chats2.into_body(), usize::MAX).await.unwrap())

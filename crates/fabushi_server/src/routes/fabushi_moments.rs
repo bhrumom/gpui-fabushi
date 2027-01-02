@@ -1892,35 +1892,39 @@ mod tests {
         serde_json::from_slice(&bytes).expect("parse json response")
     }
 
+    async fn send_req(
+        app: &Router,
+        method: &str,
+        uri: impl AsRef<str>,
+        token: Option<&str>,
+        body: Option<Body>,
+    ) -> Response {
+        let mut req = Request::builder().method(method).uri(uri.as_ref());
+        if let Some(tok) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let body = match body {
+            Some(b) => {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                b
+            }
+            None => Body::empty(),
+        };
+        app.clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn moments_routes_require_auth_bearer() {
         let state = test_state();
         let app = router().with_state(state);
 
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/moments")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "GET", "/api/v1/fabushi/moments", None, None).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"body":"unauth"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "POST", "/api/v1/fabushi/moments", None, Some(Body::from(r#"{"body":"unauth"}"#))).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
@@ -1948,19 +1952,7 @@ mod tests {
         })
         .unwrap();
 
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "POST", "/api/v1/fabushi/moments", Some(&alice_token), Some(Body::from(payload))).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let published: FabushiMomentPublishResponse = read_json(resp).await;
         assert_eq!(published.post.author_id.as_deref(), Some("user:4001"));
@@ -1983,18 +1975,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let ssrf_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(ssrf_payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let ssrf_resp = send_req(&app, "POST", "/api/v1/fabushi/moments", Some(&alice_token), Some(Body::from(ssrf_payload))).await;
         assert_eq!(ssrf_resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -2033,19 +2014,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(hijack_bot_req))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "POST", "/api/v1/fabushi/moments", Some(&bob_token), Some(Body::from(hijack_bot_req))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // Alice publishes a user-requested public Moment as her own bot -> succeeds with server-verified bot identity.
@@ -2057,19 +2026,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(alice_bot_req))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "POST", "/api/v1/fabushi/moments", Some(&alice_token), Some(Body::from(alice_bot_req))).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let bot_pub: FabushiMomentPublishResponse = read_json(resp).await;
         let expected_bot_actor_id = format!("bot:{}", alice_bot.bot_user_id);
@@ -2084,36 +2041,14 @@ mod tests {
         );
 
         // Bob CAN see Alice's bot Moment in GET /api/v1/fabushi/moments, like it, and comment on it.
-        let list_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let list_resp = send_req(&app, "GET", "/api/v1/fabushi/moments", Some(&bob_token), None).await;
         assert_eq!(list_resp.status(), StatusCode::OK);
         let list: FabushiMomentsListResponse = read_json(list_resp).await;
         assert_eq!(list.posts.len(), 1);
         assert_eq!(list.posts[0].id, bot_pub.post.id);
 
         // Bob CANNOT delete Alice's bot Moment -> 403 Forbidden.
-        let del_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/api/v1/fabushi/moments/{}", bot_pub.post.id))
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let del_resp = send_req(&app, "DELETE", format!("/api/v1/fabushi/moments/{}", bot_pub.post.id), Some(&bob_token), None).await;
         assert_eq!(del_resp.status(), StatusCode::FORBIDDEN);
 
         // Bob CANNOT update Alice's bot Moments profile -> 403 Forbidden.
@@ -2124,19 +2059,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let prof_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/api/v1/fabushi/moments/profile")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(profile_hijack))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let prof_resp = send_req(&app, "PUT", "/api/v1/fabushi/moments/profile", Some(&bob_token), Some(Body::from(profile_hijack))).await;
         assert_eq!(prof_resp.status(), StatusCode::FORBIDDEN);
 
         // Alice CAN update her own profile and delete her bot's Moment.
@@ -2147,36 +2070,14 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let prof_ok = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/api/v1/fabushi/moments/profile")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(alice_prof_req))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let prof_ok = send_req(&app, "PUT", "/api/v1/fabushi/moments/profile", Some(&alice_token), Some(Body::from(alice_prof_req))).await;
         assert_eq!(prof_ok.status(), StatusCode::OK);
         let prof_body: FabushiMomentProfileResponse = read_json(prof_ok).await;
         assert_eq!(prof_body.profile.actor_id, "user:5001");
         assert_eq!(prof_body.profile.bio, "Building Fabushi");
         assert_eq!(prof_body.profile.cover_preset, "midnight_aurora");
 
-        let del_ok = app
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/api/v1/fabushi/moments/{}", bot_pub.post.id))
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let del_ok = send_req(&app, "DELETE", format!("/api/v1/fabushi/moments/{}", bot_pub.post.id), Some(&alice_token), None).await;
         assert_eq!(del_ok.status(), StatusCode::OK);
         let del_body: FabushiMomentDeleteResponse = read_json(del_ok).await;
         assert!(del_body.deleted);
@@ -2195,19 +2096,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let pub_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments?id=fpost_sync_99")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(body_v1))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let pub_resp = send_req(&app, "POST", "/api/v1/fabushi/moments?id=fpost_sync_99", Some(&alice_token), Some(Body::from(body_v1))).await;
         assert_eq!(pub_resp.status(), StatusCode::OK);
         let pub_v1: FabushiMomentPublishResponse = read_json(pub_resp).await;
         assert_eq!(pub_v1.post.id, "fpost_sync_99");
@@ -2218,52 +2107,17 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let upsert_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments?id=fpost_sync_99")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(body_v2.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let upsert_resp = send_req(&app, "POST", "/api/v1/fabushi/moments?id=fpost_sync_99", Some(&alice_token), Some(Body::from(body_v2.clone()))).await;
         assert_eq!(upsert_resp.status(), StatusCode::OK);
         let pub_v2: FabushiMomentPublishResponse = read_json(upsert_resp).await;
         assert_eq!(pub_v2.post.body, "Updated note");
 
         // Foreign user cannot overwrite Alice's explicit ID.
-        let hijack_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments?id=fpost_sync_99")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(body_v2))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let hijack_resp = send_req(&app, "POST", "/api/v1/fabushi/moments?id=fpost_sync_99", Some(&bob_token), Some(Body::from(body_v2))).await;
         assert_eq!(hijack_resp.status(), StatusCode::FORBIDDEN);
 
         // Bob likes Alice's post (empty body defaults to verified human actor).
-        let like_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_sync_99/like")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let like_resp = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_sync_99/like", Some(&bob_token), None).await;
         assert_eq!(like_resp.status(), StatusCode::OK);
         let liked: FabushiMomentToggleLikeResponse = read_json(like_resp).await;
         assert!(liked.liked);
@@ -2276,54 +2130,21 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let cmt_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_sync_99/comments")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(cmt_payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let cmt_resp = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_sync_99/comments", Some(&bob_token), Some(Body::from(cmt_payload))).await;
         assert_eq!(cmt_resp.status(), StatusCode::OK);
         let cmt: FabushiMomentAddCommentResponse = read_json(cmt_resp).await;
         assert_eq!(cmt.comment.author_id, "user:6002");
 
-        let del_cmt = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!(
+        let del_cmt = send_req(&app, "DELETE", format!(
                         "/api/v1/fabushi/moments/fpost_sync_99/comments/{}",
                         cmt.comment.id
-                    ))
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+                    ), Some(&alice_token), None).await;
         assert_eq!(del_cmt.status(), StatusCode::OK);
         let del_cmt_body: FabushiMomentDeleteResponse = read_json(del_cmt).await;
         assert!(del_cmt_body.deleted);
 
         // GET /profile synthesizes default profile for authenticated user before first PUT.
-        let prof_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/moments/profile")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let prof_resp = send_req(&app, "GET", "/api/v1/fabushi/moments/profile", Some(&alice_token), None).await;
         assert_eq!(prof_resp.status(), StatusCode::OK);
         let prof: FabushiMomentProfileResponse = read_json(prof_resp).await;
         assert_eq!(prof.profile.actor_id, "user:6001");
@@ -2370,19 +2191,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments?id=fpost_alice_777")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(alice_pub_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "POST", "/api/v1/fabushi/moments?id=fpost_alice_777", Some(&alice_token), Some(Body::from(alice_pub_body))).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let alice_post: FabushiMomentPublishResponse = read_json(resp).await;
         assert_eq!(alice_post.post.id, "fpost_alice_777");
@@ -2407,19 +2216,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(bob_pub_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "POST", "/api/v1/fabushi/moments", Some(&bob_token), Some(Body::from(bob_pub_body))).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let bob_post: FabushiMomentPublishResponse = read_json(resp).await;
         assert_ne!(bob_post.post.id, alice_post.post.id);
@@ -2437,33 +2234,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let overwrite_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments?id=fpost_alice_777")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(overwrite_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let overwrite_resp = send_req(&app, "POST", "/api/v1/fabushi/moments?id=fpost_alice_777", Some(&bob_token), Some(Body::from(overwrite_body))).await;
         assert_eq!(overwrite_resp.status(), StatusCode::FORBIDDEN);
 
-        let bob_del_alice = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_777")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_del_alice = send_req(&app, "DELETE", "/api/v1/fabushi/moments/fpost_alice_777", Some(&bob_token), None).await;
         assert_eq!(bob_del_alice.status(), StatusCode::FORBIDDEN);
 
         // 4. Both Alice and Bob can like a public Moment as 777_000 independently without erasing
@@ -2474,19 +2248,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let pub_shared_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments?id=fpost_alice_pub_777")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(alice_pub_shared))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let pub_shared_resp = send_req(&app, "POST", "/api/v1/fabushi/moments?id=fpost_alice_pub_777", Some(&alice_token), Some(Body::from(alice_pub_shared))).await;
         assert_eq!(pub_shared_resp.status(), StatusCode::OK);
 
         let like_777_payload = serde_json::to_vec(&FabushiMomentToggleLikeRequest {
@@ -2495,38 +2257,14 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let alice_like_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_pub_777/like")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(like_777_payload.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let alice_like_resp = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_alice_pub_777/like", Some(&alice_token), Some(Body::from(like_777_payload.clone()))).await;
         assert_eq!(alice_like_resp.status(), StatusCode::OK);
         let alice_like: FabushiMomentToggleLikeResponse = read_json(alice_like_resp).await;
         assert!(alice_like.liked);
         assert_eq!(alice_like.likes.len(), 1);
         assert_eq!(alice_like.likes[0].actor_id, OFFICIAL_DEFAULT_BOT_ACTOR_ID);
 
-        let bob_like_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_pub_777/like")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(like_777_payload.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_like_resp = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_alice_pub_777/like", Some(&bob_token), Some(Body::from(like_777_payload.clone()))).await;
         assert_eq!(bob_like_resp.status(), StatusCode::OK);
         let bob_like: FabushiMomentToggleLikeResponse = read_json(bob_like_resp).await;
         assert!(bob_like.liked);
@@ -2539,19 +2277,7 @@ mod tests {
         );
 
         // Bob unlikes -> only Bob's 777_000 like is removed; Alice's remains.
-        let bob_unlike_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_pub_777/like")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(like_777_payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_unlike_resp = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_alice_pub_777/like", Some(&bob_token), Some(Body::from(like_777_payload))).await;
         assert_eq!(bob_unlike_resp.status(), StatusCode::OK);
         let bob_unlike: FabushiMomentToggleLikeResponse = read_json(bob_unlike_resp).await;
         assert!(!bob_unlike.liked);
@@ -2565,38 +2291,15 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let cmt_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_777/comments")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(cmt_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let cmt_resp = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_alice_777/comments", Some(&alice_token), Some(Body::from(cmt_body))).await;
         assert_eq!(cmt_resp.status(), StatusCode::OK);
         let alice_cmt: FabushiMomentAddCommentResponse = read_json(cmt_resp).await;
         assert_eq!(alice_cmt.comment.author_id, OFFICIAL_DEFAULT_BOT_ACTOR_ID);
 
-        let bob_del_cmt = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!(
+        let bob_del_cmt = send_req(&app, "DELETE", format!(
                         "/api/v1/fabushi/moments/fpost_alice_777/comments/{}",
                         alice_cmt.comment.id
-                    ))
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+                    ), Some(&bob_token), None).await;
         assert_eq!(bob_del_cmt.status(), StatusCode::FORBIDDEN);
 
         // 6. Both Alice and Bob can independently customize their 777_000 Moments profile
@@ -2609,19 +2312,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/api/v1/fabushi/moments/profile")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(alice_prof_put))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "PUT", "/api/v1/fabushi/moments/profile", Some(&alice_token), Some(Body::from(alice_prof_put))).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let alice_prof: FabushiMomentProfileResponse = read_json(resp).await;
         assert_eq!(alice_prof.profile.actor_id, OFFICIAL_DEFAULT_BOT_ACTOR_ID);
@@ -2635,54 +2326,20 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/api/v1/fabushi/moments/profile")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(bob_prof_put))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = send_req(&app, "PUT", "/api/v1/fabushi/moments/profile", Some(&bob_token), Some(Body::from(bob_prof_put))).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let bob_prof: FabushiMomentProfileResponse = read_json(resp).await;
         assert_eq!(bob_prof.profile.actor_id, OFFICIAL_DEFAULT_BOT_ACTOR_ID);
         assert_eq!(bob_prof.profile.bio, "Bob personal assistant");
 
         // GET /profile?actor_id=bot:777000 returns each user's isolated profile.
-        let alice_get_prof = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/moments/profile?actor_id=bot%3A777000")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let alice_get_prof = send_req(&app, "GET", "/api/v1/fabushi/moments/profile?actor_id=bot%3A777000", Some(&alice_token), None).await;
         assert_eq!(alice_get_prof.status(), StatusCode::OK);
         let alice_prof_reloaded: FabushiMomentProfileResponse = read_json(alice_get_prof).await;
         assert_eq!(alice_prof_reloaded.profile.bio, "Alice personal assistant");
         assert_eq!(alice_prof_reloaded.profile.cover_preset, "sunset_amber");
 
-        let bob_get_prof = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/moments/profile?actor_id=bot%3A777000")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_get_prof = send_req(&app, "GET", "/api/v1/fabushi/moments/profile?actor_id=bot%3A777000", Some(&bob_token), None).await;
         assert_eq!(bob_get_prof.status(), StatusCode::OK);
         let bob_prof_reloaded: FabushiMomentProfileResponse = read_json(bob_get_prof).await;
         assert_eq!(bob_prof_reloaded.profile.bio, "Bob personal assistant");
@@ -2698,34 +2355,12 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/v1/fabushi/moments")
-                        .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(spoof))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let resp = send_req(&app, "POST", "/api/v1/fabushi/moments", Some(&bob_token), Some(Body::from(spoof))).await;
             assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         }
 
         // 8. Owner Alice CAN delete her own 777_000 Moment cleanly.
-        let alice_del = app
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_777")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let alice_del = send_req(&app, "DELETE", "/api/v1/fabushi/moments/fpost_alice_777", Some(&alice_token), None).await;
         assert_eq!(alice_del.status(), StatusCode::OK);
         let del_body: FabushiMomentDeleteResponse = read_json(alice_del).await;
         assert!(del_body.deleted);
@@ -2785,19 +2420,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let launder_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(launder_req))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let launder_resp = send_req(&app, "POST", "/api/v1/fabushi/moments", Some(&bob_token), Some(Body::from(launder_req))).await;
         assert_eq!(launder_resp.status(), StatusCode::FORBIDDEN);
         assert!(!state.db.user_can_access_media(UserId(7202), "alice_private_secret").unwrap());
 
@@ -2812,19 +2435,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let pub_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(pub_req))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let pub_resp = send_req(&app, "POST", "/api/v1/fabushi/moments", Some(&alice_token), Some(Body::from(pub_req))).await;
         assert_eq!(pub_resp.status(), StatusCode::OK);
         let published: FabushiMomentPublishResponse = read_json(pub_resp).await;
 
@@ -2834,19 +2445,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let prof_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/api/v1/fabushi/moments/profile")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(prof_req))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let prof_resp = send_req(&app, "PUT", "/api/v1/fabushi/moments/profile", Some(&alice_token), Some(Body::from(prof_req))).await;
         assert_eq!(prof_resp.status(), StatusCode::OK);
 
         // Bob CAN now fetch Alice's published Moment photo & custom cover, still NOT her secret.
@@ -2855,17 +2454,7 @@ mod tests {
         assert!(!state.db.user_can_access_media(UserId(7202), "alice_private_secret").unwrap());
 
         // Deleting Alice's Moment revokes Bob's access to the deleted post's photo.
-        let del_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/api/v1/fabushi/moments/{}", published.post.id))
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let del_resp = send_req(&app, "DELETE", format!("/api/v1/fabushi/moments/{}", published.post.id), Some(&alice_token), None).await;
         assert_eq!(del_resp.status(), StatusCode::OK);
         assert!(!state.db.user_can_access_media(UserId(7202), "alice_moment_img").unwrap());
     }
@@ -2921,19 +2510,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri(format!("/api/v1/fabushi/moments?id=fpost_plumb_{idx}"))
-                        .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(payload))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let resp = send_req(&app, "POST", format!("/api/v1/fabushi/moments?id=fpost_plumb_{idx}"), Some(&alice_token), Some(Body::from(payload))).await;
             assert_eq!(
                 resp.status(),
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -2966,48 +2543,15 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let ok_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments?id=fpost_good_alice_1")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(good_payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let ok_resp = send_req(&app, "POST", "/api/v1/fabushi/moments?id=fpost_good_alice_1", Some(&alice_token), Some(Body::from(good_payload))).await;
         assert_eq!(ok_resp.status(), StatusCode::OK);
 
         // Alice sees her bot's autonomous insight; Bob MUST NOT see Alice's private autonomous insight.
-        let alice_list_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let alice_list_resp = send_req(&app, "GET", "/api/v1/fabushi/moments", Some(&alice_token), None).await;
         let alice_list: FabushiMomentsListResponse = read_json(alice_list_resp).await;
         assert!(alice_list.posts.iter().any(|p| p.id == "fpost_good_alice_1"));
 
-        let bob_list_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_list_resp = send_req(&app, "GET", "/api/v1/fabushi/moments", Some(&bob_token), None).await;
         let bob_list: FabushiMomentsListResponse = read_json(bob_list_resp).await;
         assert!(
             !bob_list.posts.iter().any(|p| p.id == "fpost_good_alice_1"),
@@ -3077,18 +2621,7 @@ mod tests {
         .await;
 
         // Alice likes & signals ShowMore on the Rust post, and sends NotInterested on the Crypto post!
-        let like_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_reco_rust/like")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let like_resp = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_reco_rust/like", Some(&alice_token), None).await;
         assert_eq!(like_resp.status(), StatusCode::OK);
 
         let show_more_body = serde_json::to_vec(&FabushiMomentFeedbackRequest {
@@ -3099,19 +2632,7 @@ mod tests {
             reason: None,
         })
         .unwrap();
-        let sm_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_reco_rust/feedback")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(show_more_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let sm_resp = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_reco_rust/feedback", Some(&alice_token), Some(Body::from(show_more_body))).await;
         assert_eq!(sm_resp.status(), StatusCode::OK);
         let sm_dto: FabushiMomentFeedbackResponse = read_json(sm_resp).await;
         assert!(sm_dto.ok && !sm_dto.hidden);
@@ -3124,37 +2645,14 @@ mod tests {
             reason: Some("Not interested in memecoin promos".to_string()),
         })
         .unwrap();
-        let neg_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_reco_crypto/feedback")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(neg_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let neg_resp = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_reco_crypto/feedback", Some(&alice_token), Some(Body::from(neg_body))).await;
         assert_eq!(neg_resp.status(), StatusCode::OK);
         let neg_dto: FabushiMomentFeedbackResponse = read_json(neg_resp).await;
         assert!(neg_dto.ok && neg_dto.hidden);
 
         // GET /api/v1/fabushi/moments?sort=recommended excludes the hidden crypto post,
         // ranks Rust #1 above the newer Cooking post, and populates recommendation_score + reason!
-        let reco_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/moments?sort=recommended")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let reco_resp = send_req(&app, "GET", "/api/v1/fabushi/moments?sort=recommended", Some(&alice_token), None).await;
         assert_eq!(reco_resp.status(), StatusCode::OK);
         let reco_list: FabushiMomentsListResponse = read_json(reco_resp).await;
         assert!(
@@ -3175,17 +2673,7 @@ mod tests {
         );
 
         // GET /api/v1/fabushi/moments/recommendation-profile reflects Alice's interests & avoid topics.
-        let prof_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/moments/recommendation-profile")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let prof_resp = send_req(&app, "GET", "/api/v1/fabushi/moments/recommendation-profile", Some(&alice_token), None).await;
         assert_eq!(prof_resp.status(), StatusCode::OK);
         let prof_summary: FabushiMomentProfileSummaryDto = read_json(prof_resp).await;
         assert!(
@@ -3390,19 +2878,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let pub_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments?id=fpost_alice_private_auto")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(alice_auto_payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let pub_resp = send_req(&app, "POST", "/api/v1/fabushi/moments?id=fpost_alice_private_auto", Some(&alice_token), Some(Body::from(alice_auto_payload))).await;
         assert_eq!(pub_resp.status(), StatusCode::OK);
 
         // 2. Bob attempts /feedback, /like, and /comments against Alice's private BotAutonomous ID
@@ -3415,33 +2891,10 @@ mod tests {
             reason: None,
         })
         .unwrap();
-        let bob_fb = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_private_auto/feedback")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(fb_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_fb = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_alice_private_auto/feedback", Some(&bob_token), Some(Body::from(fb_body))).await;
         assert_eq!(bob_fb.status(), StatusCode::NOT_FOUND);
 
-        let bob_like = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_private_auto/like")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_like = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_alice_private_auto/like", Some(&bob_token), None).await;
         assert_eq!(bob_like.status(), StatusCode::NOT_FOUND);
 
         let bob_cmt_payload = serde_json::to_vec(&FabushiMomentAddCommentRequest {
@@ -3449,33 +2902,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let bob_cmt = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_private_auto/comments")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(bob_cmt_payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_cmt = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_alice_private_auto/comments", Some(&bob_token), Some(Body::from(bob_cmt_payload))).await;
         assert_eq!(bob_cmt.status(), StatusCode::NOT_FOUND);
 
-        let bob_prof_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/moments/recommendation-profile")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_prof_resp = send_req(&app, "GET", "/api/v1/fabushi/moments/recommendation-profile", Some(&bob_token), None).await;
         assert_eq!(bob_prof_resp.status(), StatusCode::OK);
         let bob_prof: FabushiMomentProfileSummaryDto = read_json(bob_prof_resp).await;
         assert!(
@@ -3509,18 +2939,7 @@ mod tests {
             reason: Some("Too niche".to_string()),
         })
         .unwrap();
-        let alice_neg = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments/fpost_alice_private_auto/feedback")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(neg_payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let alice_neg = send_req(&app, "POST", "/api/v1/fabushi/moments/fpost_alice_private_auto/feedback", Some(&alice_token), Some(Body::from(neg_payload))).await;
         assert_eq!(alice_neg.status(), StatusCode::OK);
         let alice_neg_dto: FabushiMomentFeedbackResponse = read_json(alice_neg).await;
         assert!(alice_neg_dto.ok && alice_neg_dto.hidden);
@@ -3581,19 +3000,7 @@ mod tests {
         })
         .unwrap();
 
-        let resp_1 = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(payload_1))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp_1 = send_req(&app, "POST", "/api/v1/fabushi/moments", Some(&alice_token), Some(Body::from(payload_1))).await;
         assert_eq!(resp_1.status(), StatusCode::OK);
         let pub_1: FabushiMomentPublishResponse = read_json(resp_1).await;
         assert_eq!(
@@ -3629,19 +3036,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let resp_2 = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(payload_2))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp_2 = send_req(&app, "POST", "/api/v1/fabushi/moments", Some(&alice_token), Some(Body::from(payload_2))).await;
         assert_eq!(resp_2.status(), StatusCode::OK);
         let pub_2: FabushiMomentPublishResponse = read_json(resp_2).await;
         assert_eq!(pub_2.post.id, pub_1.post.id, "must coalesce onto existing card");
@@ -3664,33 +3059,11 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let plumbing_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/moments")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(plumbing_payload))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let plumbing_resp = send_req(&app, "POST", "/api/v1/fabushi/moments", Some(&alice_token), Some(Body::from(plumbing_payload))).await;
         assert_eq!(plumbing_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
         // 4. Query filters `?butler_archetype=...&commitment_id=...` return the exact coalesced card.
-        let list_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/moments?butler_archetype=milestone_artifact&commitment_id=pcmt_release_262")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let list_resp = send_req(&app, "GET", "/api/v1/fabushi/moments?butler_archetype=milestone_artifact&commitment_id=pcmt_release_262", Some(&alice_token), None).await;
         assert_eq!(list_resp.status(), StatusCode::OK);
         let list_dto: FabushiMomentsListResponse = read_json(list_resp).await;
         assert_eq!(list_dto.posts.len(), 1);

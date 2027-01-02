@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path,PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::{SystemTime,UNIX_EPOCH};
 use serde_json::{Map,Value};
 use crate::storage::folder_id::is_safe_folder_id;

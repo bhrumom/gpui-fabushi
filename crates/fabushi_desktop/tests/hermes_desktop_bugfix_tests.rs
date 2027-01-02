@@ -27,6 +27,10 @@ fn desktop_src_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")
 }
 
+fn bots_src_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fabushi_desktop_bots/src")
+}
+
 #[test]
 fn test_derive_initials_numeric_unicode_and_profile_inspector_sync() {
     // Regression: numeric chat title "23" previously yielded "?"
@@ -840,7 +844,7 @@ fn test_miniapp_defers_native_load_handles_nav_failure_fragment_reload_and_web_a
 
     // 6. Source invariants across macOS WKWebView host, chrome overlays, PiP status sync, and Caddy CSP.
     let root = desktop_src_root();
-    let wk_src = std::fs::read_to_string(root.join("components/bots/macos_wkwebview.rs")).unwrap();
+    let wk_src = std::fs::read_to_string(bots_src_root().join("macos_wkwebview.rs")).unwrap();
     assert!(wk_src.contains("pub fn reload_or_load_url"));
     assert!(wk_src.contains("pub fn drain_miniapp_events"));
     assert!(wk_src.contains("is_same_document_fragment_change"));
@@ -848,7 +852,7 @@ fn test_miniapp_defers_native_load_handles_nav_failure_fragment_reload_and_web_a
     assert!(wk_src.contains("d.direction === 'host_to_app'"));
 
     let chrome_src =
-        std::fs::read_to_string(root.join("components/bots/webview_chrome_render.rs")).unwrap();
+        std::fs::read_to_string(bots_src_root().join("webview_chrome_render.rs")).unwrap();
     assert!(chrome_src.contains("miniapp-pip-reload-btn"));
     assert!(chrome_src.contains("miniapp-sheet-reload-btn"));
 
@@ -909,7 +913,7 @@ fn test_webmcp_auto_launch_and_foreground_activation_invariants() {
     //    - LoadingChanged { is_loading: false } probes WebMCP readiness even at 0-FPS idle
     //    - load_fapp_offline does not prematurely mark webmcp_page_ready = true
     let wv_src =
-        std::fs::read_to_string(root.join("components/bots/bot_attach_web_view.rs")).unwrap();
+        std::fs::read_to_string(bots_src_root().join("bot_attach_web_view.rs")).unwrap();
     assert!(wv_src.contains("pub fn probe_webmcp_ready(&mut self)"));
     assert!(wv_src.contains("self.probe_webmcp_ready();"));
     assert!(!wv_src.contains("self.webmcp_page_ready = true;\n        self.launch(entry, spec.entry_uri.clone());"));
@@ -921,14 +925,14 @@ fn test_webmcp_d1_d2_d3_d4_root_cause_invariants() {
 
     // D1: Prevent premature bridgeless WKWebView attachment, verify posture & auto-recreate,
     //     and proactively set CompatReadOnly on normal Mini App /launch flows.
-    let wk_src = std::fs::read_to_string(root.join("components/bots/macos_wkwebview.rs")).unwrap();
+    let wk_src = std::fs::read_to_string(bots_src_root().join("macos_wkwebview.rs")).unwrap();
     assert!(wk_src.contains("pub fn has_telegram_bridge(&self) -> bool"));
     assert!(wk_src.contains("pub fn has_fabushi_host_bridge(&self) -> bool"));
     assert!(wk_src.contains("pub fn is_hosted_url_isolated(&self) -> bool"));
     assert!(wk_src.contains("pub fn profile_id(&self) -> Option<&str>"));
 
     let wv_src =
-        std::fs::read_to_string(root.join("components/bots/bot_attach_web_view.rs")).unwrap();
+        std::fs::read_to_string(bots_src_root().join("bot_attach_web_view.rs")).unwrap();
     assert!(wv_src.contains("if self.macos_webview.is_none() && self.should_attach_native_webview()"));
     assert!(wv_src.contains("pub fn ensure_native_webview_posture_matches(&mut self) -> bool"));
     assert!(wv_src.contains("self.ensure_native_webview_posture_matches();"));
@@ -971,7 +975,7 @@ fn test_miniapp_dark_underpage_banner_cleanup_and_flagship_autoinstall_invariant
 
     // 1. macOS 12+ WKWebView sets `underPageBackgroundColor` alongside `NSAppearance` in both
     //    `attach` and `set_color_scheme` to eliminate dark-mode white flashes.
-    let wk_src = std::fs::read_to_string(root.join("components/bots/macos_wkwebview.rs")).unwrap();
+    let wk_src = std::fs::read_to_string(bots_src_root().join("macos_wkwebview.rs")).unwrap();
     assert!(wk_src.contains("fn apply_webview_background_appearance("));
     assert!(wk_src.contains("setUnderPageBackgroundColor:"));
     assert!(wk_src.contains("Self::apply_webview_background_appearance(webview, config.is_dark_mode);"));

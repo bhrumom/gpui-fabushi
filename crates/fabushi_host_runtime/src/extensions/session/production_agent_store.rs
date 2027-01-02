@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -8,13 +7,9 @@ use sha2::{Digest, Sha256};
 use crate::agent_isolation::{
     ProductionAgentStoreWorkerBackend, WorkerBlobStore,
 };
-use crate::transcript_mirror::conversation_state_binary::{
-    ConversationTurnStructureFields, SubagentPersistedStateFields,
-    decode_conversation_state_recovery_fields, decode_conversation_turn_structure_fields,
-    decode_subagent_persisted_state_fields,
-};
+use crate::transcript_mirror::conversation_state_binary::decode_conversation_state_recovery_fields;
 
-use super::agent_db::{AgentDbSubscription, SandAgentDb};
+use super::agent_db::SandAgentDb;
 use super::session_conversation_state::{
     ResolvedConversationState, SessionConversationState,
 };

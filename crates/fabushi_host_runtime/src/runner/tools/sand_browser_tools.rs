@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use serde_json::{Map, Value, json};
 
 use crate::extensions::inference::provider_session::{
@@ -15,11 +15,7 @@ use crate::runner::box_tool_access::{
     RunnerBoxWriteRequest,
 };
 use crate::runner::routed_provider_runtime::RoutedToolBridge;
-use crate::runner::sand_action_audit::{
-    navigation_probe_command, normalize_navigation_url, parse_navigation_probe_output,
-};
-use crate::runner::sand_browser_auto_review::SandBrowserReviewState;
-use crate::runner::sand_computer_auto_review::SAND_COMPUTER_PAGE_STATE_CHROME_UNREACHABLE;
+use crate::runner::sand_action_audit::{normalize_navigation_url, parse_navigation_probe_output};
 use crate::media_mime::detect_supported_image_mime_type;
 
 use super::sand_browser_driver_source::{

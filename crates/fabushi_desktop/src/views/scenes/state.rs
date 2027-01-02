@@ -84,71 +84,7 @@ impl PublishTargetMode {
     }
 }
 
-/// Legacy category filter enum retained for API/test compatibility; the unified 刷一刷 feed
-/// streams all UI plugins, 3D worlds, games, and interactive code scenes without a category bar.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ImmersiveFeedFilter {
-    #[default]
-    All,
-    CodeScenes,
-    Games,
-    Books,
-    Moments,
-}
-
-impl ImmersiveFeedFilter {
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::CodeScenes => "code_scenes",
-            Self::Games => "games",
-            Self::Books => "books",
-            Self::Moments => "moments",
-        }
-    }
-
-    pub fn label(self, lang: &str) -> &'static str {
-        let zh = lang.starts_with("zh");
-        match self {
-            Self::All => {
-                if zh {
-                    "全部"
-                } else {
-                    "All"
-                }
-            }
-            Self::CodeScenes => {
-                if zh {
-                    "代码场景"
-                } else {
-                    "Scenes"
-                }
-            }
-            Self::Games => {
-                if zh {
-                    "游戏"
-                } else {
-                    "Games"
-                }
-            }
-            Self::Books => {
-                if zh {
-                    "图书"
-                } else {
-                    "Books"
-                }
-            }
-            Self::Moments => {
-                if zh {
-                    "图文"
-                } else {
-                    "Moments"
-                }
-            }
-        }
-    }
-}
+pub use fabushi_desktop_ui::shared_helpers::ImmersiveFeedFilter;
 
 /// Canonical author / Bot binding attached to every item in the immersive vertical feed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1831,62 +1767,6 @@ impl ScenesWorkspaceState {
         }
         out
     }
-
-    /// Returns `(item_id, app_id, cover_rel)` triples for `[N, N+1, ..., N+lookahead]` whose
-    /// declared relative `cover_asset` can be loaded off-thread (either from verified local
-    /// `~/.fabushi/apps/` or `/api/v1/fabushi/apps/packages/{app_id}/cover`).
-    pub fn cover_prefetch_targets_with_paths(&self, lookahead: usize) -> Vec<(String, String, String)> {
-        let items = self.visible_items_arc();
-        let len = items.len();
-        if len == 0 {
-            return Vec::new();
-        }
-        let cur = self.active_index.min(len - 1);
-        let mut indices: Vec<usize> = Vec::with_capacity(lookahead + 1);
-        indices.push(cur);
-        for offset in 1..=lookahead {
-            if len > offset {
-                let idx = (cur + offset) % len;
-                if !indices.contains(&idx) {
-                    indices.push(idx);
-                }
-            }
-        }
-        let mut out = Vec::new();
-        for idx in indices {
-            let Some(item) = items.get(idx) else {
-                continue;
-            };
-            let is_fapp_with_cover = match &item.payload {
-                ImmersiveItemPayload::UiPlugin {
-                    app_id,
-                    distribution_kind: AppDistributionKind::FappBundle,
-                    ..
-                } => Some(app_id.as_str()),
-                ImmersiveItemPayload::Game {
-                    app_id: Some(aid), ..
-                } => Some(aid.as_str()),
-                _ => None,
-            };
-            let Some(aid) = is_fapp_with_cover.filter(|s| !s.trim().is_empty()) else {
-                continue;
-            };
-            let Some(cover_rel) = item.cover_asset() else {
-                continue;
-            };
-            let lower = cover_rel.to_ascii_lowercase();
-            if lower.starts_with("http://")
-                || lower.starts_with("https://")
-                || lower.starts_with("data:image/")
-                || lower.starts_with("file://")
-            {
-                continue;
-            }
-            out.push((item.id.clone(), aid.to_string(), cover_rel.to_string()));
-        }
-        out
-    }
-
 
     /// Returns the next uninstalled `FappBundle` plugin (`active_index + 1`) eligible for
     /// background prefetching so swiping down feels instantaneous.

@@ -119,17 +119,23 @@ fn resolve_updates_cache_root(state: &AppState) -> PathBuf {
 }
 
 fn build_relay_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .user_agent(format!(
-            "Fabushi-Update-Relay/{}",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(45))
-        .tcp_keepalive(Duration::from_secs(15))
-        .http1_only()
-        .build()
-        .map_err(|e| format!("Failed building update relay HTTP client: {e}"))
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(format!(
+                    "Fabushi-Update-Relay/{}",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(45))
+                .tcp_keepalive(Duration::from_secs(15))
+                .http1_only()
+                .build()
+                .map_err(|e| format!("Failed building update relay HTTP client: {e}"))
+        })
+        .clone()
 }
 
 async fn prune_old_tag_caches(cache_root: &FsPath, keep_tag: &str) {

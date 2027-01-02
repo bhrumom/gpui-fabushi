@@ -70,13 +70,7 @@ pub struct OptionalBotScopeQuery {
     pub bot_id: Option<u64>,
 }
 
-pub(crate) fn parse_bot_id_str_u64(raw: &str) -> Option<u64> {
-    raw.trim()
-        .trim_start_matches("bot_")
-        .parse::<u64>()
-        .ok()
-        .filter(|id| *id > 0)
-}
+pub(crate) use fabushi_server_db::shared_helpers::parse_bot_id_str_u64;
 
 pub(crate) fn extract_reserved_talk_session_owner(sid: &str) -> Option<u64> {
     let lower = sid.trim().to_ascii_lowercase();
@@ -593,6 +587,27 @@ fn authorize_hermes_session_access(
     bot_id_hint: Option<u64>,
 ) -> std::result::Result<(), Response> {
     authorize_hermes_session_access_uid(state, auth.user_id, sess, bot_id_hint)
+}
+
+fn resolve_authorized_hermes_session(
+    state: &AppState,
+    auth: &AuthBearer,
+    bot_id_hint: Option<u64>,
+    session_id: &str,
+) -> std::result::Result<Arc<HermesEngine>, Response> {
+    let engine = resolve_hermes_for_user_session(state, auth.user_id, bot_id_hint, session_id);
+    match engine.store().get_session(session_id) {
+        Ok(Some(sess)) => {
+            authorize_hermes_session_access(state, auth, &sess, bot_id_hint)?;
+            Ok(engine)
+        }
+        Ok(None) => Err(err_resp(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "Fabushi session not found",
+        )),
+        Err(e) => Err(map_client_err(e)),
+    }
 }
 
 fn session_to_dto(s: &SessionRecord) -> Value {
@@ -5462,22 +5477,10 @@ pub async fn hermes_session_branch(
         .map(ToString::to_string);
     let up_to_seq = payload.get("up_to_seq").and_then(|v| v.as_i64());
     let bot_id_u64 = q.bot_id.or_else(|| parse_bot_id_u64(payload.get("bot_id")));
-    let engine = resolve_hermes_for_user_session(&state, auth.user_id, bot_id_u64, &session_id);
-    match engine.store().get_session(&session_id) {
-        Ok(Some(sess)) => {
-            if let Err(resp) = authorize_hermes_session_access(&state, &auth, &sess, bot_id_u64) {
-                return resp;
-            }
-        }
-        Ok(None) => {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "session_not_found",
-                "Fabushi session not found",
-            );
-        }
-        Err(e) => return map_client_err(e),
-    }
+    let engine = match resolve_authorized_hermes_session(&state, &auth, bot_id_u64, &session_id) {
+        Ok(eng) => eng,
+        Err(resp) => return resp,
+    };
     match engine
         .store()
         .branch_session(&session_id, up_to_seq, branch_name)
@@ -5503,22 +5506,10 @@ pub async fn hermes_session_compress(
         .as_ref()
         .and_then(|Json(v)| parse_bot_id_u64(v.get("bot_id")));
     let bot_id_u64 = q.bot_id.or(payload_bot_id);
-    let engine = resolve_hermes_for_user_session(&state, auth.user_id, bot_id_u64, &session_id);
-    match engine.store().get_session(&session_id) {
-        Ok(Some(sess)) => {
-            if let Err(resp) = authorize_hermes_session_access(&state, &auth, &sess, bot_id_u64) {
-                return resp;
-            }
-        }
-        Ok(None) => {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "session_not_found",
-                "Fabushi session not found",
-            );
-        }
-        Err(e) => return map_client_err(e),
-    }
+    let engine = match resolve_authorized_hermes_session(&state, &auth, bot_id_u64, &session_id) {
+        Ok(eng) => eng,
+        Err(resp) => return resp,
+    };
     let cmd = match focus {
         Some(f) => format!("/compact {f}"),
         None => "/compact".to_string(),
@@ -5544,22 +5535,10 @@ pub async fn hermes_session_undo(
     Path(session_id): Path<String>,
     Query(q): Query<OptionalBotScopeQuery>,
 ) -> Response {
-    let engine = resolve_hermes_for_user_session(&state, auth.user_id, q.bot_id, &session_id);
-    match engine.store().get_session(&session_id) {
-        Ok(Some(sess)) => {
-            if let Err(resp) = authorize_hermes_session_access(&state, &auth, &sess, q.bot_id) {
-                return resp;
-            }
-        }
-        Ok(None) => {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "session_not_found",
-                "Fabushi session not found",
-            );
-        }
-        Err(e) => return map_client_err(e),
-    }
+    let engine = match resolve_authorized_hermes_session(&state, &auth, q.bot_id, &session_id) {
+        Ok(eng) => eng,
+        Err(resp) => return resp,
+    };
     match engine.store().undo_last_turn(&session_id) {
         Ok(res) => (StatusCode::OK, Json(json!(res))).into_response(),
         Err(e) => map_client_err(e),
@@ -5575,22 +5554,10 @@ pub async fn hermes_session_export(
 ) -> Response {
     let val = payload.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let bot_id_u64 = q.bot_id.or_else(|| parse_bot_id_u64(val.get("bot_id")));
-    let engine = resolve_hermes_for_user_session(&state, auth.user_id, bot_id_u64, &session_id);
-    match engine.store().get_session(&session_id) {
-        Ok(Some(sess)) => {
-            if let Err(resp) = authorize_hermes_session_access(&state, &auth, &sess, bot_id_u64) {
-                return resp;
-            }
-        }
-        Ok(None) => {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "session_not_found",
-                "Fabushi session not found",
-            );
-        }
-        Err(e) => return map_client_err(e),
-    }
+    let engine = match resolve_authorized_hermes_session(&state, &auth, bot_id_u64, &session_id) {
+        Ok(eng) => eng,
+        Err(resp) => return resp,
+    };
     let raw_fmt = val
         .get("format")
         .and_then(|v| v.as_str())
@@ -9042,22 +9009,10 @@ pub async fn hermes_rollback_post(
         );
     }
     let bot_id_u64 = parse_bot_id_u64(payload.get("bot_id"));
-    let engine = resolve_hermes_for_user_session(&state, auth.user_id, bot_id_u64, &session_id);
-    match engine.store().get_session(&session_id) {
-        Ok(Some(sess)) => {
-            if let Err(resp) = authorize_hermes_session_access(&state, &auth, &sess, bot_id_u64) {
-                return resp;
-            }
-        }
-        Ok(None) => {
-            return err_resp(
-                StatusCode::NOT_FOUND,
-                "session_not_found",
-                "Fabushi session not found",
-            );
-        }
-        Err(e) => return map_client_err(e),
-    }
+    let engine = match resolve_authorized_hermes_session(&state, &auth, bot_id_u64, &session_id) {
+        Ok(eng) => eng,
+        Err(resp) => return resp,
+    };
     let turn_index = payload
         .get("turn_index")
         .and_then(|v| v.as_u64())

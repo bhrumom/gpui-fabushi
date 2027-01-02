@@ -92,62 +92,7 @@ pub(crate) fn has_test_moderation_override() -> bool {
     false
 }
 
-/// Extracts bounded UTF-8 text snippets of code/markup assets (`html`, `js`, `mjs`, `css`, `svg`,
-/// `json`) from a `.fapp` archive so official MiniApp/Game AI reviewers audit actual executable
-/// content rather than manifest metadata alone.
-pub(crate) fn extract_fapp_archive_code_artifacts(
-    package_bytes: &[u8],
-) -> Vec<fabushi_harness::moderation::ModerationArtifactField> {
-    if package_bytes.is_empty() {
-        return Vec::new();
-    }
-    let policy = fabushi_harness::apps::FappVerificationPolicy::default()
-        .allow_self_signed_community(true)
-        .allow_local_dev(true);
-    let Ok(verified) = fabushi_harness::apps::inspect_and_verify_fapp(package_bytes, &policy)
-    else {
-        return Vec::new();
-    };
-    const MAX_FILES: usize = 6;
-    const MAX_PER_FILE_CHARS: usize = 6_000;
-    const MAX_TOTAL_CHARS: usize = 24_000;
-    let mut out = Vec::new();
-    let mut total_chars = 0usize;
-    for (path, bytes) in &verified.files {
-        if out.len() >= MAX_FILES || total_chars >= MAX_TOTAL_CHARS {
-            break;
-        }
-        let lower = path.to_ascii_lowercase();
-        let is_code_asset = lower.ends_with(".html")
-            || lower.ends_with(".htm")
-            || lower.ends_with(".js")
-            || lower.ends_with(".mjs")
-            || lower.ends_with(".css")
-            || lower.ends_with(".svg")
-            || (lower.ends_with(".json") && lower != "manifest.json" && lower != "integrity.json");
-        if !is_code_asset {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            continue;
-        };
-        let remaining = MAX_TOTAL_CHARS.saturating_sub(total_chars);
-        let budget = MAX_PER_FILE_CHARS.min(remaining);
-        if budget == 0 {
-            break;
-        }
-        let snippet: String = text.chars().take(budget).collect();
-        if snippet.trim().is_empty() {
-            continue;
-        }
-        total_chars = total_chars.saturating_add(snippet.chars().count());
-        out.push(fabushi_harness::moderation::ModerationArtifactField {
-            name: path.clone(),
-            content: snippet,
-        });
-    }
-    out
-}
+pub use fabushi_server_db::shared_helpers::extract_fapp_archive_code_artifacts;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ModerationListQuery {

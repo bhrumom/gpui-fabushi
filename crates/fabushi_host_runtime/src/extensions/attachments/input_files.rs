@@ -10,7 +10,6 @@ use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::extensions::attachments::media_fetch::{

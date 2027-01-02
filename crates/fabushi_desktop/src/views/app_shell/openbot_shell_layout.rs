@@ -204,15 +204,6 @@ impl LayoutRect {
     pub fn is_positive(&self) -> bool {
         self.is_finite() && self.width > 0.0 && self.height > 0.0
     }
-
-    pub fn overlaps_strict(&self, other: &Self) -> bool {
-        self.is_positive()
-            && other.is_positive()
-            && self.x < other.right()
-            && other.x < self.right()
-            && self.y < other.bottom()
-            && other.y < self.bottom()
-    }
 }
 
 /// Top-level OpenBot window page chrome classification (`UI-F03`).

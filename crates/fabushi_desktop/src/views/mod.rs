@@ -4,15 +4,19 @@ pub mod app_shell;
 pub mod apple_sidebar;
 pub mod auth;
 pub mod boxes;
-pub mod browser;
+pub use fabushi_desktop_browser as browser;
 pub mod call_overlay;
 pub mod canonical_composer;
 pub mod chat_sidebar;
-pub mod community;
+pub mod community_contracts;
+pub mod community {
+    pub use fabushi_desktop_community::*;
+    pub use super::community_contracts::{verify_cmd_shift_c_toggle_contract, verify_logout_workspace_teardown_contract};
+}
 pub mod composer;
 pub mod computer_workbench;
 pub mod connect;
-pub mod content_hub;
+pub use fabushi_desktop_content_hub as content_hub;
 pub mod context_inspector;
 pub mod conversation_stage;
 pub mod cua_pip_window;
@@ -33,8 +37,8 @@ pub mod settings_workspace;
 pub mod shell;
 pub mod sidebar;
 pub mod stage;
-pub mod tdesktop_theme;
-pub mod theme;
+pub use fabushi_desktop_ui::tdesktop_theme;
+pub use fabushi_desktop_ui::views_theme as theme;
 pub mod usage_dialog;
 
 pub use app_shell::ModalContainer;

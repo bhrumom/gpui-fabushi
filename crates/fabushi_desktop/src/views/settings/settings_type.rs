@@ -41,16 +41,7 @@ pub enum SettingsSectionType {
     Search,
 }
 
-/// Sub-tabs displayed inside the Settings -> Plugins management page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsPluginsTab {
-    #[default]
-    Plugins,
-    Apps,
-    Assistants,
-    Mcp,
-    Skills,
-}
+pub use fabushi_desktop_ui::shared_helpers::SettingsPluginsTab;
 
 impl SettingsSectionType {
     pub fn id_str(&self) -> &'static str {

@@ -2897,17 +2897,6 @@ impl ConversationStage {
         collapsed_ids
     }
 
-    /// Collapses all `AgentPlanCard` entries in `chat_id`'s Main Chat (optionally excluding `except_msg_id`),
-    /// returning the list of message IDs whose collapsed state transitioned to `true`.
-    pub fn collapse_agent_plan_cards_returning_ids(
-        &mut self,
-        chat_id: u64,
-        except_msg_id: Option<u64>,
-    ) -> Vec<u64> {
-        self.collapse_agent_plan_cards_in_thread_returning_ids(chat_id, None, except_msg_id)
-    }
-
-
     /// Finds the most recent still-active (containing at least one non-`Completed` step)
     /// `AgentPlanCard` from `sender_id` near the tail of `(chat_id, thread_id)`.
     pub fn find_recent_active_plan_card_in_thread(

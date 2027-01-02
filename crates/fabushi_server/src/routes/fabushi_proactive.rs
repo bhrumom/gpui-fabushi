@@ -719,6 +719,27 @@ mod tests {
         serde_json::from_slice(&bytes).expect("parse json response")
     }
 
+    async fn send_req(
+        app: &Router,
+        method: &str,
+        uri: impl AsRef<str>,
+        token: Option<&str>,
+        body: Option<Body>,
+    ) -> Response {
+        let mut req = Request::builder().method(method).uri(uri.as_ref());
+        if let Some(tok) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let body = match body {
+            Some(b) => {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                b
+            }
+            None => Body::empty(),
+        };
+        app.clone().oneshot(req.body(body).unwrap()).await.unwrap()
+    }
+
     #[tokio::test]
     async fn proactive_routes_require_auth_and_roundtrip_all_10_endpoints_with_tenant_isolation() {
         let state = test_state();
@@ -727,17 +748,7 @@ mod tests {
         let app = router().with_state(Arc::clone(&state));
 
         // 0. Unauthenticated request is rejected with 401.
-        let unauth = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/proactive/status")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let unauth = send_req(&app, "GET", "/api/v1/fabushi/proactive/status", None, None).await;
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
         // 1. Create a commitment for Alice.
@@ -753,19 +764,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let created_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/proactive/commitments")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(create_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let created_resp = send_req(&app, "POST", "/api/v1/fabushi/proactive/commitments", Some(&alice_token), Some(Body::from(create_body))).await;
         assert_eq!(created_resp.status(), StatusCode::CREATED);
         let created: FabushiProactiveCommitmentResponse = read_json(created_resp).await;
         let cid = created.commitment.id.clone();
@@ -773,95 +772,38 @@ mod tests {
         assert_eq!(created.commitment.title, "Watch release build");
 
         // 2. Status & list for Alice include the commitment; Bob's workspace is completely isolated.
-        let status_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/proactive/status?bot_id=777000")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let status_resp = send_req(&app, "GET", "/api/v1/fabushi/proactive/status?bot_id=777000", Some(&alice_token), None).await;
         assert_eq!(status_resp.status(), StatusCode::OK);
         let status: FabushiProactiveStatusResponse = read_json(status_resp).await;
         assert_eq!(status.commitments.len(), 1);
         assert_eq!(status.budget.active_commitments, 1);
 
-        let bob_list_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/proactive/commitments?bot_id=777000")
-                    .header(header::AUTHORIZATION, format!("Bearer {bob_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bob_list_resp = send_req(&app, "GET", "/api/v1/fabushi/proactive/commitments?bot_id=777000", Some(&bob_token), None).await;
         assert_eq!(bob_list_resp.status(), StatusCode::OK);
         let bob_list: FabushiProactiveListResponse = read_json(bob_list_resp).await;
         assert!(bob_list.commitments.is_empty());
 
         // 3. Policy GET + PUT roundtrip.
-        let pol_get = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/api/v1/fabushi/proactive/policy?bot_id=777000")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let pol_get = send_req(&app, "GET", "/api/v1/fabushi/proactive/policy?bot_id=777000", Some(&alice_token), None).await;
         assert_eq!(pol_get.status(), StatusCode::OK);
         let mut pol: FabushiProactivePolicyResponse = read_json(pol_get).await;
         pol.policy.quiet_hours_start_hour = 22;
         pol.policy.daily_chat_nudge_cap = 2;
 
-        let pol_put = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/api/v1/fabushi/proactive/policy")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::to_vec(&pol.policy).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let pol_put = send_req(&app, "PUT", "/api/v1/fabushi/proactive/policy", Some(&alice_token), Some(Body::from(serde_json::to_vec(&pol.policy).unwrap()))).await;
         assert_eq!(pol_put.status(), StatusCode::OK);
         let pol_saved: FabushiProactivePolicyResponse = read_json(pol_put).await;
         assert_eq!(pol_saved.policy.quiet_hours_start_hour, 22);
         assert_eq!(pol_saved.policy.daily_chat_nudge_cap, 2);
 
         // 4. Snooze, Trigger, Feedback, Dreaming, and Cancel endpoints all succeed cleanly.
-        let snooze_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/v1/fabushi/proactive/commitments/{cid}/snooze"))
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
+        let snooze_resp = send_req(&app, "POST", format!("/api/v1/fabushi/proactive/commitments/{cid}/snooze"), Some(&alice_token), Some(Body::from(
                         serde_json::to_vec(&FabushiProactiveSnoozeRequest {
                             duration_secs: 1800,
                             reason: Some("Paused during standup".to_string()),
                         })
                         .unwrap(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+                    ))).await;
         assert_eq!(snooze_resp.status(), StatusCode::OK);
         let snoozed: FabushiProactiveCommitmentResponse = read_json(snooze_resp).await;
         assert_eq!(snoozed.commitment.status, "snoozed");
@@ -870,31 +812,12 @@ mod tests {
             Some("Paused during standup")
         );
 
-        let trigger_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/v1/fabushi/proactive/commitments/{cid}/trigger"))
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let trigger_resp = send_req(&app, "POST", format!("/api/v1/fabushi/proactive/commitments/{cid}/trigger"), Some(&alice_token), None).await;
         assert_eq!(trigger_resp.status(), StatusCode::OK);
         let triggered: FabushiProactiveTriggerResponse = read_json(trigger_resp).await;
         assert_eq!(triggered.commitment.id, cid);
 
-        let fb_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/proactive/feedback")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
+        let fb_resp = send_req(&app, "POST", "/api/v1/fabushi/proactive/feedback", Some(&alice_token), Some(Body::from(
                         serde_json::to_vec(&FabushiProactiveFeedbackRequest {
                             bot_id: Some("777000".to_string()),
                             commitment_id: Some(cid.clone()),
@@ -903,42 +826,17 @@ mod tests {
                             ..Default::default()
                         })
                         .unwrap(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+                    ))).await;
         assert_eq!(fb_resp.status(), StatusCode::OK);
         let fb: FabushiProactiveFeedbackResponse = read_json(fb_resp).await;
         assert!(fb.ok && fb.recorded && fb.suppression_expires_at_ms.is_some());
 
-        let dream_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/fabushi/proactive/dreaming?bot_id=777000")
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let dream_resp = send_req(&app, "POST", "/api/v1/fabushi/proactive/dreaming?bot_id=777000", Some(&alice_token), None).await;
         assert_eq!(dream_resp.status(), StatusCode::OK);
         let dreaming: FabushiProactiveDreamingResponse = read_json(dream_resp).await;
         assert!(!dreaming.summary.is_empty());
 
-        let cancel_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/v1/fabushi/proactive/commitments/{cid}/cancel"))
-                    .header(header::AUTHORIZATION, format!("Bearer {alice_token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let cancel_resp = send_req(&app, "POST", format!("/api/v1/fabushi/proactive/commitments/{cid}/cancel"), Some(&alice_token), None).await;
         assert_eq!(cancel_resp.status(), StatusCode::OK);
         let cancelled: FabushiProactiveCommitmentResponse = read_json(cancel_resp).await;
         assert_eq!(cancelled.commitment.status, "cancelled");

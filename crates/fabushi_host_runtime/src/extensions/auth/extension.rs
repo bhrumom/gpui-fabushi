@@ -1,20 +1,12 @@
 use std::sync::Arc;
-use std::thread;
 
 use crate::extensions::browser_ua::extension::{
     BrowserUaAuthApi, BrowserUaAuthRenewalEvent, StopSubscription,
 };
-use crate::extensions::extension_ids_generated::HostExtensionId;
 
-use super::auth_service::{
-    HostAuthService, HostAuthServiceOptions, SandCredentialsWaitingError,
-};
-use super::credential_renewer::{
-    RenewalOutcome, SandCredentialRenewalError,
-};
-use super::user_full_name_service::{
-    SandUserFullNameResolver, UserFullNameFetch, UserFullNameLog,
-};
+use super::auth_service::{HostAuthService, SandCredentialsWaitingError};
+use super::credential_renewer::RenewalOutcome;
+use super::user_full_name_service::SandUserFullNameResolver;
 
 
 

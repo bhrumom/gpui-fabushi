@@ -1,18 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
 
 use base64::Engine;
 use serde_json::Value;
 
-use crate::automations::automation_status_reminder::render_automation_cleared_status_reminder;
 
 use crate::extensions::inference::provider_session::ProviderMessage;
 use crate::extensions::attachments::media_understanding_service::append_file_blocks;
 
-use super::sand_agent_profile_prompt::{
-    AgentProfileIdentity, agent_profile_identities_equal, render_agent_profile_update,
-};
 use super::sand_prompt_markers::{
     SAND_HIDDEN_PROMPT_MARKER, SAND_TRUSTED_AUTOMATION_PROMPT_MARKER,
 };
@@ -20,15 +15,7 @@ use super::shell_terminal_watch::{
     MaterializedUserMessage, RecentTerminalUserMessage, WatermarkResult,
     collect_prepend_user_messages,
 };
-use super::system_prompt::{
-    ReplyContext, USER_MESSAGE_REPLY_REMINDER, append_user_reply_reminder,
-    build_attached_files_note, build_reply_context_note, build_user_message_address_note,
-};
-use super::system_prompt_assembly::{
-    ComputerPromptState, RemoteBoxPromptState, append_agent_profile_system_prompt,
-    append_computer_system_prompt, append_mcp_system_prompt_sections,
-    append_remote_box_system_prompt,
-};
+use super::system_prompt::{ReplyContext, append_user_reply_reminder, build_attached_files_note, build_reply_context_note, build_user_message_address_note};
 use super::video_container::bytes_look_like_video_container;
 
 /// Provider-facing prompt projection for the frozen prompt-collector boundary.

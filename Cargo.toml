@@ -14,8 +14,14 @@ members = [
     "crates/fabushi_media",
     "crates/fabushi_webrtc",
     "crates/fabushi_agent",
+    "crates/fabushi_server_db",
     "crates/fabushi_server",
     "crates/fabushi_client",
+    "crates/fabushi_desktop_ui",
+    "crates/fabushi_desktop_bots",
+    "crates/fabushi_desktop_community",
+    "crates/fabushi_desktop_browser",
+    "crates/fabushi_desktop_content_hub",
     "crates/fabushi_desktop",
     "crates/fabushi_cli",
     "crates/fabushi_app",
@@ -69,8 +75,14 @@ fabushi_community = { path = "crates/fabushi_community" }
 fabushi_media = { path = "crates/fabushi_media" }
 fabushi_webrtc = { path = "crates/fabushi_webrtc" }
 fabushi_agent = { path = "crates/fabushi_agent" }
+fabushi_server_db = { path = "crates/fabushi_server_db" }
 fabushi_server = { path = "crates/fabushi_server" }
 fabushi_client = { path = "crates/fabushi_client" }
+fabushi_desktop_ui = { path = "crates/fabushi_desktop_ui" }
+fabushi_desktop_bots = { path = "crates/fabushi_desktop_bots" }
+fabushi_desktop_community = { path = "crates/fabushi_desktop_community" }
+fabushi_desktop_browser = { path = "crates/fabushi_desktop_browser" }
+fabushi_desktop_content_hub = { path = "crates/fabushi_desktop_content_hub" }
 fabushi_desktop = { path = "crates/fabushi_desktop" }
 fabushi_cli = { path = "crates/fabushi_cli" }
 fabushi_test_harness = { path = "crates/fabushi_test_harness" }
@@ -95,10 +107,10 @@ mahayana-host-protocol = { path = "crates/fabushi_host_protocol" }
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 
 # --- Async, Networking & HTTP Server ---
-tokio = { version = "1", features = ["full"] }
-axum = { version = "0.8", features = ["ws", "macros", "multipart"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "parking_lot", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+axum = { version = "0.8", features = ["ws"] }
 tower = { version = "0.5", features = ["util", "timeout", "limit"] }
-tower-http = { version = "0.6", features = ["cors", "trace", "fs", "compression-gzip"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "rustls-tls-native-roots", "http2", "socks", "stream", "gzip", "system-proxy"] }
 tungstenite = "0.24"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
@@ -111,7 +123,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 base64 = "0.22"
 
 # --- Storage, Database & Full-Text Search ---
-rusqlite = { version = "0.39", features = ["bundled", "backup", "blob"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
 tantivy = "0.22"
 
 # --- Cryptography & Security ---
@@ -129,17 +141,17 @@ k256 = { version = "0.13", features = ["ecdsa", "sha256"] }
 p256 = { version = "0.13", features = ["ecdsa", "sha256"] }
 unicode-segmentation = "1"
 hex = "0.4"
-zstd = { version = "0.13", features = ["experimental"] }
+zstd = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # --- Real-Time Audio / Video & WebRTC ---
 webrtc = "0.11"
 
 # --- Graphics & Media Processing ---
-image = { version = "0.25", default-features = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 
 # --- Utilities & Observability ---
-uuid = { version = "1", features = ["v4", "v5", "v7", "sha1", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
 thiserror = "2"
 anyhow = "1"

@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bot_browser::e2ee_sync::AiOauthVaultBundle;
 use chrono::Utc;
 use fabushi_harness::gateway::{
     ClientSubscriptionSyncItem, CodexTokenManager, CompactModelsCatalog,
@@ -32,7 +31,7 @@ use fabushi_harness::gateway::{
 use fabushi_agent::fabushi_bot::FabushiBotHost;
 use fabushi_agent::hermes::providers::{
     ApiMode, ProviderRouter, ProviderRouterState, classify_provider_auth_error_code,
-    format_provider_unavailable_reason, sanitize_router_state_for_cross_device,
+    format_provider_unavailable_reason,
 };
 use fabushi_client::TelegramClient;
 use fabushi_client::net::hermes_client::{
@@ -189,13 +188,7 @@ impl ShellMagpieLocalState {
     }
 }
 
-/// Resolves the current desktop user's home directory across macOS, Linux, and Windows.
-pub fn resolve_local_home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()))
-        .map(PathBuf::from)
-}
+pub use fabushi_desktop_ui::shared_helpers::resolve_local_home_dir;
 
 /// Resolves the local isolated OpenBot-style multi-account store directory (`provider-accounts`).
 /// Each additional account added via "+ 添加账号" lives in `<root>/<provider>/<slot>/`.
@@ -2620,78 +2613,6 @@ pub fn hydrate_local_subscriptions_into_fabushi_for_user(
     }
     host.sync_all_providers();
     count
-}
-
-
-/// Hydrates a decrypted `AiOauthVaultBundle` into the desktop's in-process `FabushiBotHost`
-/// for `user_id` (or global base router when `user_id` is `None`), stripping any legacy
-/// loopback proxies or rotating/ephemeral OAuth entries pulled from older vault snapshots.
-pub fn hydrate_ai_oauth_vault_bundle_into_fabushi_for_user(
-    host: &FabushiBotHost,
-    bundle: &AiOauthVaultBundle,
-    user_id: Option<&str>,
-) -> Result<usize, String> {
-    let mut count = 0usize;
-    let core = host.core_engine();
-    let normalized_uid = user_id.map(str::trim).filter(|s| !s.is_empty());
-    if !bundle.providers_json.is_null() {
-        if let Ok(raw_router_state) =
-            serde_json::from_value::<ProviderRouterState>(bundle.providers_json.clone())
-        {
-            let router_state = sanitize_router_state_for_cross_device(&raw_router_state);
-            let usable_provider_count = router_state
-                .providers
-                .values()
-                .filter(|p| {
-                    p.enabled
-                        && p.id != "local_hermes"
-                        && p.api_mode != ApiMode::LocalHermes
-                        && (!p.credentials.is_empty() || p.no_key_required)
-                })
-                .count();
-            let usable_sub_count = router_state
-                .subscriptions
-                .iter()
-                .filter(|s| {
-                    s.active
-                        && router_state.providers.get(&s.id).is_none_or(|p| p.enabled)
-                        && (s
-                            .access_token
-                            .as_deref()
-                            .is_some_and(|t| !t.trim().is_empty())
-                            || router_state.synced_vertex_adcs.contains_key(&s.id)
-                            || router_state.providers.get(&s.id).is_some_and(|p| {
-                                p.enabled && (!p.credentials.is_empty() || p.no_key_required)
-                            }))
-                })
-                .count();
-            let has_non_placeholder = usable_provider_count > 0 || usable_sub_count > 0;
-            if has_non_placeholder {
-                if let Some(uid) = normalized_uid {
-                    core.providers_for_user(uid).sync_from_state(&router_state);
-                    core.persist_user_providers_state(uid);
-                } else {
-                    core.providers().sync_from_state(&router_state);
-                }
-                count = count.max(usable_provider_count.max(usable_sub_count).max(1));
-            }
-        }
-    }
-    if let Ok(raw_items) =
-        serde_json::from_value::<Vec<ClientSubscriptionSyncItem>>(bundle.subscriptions_json.clone())
-    {
-        let items: Vec<ClientSubscriptionSyncItem> = raw_items
-            .into_iter()
-            .filter(is_cross_device_syncable_subscription)
-            .collect();
-        if !items.is_empty() {
-            let sub_count =
-                hydrate_local_subscriptions_into_fabushi_for_user(host, &items, normalized_uid);
-            return Ok(count.max(sub_count));
-        }
-    }
-    host.sync_all_providers();
-    Ok(count)
 }
 
 

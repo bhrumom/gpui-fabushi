@@ -66,7 +66,13 @@ pub fn redact_sensitive_query_params(url_str: &str) -> String {
 
 /// Redacts PEM private key blocks
 pub fn redact_pem_blocks(text: &str) -> String {
-    let re = Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap();
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        )
+        .unwrap()
+    });
     re.replace_all(text, "[REDACTED_PRIVATE_KEY]").into_owned()
 }
 

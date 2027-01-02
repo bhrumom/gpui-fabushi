@@ -82,6 +82,26 @@ impl AuthWizardView {
             && self.client.is_same_session_epoch(expected_client_epoch)
     }
 
+    fn is_auth_request_current_async(
+        weak_wizard: &WeakEntity<Self>,
+        app: &mut AsyncApp,
+        req_gen: u64,
+        expected_client: &std::sync::Arc<fabushi_client::TelegramClient>,
+        expected_server_url: &str,
+        expected_client_epoch: u64,
+    ) -> bool {
+        weak_wizard
+            .update(app, |w, _| {
+                w.is_auth_request_current(
+                    req_gen,
+                    expected_client,
+                    expected_server_url,
+                    expected_client_epoch,
+                )
+            })
+            .unwrap_or(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_auth_result_fenced(
         &mut self,
@@ -216,16 +236,7 @@ impl AuthWizardView {
         let expected_server_url = client.config.server_url.clone();
         let expected_client_epoch = client.session_epoch();
         cx.spawn(async move |weak_wizard: WeakEntity<Self>, app: &mut AsyncApp| {
-            let still_current = weak_wizard
-                .update(app, |w, _| {
-                    w.is_auth_request_current(
-                        req_gen,
-                        &client,
-                        &expected_server_url,
-                        expected_client_epoch,
-                    )
-                })
-                .unwrap_or(false);
+            let still_current = Self::is_auth_request_current_async(&weak_wizard, app, req_gen, &client, &expected_server_url, expected_client_epoch);
             if !still_current {
                 drop(password);
                 return;
@@ -234,16 +245,7 @@ impl AuthWizardView {
                 Ok(kdf_resp) if kdf_resp.auth_version == 2 => {
                     let kdf_params = proto_kdf_to_bot(kdf_resp.kdf_params);
                     let salt_b64 = kdf_resp.auth_salt_b64.clone();
-                    let still_current = weak_wizard
-                        .update(app, |w, _| {
-                            w.is_auth_request_current(
-                                req_gen,
-                                &client,
-                                &expected_server_url,
-                                expected_client_epoch,
-                            )
-                        })
-                        .unwrap_or(false);
+                    let still_current = Self::is_auth_request_current_async(&weak_wizard, app, req_gen, &client, &expected_server_url, expected_client_epoch);
                     if !still_current {
                         drop(password);
                         return;
@@ -258,16 +260,7 @@ impl AuthWizardView {
                         .await;
                     match derive_res {
                         Ok(Ok(bundle)) => {
-                            let still_current = weak_wizard
-                                .update(app, |w, _| {
-                                    w.is_auth_request_current(
-                                        req_gen,
-                                        &client,
-                                        &expected_server_url,
-                                        expected_client_epoch,
-                                    )
-                                })
-                                .unwrap_or(false);
+                            let still_current = Self::is_auth_request_current_async(&weak_wizard, app, req_gen, &client, &expected_server_url, expected_client_epoch);
                             if !still_current {
                                 return;
                             }
@@ -307,16 +300,7 @@ impl AuthWizardView {
                     }
                 }
                 Ok(_) => {
-                    let still_current = weak_wizard
-                        .update(app, |w, _| {
-                            w.is_auth_request_current(
-                                req_gen,
-                                &client,
-                                &expected_server_url,
-                                expected_client_epoch,
-                            )
-                        })
-                        .unwrap_or(false);
+                    let still_current = Self::is_auth_request_current_async(&weak_wizard, app, req_gen, &client, &expected_server_url, expected_client_epoch);
                     if !still_current {
                         drop(password);
                         return;
@@ -328,16 +312,7 @@ impl AuthWizardView {
                     };
                     let login_res = client.http_client.login_with_2fa(&req).await;
                     if login_res.is_ok() {
-                        let still_current = weak_wizard
-                            .update(app, |w, _| {
-                                w.is_auth_request_current(
-                                    req_gen,
-                                    &client,
-                                    &expected_server_url,
-                                    expected_client_epoch,
-                                )
-                            })
-                            .unwrap_or(false);
+                        let still_current = Self::is_auth_request_current_async(&weak_wizard, app, req_gen, &client, &expected_server_url, expected_client_epoch);
                         if !still_current {
                             drop(password);
                             return;
@@ -371,16 +346,7 @@ impl AuthWizardView {
                     }
                 }
                 Err(HttpClientError::Api { status: 404 | 405, .. }) => {
-                    let still_current = weak_wizard
-                        .update(app, |w, _| {
-                            w.is_auth_request_current(
-                                req_gen,
-                                &client,
-                                &expected_server_url,
-                                expected_client_epoch,
-                            )
-                        })
-                        .unwrap_or(false);
+                    let still_current = Self::is_auth_request_current_async(&weak_wizard, app, req_gen, &client, &expected_server_url, expected_client_epoch);
                     if !still_current {
                         drop(password);
                         return;
@@ -443,16 +409,7 @@ impl AuthWizardView {
         let expected_server_url = client.config.server_url.clone();
         let expected_client_epoch = client.session_epoch();
         cx.spawn(async move |weak_wizard: WeakEntity<Self>, app: &mut AsyncApp| {
-            let still_current = weak_wizard
-                .update(app, |w, _| {
-                    w.is_auth_request_current(
-                        req_gen,
-                        &client,
-                        &expected_server_url,
-                        expected_client_epoch,
-                    )
-                })
-                .unwrap_or(false);
+            let still_current = Self::is_auth_request_current_async(&weak_wizard, app, req_gen, &client, &expected_server_url, expected_client_epoch);
             if !still_current {
                 drop(password);
                 return;
@@ -469,16 +426,7 @@ impl AuthWizardView {
                 .await;
             let (res, pending_bootstrap) = match derive_res {
                 Ok(Ok(bundle)) => {
-                    let still_current = weak_wizard
-                        .update(app, |w, _| {
-                            w.is_auth_request_current(
-                                req_gen,
-                                &client,
-                                &expected_server_url,
-                                expected_client_epoch,
-                            )
-                        })
-                        .unwrap_or(false);
+                    let still_current = Self::is_auth_request_current_async(&weak_wizard, app, req_gen, &client, &expected_server_url, expected_client_epoch);
                     if !still_current {
                         return;
                     }
@@ -1081,16 +1029,7 @@ impl AuthWizardView {
             let expected_server_url = client.config.server_url.clone();
             let expected_client_epoch = client.session_epoch();
             cx.spawn(async move |weak_wizard: WeakEntity<Self>, app: &mut AsyncApp| {
-                let still_current = weak_wizard
-                    .update(app, |w, _| {
-                        w.is_auth_request_current(
-                            req_gen,
-                            &client,
-                            &expected_server_url,
-                            expected_client_epoch,
-                        )
-                    })
-                    .unwrap_or(false);
+                let still_current = Self::is_auth_request_current_async(&weak_wizard, app, req_gen, &client, &expected_server_url, expected_client_epoch);
                 if !still_current {
                     drop(password);
                     return;
@@ -1107,16 +1046,7 @@ impl AuthWizardView {
                     .await;
                 let (res, pending_bootstrap) = match derive_res {
                     Ok(Ok(bundle)) => {
-                        let still_current = weak_wizard
-                            .update(app, |w, _| {
-                                w.is_auth_request_current(
-                                    req_gen,
-                                    &client,
-                                    &expected_server_url,
-                                    expected_client_epoch,
-                                )
-                            })
-                            .unwrap_or(false);
+                        let still_current = Self::is_auth_request_current_async(&weak_wizard, app, req_gen, &client, &expected_server_url, expected_client_epoch);
                         if !still_current {
                             return;
                         }

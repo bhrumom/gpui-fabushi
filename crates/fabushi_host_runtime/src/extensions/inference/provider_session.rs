@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::future::Future;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
@@ -25,12 +25,7 @@ use crate::extensions::session::typed_replay::TypedReplayEntry;
 use super::cursor_inference_transport::{
     CursorCheckpoint, CursorCheckpointMessage, CursorInferenceAuth, CursorInferenceTransport,
 };
-use super::codex_direct_responses::{
-    CodexDirectCheckpoint, CodexDirectError, CodexDirectOptions, CodexDirectTool,
-    CodexProviderRefusal,
-    CodexDirectTransport, CodexDirectUsage, run_codex_direct_responses_with_cancel,
-    parse_codex_provider_refusal, run_codex_direct_responses_with_lifecycle_and_tool_step_reminder,
-};
+use super::codex_direct_responses::{CodexDirectCheckpoint, CodexDirectError, CodexDirectOptions, CodexDirectTool, CodexProviderRefusal, CodexDirectTransport, CodexDirectUsage, parse_codex_provider_refusal, run_codex_direct_responses_with_lifecycle_and_tool_step_reminder};
 use super::typed_replay_serialization::{
     serialize_chat_replay, serialize_cursor_replay, serialize_responses_replay,
 };

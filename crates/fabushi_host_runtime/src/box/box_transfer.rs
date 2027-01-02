@@ -1,10 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
-use std::fmt;
-use std::sync::{
-    Condvar, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-};
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::thread;
 
 use thiserror::Error;

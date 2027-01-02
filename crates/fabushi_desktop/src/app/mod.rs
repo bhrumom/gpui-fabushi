@@ -5,7 +5,6 @@ pub mod launcher;
 pub mod main;
 pub mod main_account;
 pub mod main_app_config;
-pub mod main_app_config_values;
 pub mod main_domain;
 pub mod main_session;
 pub mod main_session_settings;
@@ -20,7 +19,6 @@ pub use launcher::run_desktop_gui;
 pub use main::Main;
 pub use main_account::MainAccount;
 pub use main_app_config::MainAppConfig;
-pub use main_app_config_values::MainAppConfigValues;
 pub use main_domain::MainDomain;
 pub use main_session::MainSession;
 pub use main_session_settings::MainSessionSettings;
@@ -50,10 +48,35 @@ pub use whats_new::{
 };
 
 
-use crate::domain::DesktopDomainBridge;
 use crate::layout::{compute_shell_column_metrics, ShellColumnMetrics};
 use crate::ui::UiShellToolkit;
 use crate::window::WindowSubsystemRuntime;
+
+/// Lightweight local session-binding bridge replacing the legacy `fabushi-messaging-core` shim.
+#[derive(Debug, Clone, Default)]
+pub struct DesktopDomainBridge {
+    pub active_actor_id: Option<String>,
+    pub active_conversation_id: Option<String>,
+}
+
+impl DesktopDomainBridge {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn bind_actor(&mut self, user_id: u64) {
+        self.active_actor_id = Some(format!("tg:{user_id}"));
+    }
+
+    pub fn reset_session(&mut self) {
+        self.active_actor_id = None;
+        self.active_conversation_id = None;
+    }
+
+    pub fn select_conversation(&mut self, chat_id: u64) {
+        self.active_conversation_id = Some(format!("chat:{chat_id}"));
+    }
+}
 
 /// Top-level Fabushi desktop application coordinator tying domain, preferences, layout, and window controllers together.
 #[derive(Debug, Clone)]

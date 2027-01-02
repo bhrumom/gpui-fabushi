@@ -130,8 +130,12 @@ pub(crate) fn db_err(err: rusqlite::Error) -> TelegramError {
 }
 
 const CLIENT_SCHEMA_SQL: &str = "
+    PRAGMA busy_timeout=5000;
     PRAGMA journal_mode=WAL;
     PRAGMA synchronous=NORMAL;
+    PRAGMA temp_store=MEMORY;
+    PRAGMA cache_size=-32768;
+    PRAGMA mmap_size=268435456;
     CREATE TABLE IF NOT EXISTS messages (
         chat_id INTEGER NOT NULL,
         msg_id INTEGER NOT NULL,
@@ -434,7 +438,7 @@ impl SqliteClientCache {
     ) -> Result<HashMap<(ChatId, MessageId), Vec<ReactionCount>>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT chat_id, msg_id, payload_json FROM message_reactions")
+            .prepare_cached("SELECT chat_id, msg_id, payload_json FROM message_reactions")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| {
@@ -564,7 +568,7 @@ impl SqliteClientCache {
     pub(crate) fn load_folders(&self) -> Result<Vec<ChatFolderDto>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT payload_json FROM folders ORDER BY folder_id ASC")
+            .prepare_cached("SELECT payload_json FROM folders ORDER BY folder_id ASC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -613,7 +617,7 @@ impl SqliteClientCache {
     pub(crate) fn load_chat_ttls(&self) -> Result<HashMap<ChatId, u32>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT chat_id, ttl_seconds FROM chat_ttls")
+            .prepare_cached("SELECT chat_id, ttl_seconds FROM chat_ttls")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
@@ -646,7 +650,7 @@ impl SqliteClientCache {
     pub(crate) fn load_messages(&self) -> Result<HashMap<ChatId, Vec<MessageItem>>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT payload_json FROM messages ORDER BY date_ms ASC, msg_id ASC")
+            .prepare_cached("SELECT payload_json FROM messages ORDER BY date_ms ASC, msg_id ASC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -664,7 +668,7 @@ impl SqliteClientCache {
     pub(crate) fn load_chats(&self) -> Result<HashMap<ChatId, ChatDetailDto>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT payload_json FROM chats")
+            .prepare_cached("SELECT payload_json FROM chats")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -682,7 +686,7 @@ impl SqliteClientCache {
     pub(crate) fn load_drafts(&self) -> Result<HashMap<ChatId, DraftDto>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT payload_json FROM drafts")
+            .prepare_cached("SELECT payload_json FROM drafts")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -702,7 +706,7 @@ impl SqliteClientCache {
     ) -> Result<(HashMap<ChatId, MessageId>, HashMap<ChatId, MessageId>)> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT chat_id, read_inbox_max, read_outbox_max FROM read_states")
+            .prepare_cached("SELECT chat_id, read_inbox_max, read_outbox_max FROM read_states")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| {
@@ -729,7 +733,7 @@ impl SqliteClientCache {
     pub(crate) fn load_media_index(&self) -> Result<HashMap<String, CachedMediaEntry>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT file_id, sha256, mime_type, size_bytes, local_path FROM media_cas")
+            .prepare_cached("SELECT file_id, sha256, mime_type, size_bytes, local_path FROM media_cas")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| {
@@ -847,7 +851,7 @@ impl SqliteClientCache {
         &self,
     ) -> Result<HashMap<String, InstalledAutomationApp>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
                 "SELECT payload_json, last_run_at_ms FROM installed_automation_apps ORDER BY installed_at_ms DESC, app_id ASC",
             ).map_err(db_err)?;
         let rows = stmt
@@ -943,7 +947,7 @@ impl SqliteClientCache {
     ) -> Result<HashMap<String, AutomationAppDetail>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT payload_json FROM automation_app_cache")
+            .prepare_cached("SELECT payload_json FROM automation_app_cache")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -1010,7 +1014,7 @@ impl SqliteClientCache {
     pub(crate) fn load_cached_dialog_summaries(&self) -> Result<Vec<ChatSummary>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT payload_json FROM cached_dialog_summaries ORDER BY sort_order ASC, chat_id ASC")
+            .prepare_cached("SELECT payload_json FROM cached_dialog_summaries ORDER BY sort_order ASC, chat_id ASC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -1073,7 +1077,7 @@ impl SqliteClientCache {
     pub(crate) fn load_cached_rich_chats(&self) -> Result<HashMap<u64, HermesRichChatDto>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT chat_id, payload_json FROM cached_rich_chats")
+            .prepare_cached("SELECT chat_id, payload_json FROM cached_rich_chats")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
@@ -1134,7 +1138,7 @@ impl SqliteClientCache {
     ) -> Result<HashMap<u64, CachedChatHistorySnapshot>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT chat_id, payload_json FROM cached_chat_histories")
+            .prepare_cached("SELECT chat_id, payload_json FROM cached_chat_histories")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
@@ -1180,7 +1184,7 @@ impl SqliteClientCache {
         &self,
     ) -> Result<HashMap<u64, Vec<PersistedLocalChatMessage>>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
                 "SELECT chat_id, local_msg_id, anchor_remote_msg_id, created_at_ms, updated_at_ms, payload_json
                  FROM local_chat_messages
                  ORDER BY chat_id ASC, created_at_ms ASC, local_msg_id ASC",
@@ -1305,7 +1309,7 @@ impl SqliteClientCache {
     ) -> Result<HashMap<u64, Vec<PersistedSideChatThread>>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT chat_id, thread_id, title, sort_order, is_active, created_at_ms, updated_at_ms
                  FROM side_chat_threads
                  ORDER BY chat_id ASC, sort_order ASC, created_at_ms ASC, thread_id ASC",
@@ -1412,7 +1416,7 @@ impl SqliteClientCache {
     ) -> Result<HashMap<(u64, String), Vec<PersistedSideChatMessage>>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT chat_id, thread_id, msg_id, sort_seq, created_at_ms, updated_at_ms, payload_json
                  FROM side_chat_messages
                  ORDER BY chat_id ASC, thread_id ASC, sort_seq ASC, created_at_ms ASC, msg_id ASC",
@@ -1534,7 +1538,7 @@ impl SqliteClientCache {
     ) -> Result<HashMap<u64, Vec<PersistedPendingBotArchive>>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT chat_id, client_nonce, bot_user_id, sender_name, text, anchor_remote_msg_id, created_at_ms
                  FROM pending_local_bot_archives
                  ORDER BY chat_id ASC, created_at_ms ASC, client_nonce ASC",
@@ -1621,7 +1625,7 @@ impl SqliteClientCache {
     pub(crate) fn load_cached_contacts(&self) -> Result<Vec<ContactDto>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT payload_json FROM cached_contacts ORDER BY sort_order ASC, user_id ASC",
             )
             .map_err(db_err)?;
@@ -1857,7 +1861,7 @@ impl SqliteClientCache {
     pub(crate) fn load_all_user_creations(&self) -> Result<HashMap<String, UserCreationDto>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT payload_json FROM user_creations_cache")
+            .prepare_cached("SELECT payload_json FROM user_creations_cache")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -1881,7 +1885,7 @@ impl SqliteClientCache {
         let kind_str = kind.map(CreationKind::as_str);
         let status_str = status.map(CreationReviewStatus::as_str);
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT payload_json
                  FROM user_creations_cache
                  WHERE deleted_at_ms IS NULL
@@ -1946,7 +1950,7 @@ impl SqliteClientCache {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                     "INSERT INTO user_creation_states_cache (creation_id, state_json, updated_at_ms)
                      VALUES (?1, ?2, ?3)
                      ON CONFLICT(creation_id) DO UPDATE SET
@@ -1969,7 +1973,7 @@ impl SqliteClientCache {
     ) -> Result<HashMap<String, UserCreationStateDto>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT state_json FROM user_creation_states_cache")
+            .prepare_cached("SELECT state_json FROM user_creation_states_cache")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -2022,7 +2026,7 @@ impl SqliteClientCache {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                     "INSERT OR REPLACE INTO public_catalog_cache (creation_id, kind, payload_json, cached_at_ms)
                      VALUES (?1, ?2, ?3, ?4)",
                 ).map_err(db_err)?;
@@ -2057,7 +2061,7 @@ impl SqliteClientCache {
     ) -> Result<HashMap<String, (PublicCatalogItemDto, i64)>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT payload_json, cached_at_ms FROM public_catalog_cache")
+            .prepare_cached("SELECT payload_json, cached_at_ms FROM public_catalog_cache")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
@@ -2079,7 +2083,7 @@ impl SqliteClientCache {
         let conn = self.conn.lock();
         let kind_str = kind.map(CreationKind::as_str);
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT payload_json
                  FROM public_catalog_cache
                  WHERE (?1 IS NULL OR kind = ?1)

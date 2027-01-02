@@ -1,10 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::agent_isolation::{
-    AgentBlobWorkerBackend, OffloadingTranscriptMirror, OffloadingTranscriptMirrorOptions,
-    ProductionAgentStoreWorkerBackend, TranscriptMirrorOffloadPool, WorkerBlobStore,
-};
+use crate::agent_isolation::{AgentBlobWorkerBackend, OffloadingTranscriptMirror, TranscriptMirrorOffloadPool, WorkerBlobStore};
 use crate::extensions::session::production_agent_store::{
     ProductionAgentStore, ProductionWorkerBlobStore,
 };
@@ -20,10 +17,7 @@ use super::transcript_journal_codec::TranscriptCheckpoint;
 use super::transcript_mirror::{
     FileTranscriptMirror, JournalOutcomeReporter, TranscriptDeriver,
 };
-use super::transcript_mirror_router::{
-    JournalEnabledReader, LegacyTranscriptMirrorPort, RoutedTranscriptMirror,
-    TranscriptJournalPort, TranscriptMirrorRoute,
-};
+use super::transcript_mirror_router::{LegacyTranscriptMirrorPort, RoutedTranscriptMirror, TranscriptJournalPort, TranscriptMirrorRoute};
 use super::transcript_occurrence_deriver::{
     ArtifactTranscriptOccurrenceDeriver, TranscriptOccurrenceBlobStore,
     TranscriptOccurrenceCodec,

@@ -2344,7 +2344,7 @@ impl AppShell {
                     cx,
                 ) {
                     // Blocked in E2EE chats.
-                } else if let Some(fence) = self.capture_client_fence() {
+                } else {
                     let content =
                         ProtoMessageContent::Sticker(fabushi_proto::message::StickerItem {
                             file_id: st_payload.file_id.clone(),
@@ -2359,38 +2359,7 @@ impl AppShell {
                             size_bytes: 0,
                         });
                     let preview = format!("{} Sticker", st_payload.emoji);
-                    let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
-                        let send_client = fence.client.clone();
-                        let tok = fence.token.clone();
-                        let ep = fence.client_epoch;
-                        let _ = fence
-                            .client
-                            .runtime()
-                            .spawn(async move {
-                                let req = RichSendMessageRequest {
-                                    chat_id: cid as i64,
-                                    text: Some(preview),
-                                    content: Some(content),
-                                    client_nonce: Some(send_client.next_client_nonce()),
-                                    skip_server_bot_reply,
-                                    ..Default::default()
-                                };
-                                let _ = send_client
-                                    .send_message_durable_with_token(&tok, ep, req)
-                                    .await;
-                            })
-                            .await;
-                        let _ = weak.update(app, |s, cx| {
-                            if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
-                                s.load_historical_messages(cid, cx);
-                            }
-                        });
-                    })
-                    .detach();
+                    self.spawn_durable_rich_message_send(cid, preview, content, cx);
                 }
             }
         }
@@ -2403,44 +2372,13 @@ impl AppShell {
                     cx,
                 ) {
                     // Blocked in E2EE chats.
-                } else if let Some(fence) = self.capture_client_fence() {
+                } else {
                     let content =
                         ProtoMessageContent::Dice(fabushi_proto::message::DiceItem {
                             emoji: d.clone(),
                             value: 0,
                         });
-                    let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
-                        let send_client = fence.client.clone();
-                        let tok = fence.token.clone();
-                        let ep = fence.client_epoch;
-                        let _ = fence
-                            .client
-                            .runtime()
-                            .spawn(async move {
-                                let req = RichSendMessageRequest {
-                                    chat_id: cid as i64,
-                                    text: Some(d),
-                                    content: Some(content),
-                                    client_nonce: Some(send_client.next_client_nonce()),
-                                    skip_server_bot_reply,
-                                    ..Default::default()
-                                };
-                                let _ = send_client
-                                    .send_message_durable_with_token(&tok, ep, req)
-                                    .await;
-                            })
-                            .await;
-                        let _ = weak.update(app, |s, cx| {
-                            if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
-                                s.load_historical_messages(cid, cx);
-                            }
-                        });
-                    })
-                    .detach();
+                    self.spawn_durable_rich_message_send(cid, d, content, cx);
                 }
             }
         }
@@ -2466,7 +2404,7 @@ impl AppShell {
                     cx,
                 ) {
                     // Blocked in E2EE chats.
-                } else if let Some(fence) = self.capture_client_fence() {
+                } else {
                     let content = ProtoMessageContent::Animation(
                         fabushi_proto::message::AnimationItem {
                             file_id: gf.file_id.clone(),
@@ -2481,38 +2419,7 @@ impl AppShell {
                         },
                     );
                     let preview = gf.title.clone().unwrap_or_else(|| "GIF".to_string());
-                    let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
-                    cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
-                        if !fence.preflight_ui(&weak, app).await {
-                            return;
-                        }
-                        let send_client = fence.client.clone();
-                        let tok = fence.token.clone();
-                        let ep = fence.client_epoch;
-                        let _ = fence
-                            .client
-                            .runtime()
-                            .spawn(async move {
-                                let req = RichSendMessageRequest {
-                                    chat_id: cid as i64,
-                                    text: Some(preview),
-                                    content: Some(content),
-                                    client_nonce: Some(send_client.next_client_nonce()),
-                                    skip_server_bot_reply,
-                                    ..Default::default()
-                                };
-                                let _ = send_client
-                                    .send_message_durable_with_token(&tok, ep, req)
-                                    .await;
-                            })
-                            .await;
-                        let _ = weak.update(app, |s, cx| {
-                            if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
-                                s.load_historical_messages(cid, cx);
-                            }
-                        });
-                    })
-                    .detach();
+                    self.spawn_durable_rich_message_send(cid, preview, content, cx);
                 }
             }
         }
@@ -2846,5 +2753,49 @@ impl AppShell {
                 | ComposerOpenBotAddAction::EmojiPicker => {}
             }
         }
+    }
+
+    pub(crate) fn spawn_durable_rich_message_send(
+        &self,
+        cid: u64,
+        preview: String,
+        content: ProtoMessageContent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fence) = self.capture_client_fence() else {
+            return;
+        };
+        let skip_server_bot_reply = self.should_skip_server_bot_reply(cid, cx);
+        cx.spawn(async move |weak: WeakEntity<Self>, app: &mut AsyncApp| {
+            if !fence.preflight_ui(&weak, app).await {
+                return;
+            }
+            let send_client = fence.client.clone();
+            let tok = fence.token.clone();
+            let ep = fence.client_epoch;
+            let _ = fence
+                .client
+                .runtime()
+                .spawn(async move {
+                    let req = RichSendMessageRequest {
+                        chat_id: cid as i64,
+                        text: Some(preview),
+                        content: Some(content),
+                        client_nonce: Some(send_client.next_client_nonce()),
+                        skip_server_bot_reply,
+                        ..Default::default()
+                    };
+                    let _ = send_client
+                        .send_message_durable_with_token(&tok, ep, req)
+                        .await;
+                })
+                .await;
+            let _ = weak.update(app, |s, cx| {
+                if fence.is_valid(s) && s.stage.read(cx).active_chat_id == Some(cid) {
+                    s.load_historical_messages(cid, cx);
+                }
+            });
+        })
+        .detach();
     }
 }

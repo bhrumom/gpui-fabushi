@@ -57,7 +57,7 @@ fn row_to_list(r: &Row<'_>) -> rusqlite::Result<CommunityListDto> {
 
 pub fn list_lists_conn(conn: &Connection, owner_actor_id: &str) -> Result<Vec<CommunityListDto>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT list_id, owner_actor_id, name, description, kind, is_private, is_pinned, members_json, communities_json, created_at_ms, updated_at_ms
              FROM community_lists WHERE owner_actor_id = ?1 OR is_private = 0
              ORDER BY is_pinned DESC, updated_at_ms DESC",
@@ -437,7 +437,7 @@ pub fn list_notifications_conn(
     let mut notifications = Vec::new();
     if let Some(kind) = kind_filter {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT n.notif_id, n.recipient_actor_id, n.actor_id, a.handle, a.display_name, a.actor_kind,
                         n.kind, n.target_post_id, n.target_comment_id, n.preview_text, n.is_read, n.created_at_ms
                  FROM community_notifications n
@@ -454,7 +454,7 @@ pub fn list_notifications_conn(
         }
     } else {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT n.notif_id, n.recipient_actor_id, n.actor_id, a.handle, a.display_name, a.actor_kind,
                         n.kind, n.target_post_id, n.target_comment_id, n.preview_text, n.is_read, n.created_at_ms
                  FROM community_notifications n
@@ -508,7 +508,7 @@ pub fn mark_notifications_read_tx(
 pub fn get_trending_conn(conn: &Connection, now_ms: i64, limit: usize) -> Result<Vec<TrendingTopicDto>> {
     let cutoff = now_ms.saturating_sub(72 * 3_600_000_i64);
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT post_id FROM community_posts
              WHERE status = 'published' AND is_removed = 0 AND visibility != 'private' AND created_at_ms >= ?1
              ORDER BY created_at_ms DESC LIMIT 500",
@@ -590,7 +590,7 @@ pub fn get_feed_conn(
     let mut graph = ActorGraph::new();
     {
         let mut stmt = conn
-            .prepare("SELECT follower_actor_id, target_actor_id FROM community_follows")
+            .prepare_cached("SELECT follower_actor_id, target_actor_id FROM community_follows")
             .map_err(|e| db_err("load follows for feed", e))?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -614,7 +614,7 @@ pub fn get_feed_conn(
     // Joined communities
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT c.slug FROM community_memberships m
                  JOIN communities c ON c.community_id = m.community_id
                  WHERE m.actor_id = ?1 AND m.role != 'banned'",
@@ -631,7 +631,7 @@ pub fn get_feed_conn(
     // Mutes & blocks
     {
         let mut stmt = conn
-            .prepare("SELECT target_kind, target_value, action FROM community_mutes_blocks WHERE owner_actor_id = ?1")
+            .prepare_cached("SELECT target_kind, target_value, action FROM community_mutes_blocks WHERE owner_actor_id = ?1")
             .map_err(|e| db_err("load mutes/blocks", e))?;
         let rows = stmt
             .query_map(params![viewer_actor_id], |r| {
@@ -653,7 +653,7 @@ pub fn get_feed_conn(
     // Affinities (14-day exponential half-life decay across author, community, and tag targets)
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT target_kind, target_key, score, last_interacted_ms
                  FROM community_actor_affinities WHERE viewer_actor_id = ?1",
             )
@@ -699,13 +699,13 @@ pub fn get_feed_conn(
     // Saved bookmarks & hidden posts & impression counts
     {
         let mut stmt = conn
-            .prepare("SELECT post_id FROM community_bookmarks WHERE actor_id = ?1")
+            .prepare_cached("SELECT post_id FROM community_bookmarks WHERE actor_id = ?1")
             .map_err(|e| db_err("load saved posts", e))?;
         for r in stmt.query_map(params![viewer_actor_id], |r| r.get::<_, String>(0)).map_err(|e| db_err("query saved", e))? {
             viewer.saved_post_ids.insert(r.map_err(|e| db_err("read saved", e))?);
         }
         let mut hstmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT post_id FROM community_user_signals
                  WHERE actor_id = ?1 AND signal_kind IN ('hide_post', 'not_interested') AND post_id IS NOT NULL",
             )
@@ -714,7 +714,7 @@ pub fn get_feed_conn(
             viewer.hidden_post_ids.insert(r.map_err(|e| db_err("read hidden", e))?);
         }
         let mut istmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT post_id, COUNT(*) FROM community_user_signals
                  WHERE actor_id = ?1 AND signal_kind = 'impression' AND post_id IS NOT NULL
                  GROUP BY post_id",
@@ -757,7 +757,7 @@ pub fn get_feed_conn(
     let mut participants: HashMap<String, (bool, bool)> = HashMap::new();
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT c.post_id, a.actor_kind
                  FROM community_comments c
                  JOIN community_actors a ON a.actor_id = c.author_actor_id
@@ -783,7 +783,7 @@ pub fn get_feed_conn(
     let mut trust_map: HashMap<String, f64> = HashMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT actor_id, trust_score FROM community_actors")
+            .prepare_cached("SELECT actor_id, trust_score FROM community_actors")
             .map_err(|e| db_err("load actor trust", e))?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
@@ -904,7 +904,7 @@ pub(crate) fn build_viewer_interest_embedding_conn(
     now_ms: i64,
 ) -> Result<[f32; EMBEDDING_DIMS]> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT ev.post_id, ev.event_ts, ev.alpha,
                     COALESCE(c.slug, '') || ' ' || COALESCE(p.title, '') || ' ' || p.body_markdown || ' ' || p.hashtags_json
              FROM (
@@ -1017,7 +1017,7 @@ pub fn export_viewer_interest_snapshot_conn(
 
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT target_kind, target_key, score, interaction_count, last_interacted_ms
                  FROM community_actor_affinities
                  WHERE viewer_actor_id = ?1",
@@ -1154,7 +1154,7 @@ pub fn export_viewer_interest_snapshot_conn(
     let mut muted_communities: Vec<String> = Vec::new();
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT target_kind, target_value
                  FROM community_mutes_blocks
                  WHERE owner_actor_id = ?1
@@ -1195,7 +1195,7 @@ pub fn export_viewer_interest_snapshot_conn(
     let mut recent_signals: Vec<RecentSignalSnapshot> = Vec::new();
     {
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT s.signal_kind, s.post_id, s.target_actor_id, c.slug,
                         p.hashtags_json, p.title, p.body_markdown, s.value, s.created_at_ms
                  FROM community_user_signals s

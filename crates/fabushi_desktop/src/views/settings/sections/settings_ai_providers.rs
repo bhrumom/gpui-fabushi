@@ -8936,10 +8936,6 @@ impl SettingsAiProvidersSections {
     }
 }
 
-#[allow(dead_code)]
-fn subs_is_empty(st: Option<&MagpieStateDto>) -> bool {
-    st.is_none_or(|s| s.subscriptions.is_empty())
-}
 
 fn opt_non_empty(raw: &str) -> Option<String> {
     let trimmed = raw.trim();

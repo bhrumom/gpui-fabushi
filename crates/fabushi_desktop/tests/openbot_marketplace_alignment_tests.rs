@@ -178,7 +178,7 @@ fn test_miniapp_game_category_integration_and_publish_quick_chips() {
     assert_eq!(modal.build_website_overrides().category.as_deref(), Some("tool"));
 
     // Guardrail: App Store / MiniApps must no longer render cross-vertical standalone Books/Music/Games jumps.
-    let app_store_src = include_str!("../src/views/content_hub/app_store_view.rs");
+    let app_store_src = include_str!("../../fabushi_desktop_content_hub/src/app_store_view.rs");
     assert!(!app_store_src.contains("跨板块精品推荐"));
     assert!(!app_store_src.contains("ContentHubSection::Books"));
     assert!(!app_store_src.contains("ContentHubSection::Music"));
@@ -309,7 +309,7 @@ fn test_connector_detail_hero_and_action_groups_avoid_taffy_block_wrap_overlap()
     // Source-level layout invariants guarding against GPUI 0.2.2 / Taffy 0.9.0
     // `block::determine_content_based_container_width` MinContent layout clobbering,
     // which previously stacked "复制链接" above "连接" and overlapped the setup card below.
-    let src = include_str!("../src/views/content_hub/marketplace_view.rs");
+    let src = include_str!("../../fabushi_desktop_content_hub/src/marketplace_view.rs");
     assert!(
         !src.contains(".child(div().flex_shrink_0().child(header_actions))"),
         "header_actions must be a direct flex item of the hero row, never wrapped in a Display::Block div"

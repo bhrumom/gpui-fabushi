@@ -87,16 +87,7 @@ pub fn browser_compact_host_label(url: &str) -> String {
     stripped_www.to_string()
 }
 
-/// 3-state floating Bot dock inside fullscreen tab view (`image_8.png`, `image_9.png`, `image_10.png`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FullViewBotDockMode {
-    /// Bottom-center floating Bot input pill (`image_8.png`); clicking expands to `ExpandedChat`.
-    ComposerBar,
-    /// Expanded floating Bot chat panel (`image_9.png`) hosting live stage + composer.
-    ExpandedChat,
-    /// Collapsed bottom-right floating bot avatar button with live activity animation & pill.
-    MinimizedIcon,
-}
+pub use fabushi_desktop_ui::dock_avatar_frame::FullViewBotDockMode;
 
 /// Live avatar & activity snapshot mirrored into the fullscreen floating Bot dock button
 /// so it matches the chat header avatar's identity, mood, step activity, and status label.
@@ -14082,31 +14073,10 @@ impl AppShell {
             let tid_close_others = ctx_tid.clone();
             let tid_close_right = ctx_tid.clone();
 
-            let mut menu = div()
-                .id("openbot-sp-chrome-tab-context-menu")
-                .w(px(208.0))
-                .p(px(4.0))
-                .rounded(px(10.0))
-                .bg(ob.bg_surface())
-                .border_1()
-                .border_color(ob.border_strong_hairline())
-                .shadow_lg()
-                .flex()
-                .flex_col()
+            let mut menu = ob_menu_popover_shell("openbot-sp-chrome-tab-context-menu", 208.0, &ob)
                 .gap(px(2.0))
                 .child(
-                    div()
-                        .id("openbot-sp-tab-ctx-new-right")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(12.5))
-                        .text_color(ob.text_primary())
+                    ob_menu_row("openbot-sp-tab-ctx-new-right", &ob, ob.text_primary())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -14117,18 +14087,7 @@ impl AppShell {
                         .child(tr_str(&lang, "在右侧新建标签页", "New tab to the right")),
                 )
                 .child(
-                    div()
-                        .id("openbot-sp-tab-ctx-reload")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(12.5))
-                        .text_color(ob.text_primary())
+                    ob_menu_row("openbot-sp-tab-ctx-reload", &ob, ob.text_primary())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -14143,18 +14102,7 @@ impl AppShell {
                         .child(tr_str(&lang, "重新加载", "Reload")),
                 )
                 .child(
-                    div()
-                        .id("openbot-sp-tab-ctx-duplicate")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(12.5))
-                        .text_color(ob.text_primary())
+                    ob_menu_row("openbot-sp-tab-ctx-duplicate", &ob, ob.text_primary())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -14172,18 +14120,7 @@ impl AppShell {
                         .bg(ob.border_hairline()),
                 )
                 .child(
-                    div()
-                        .id("openbot-sp-tab-ctx-close")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(12.5))
-                        .text_color(ob.text_primary())
+                    ob_menu_row("openbot-sp-tab-ctx-close", &ob, ob.text_primary())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -14198,18 +14135,7 @@ impl AppShell {
 
             if has_others {
                 menu = menu.child(
-                    div()
-                        .id("openbot-sp-tab-ctx-close-others")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(12.5))
-                        .text_color(ob.text_secondary())
+                    ob_menu_row("openbot-sp-tab-ctx-close-others", &ob, ob.text_secondary())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -14223,18 +14149,7 @@ impl AppShell {
 
             if has_right {
                 menu = menu.child(
-                    div()
-                        .id("openbot-sp-tab-ctx-close-right")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(12.5))
-                        .text_color(ob.text_secondary())
+                    ob_menu_row("openbot-sp-tab-ctx-close-right", &ob, ob.text_secondary())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -14260,17 +14175,7 @@ impl AppShell {
         });
 
         let add_menu_popover = add_open.then(|| {
-            let mut menu = div()
-                .id("openbot-sp-add-menu")
-                .w(px(196.0))
-                .p(px(4.0))
-                .rounded(px(10.0))
-                .bg(ob.bg_surface())
-                .border_1()
-                .border_color(ob.border_strong_hairline())
-                .shadow_lg()
-                .flex()
-                .flex_col()
+            let mut menu = ob_menu_popover_shell("openbot-sp-add-menu", 196.0, &ob)
                 .gap(px(2.0));
             if browser_pane_open {
                 menu = menu
@@ -14357,33 +14262,12 @@ impl AppShell {
         });
 
         let more_menu_popover = more_open.then(|| {
-            let mut menu = div()
-                .id("openbot-sp-more-menu")
-                .w(px(232.0))
-                .p(px(4.0))
-                .rounded(px(10.0))
-                .bg(ob.bg_surface())
-                .border_1()
-                .border_color(ob.border_strong_hairline())
-                .shadow_lg()
-                .flex()
-                .flex_col()
+            let mut menu = ob_menu_popover_shell("openbot-sp-more-menu", 232.0, &ob)
                 .gap(px(2.0));
             if browser_pane_open {
                 menu = menu
                     .child(
-                        div()
-                            .id("openbot-sp-more-open-browser-full")
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(ob.hover()))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(12.5))
-                            .text_color(ob.text_primary())
+                        ob_menu_row("openbot-sp-more-open-browser-full", &ob, ob.text_primary())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -14404,18 +14288,7 @@ impl AppShell {
                             }),
                     )
                     .child(
-                        div()
-                            .id("openbot-sp-more-toggle-page-tabs")
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(ob.hover()))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(12.5))
-                            .text_color(ob.text_primary())
+                        ob_menu_row("openbot-sp-more-toggle-page-tabs", &ob, ob.text_primary())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -14488,18 +14361,7 @@ impl AppShell {
                     };
                     let pane_title = pane_opt.localized_tab_label(target, is_zh);
                     menu = menu.child(
-                        div()
-                            .id(row_id)
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(ob.hover()))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(12.5))
-                            .text_color(ob.text_primary())
+                        ob_menu_row(row_id, &ob, ob.text_primary())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
@@ -14518,18 +14380,7 @@ impl AppShell {
             } else {
                 if active_top.is_some() {
                     menu = menu.child(
-                        div()
-                            .id("openbot-sp-more-swap-split")
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(ob.hover()))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(12.5))
-                            .text_color(ob.text_primary())
+                        ob_menu_row("openbot-sp-more-swap-split", &ob, ob.text_primary())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -14553,18 +14404,7 @@ impl AppShell {
                     );
                 }
                 menu = menu.child(
-                    div()
-                        .id("openbot-sp-more-close-split")
-                        .cursor_pointer()
-                        .h(px(30.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(ob.hover()))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_size(px(12.5))
-                        .text_color(ob.text_primary())
+                    ob_menu_row("openbot-sp-more-close-split", &ob, ob.text_primary())
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -14592,18 +14432,7 @@ impl AppShell {
                             .bg(ob.border_hairline()),
                     )
                     .child(
-                        div()
-                            .id("openbot-sp-more-launcher")
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(ob.hover()))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(12.5))
-                            .text_color(ob.text_primary())
+                        ob_menu_row("openbot-sp-more-launcher", &ob, ob.text_primary())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -14625,18 +14454,7 @@ impl AppShell {
 
                 if real_open_tabs_count > 1 && !is_on_new_tab {
                     menu = menu.child(
-                        div()
-                            .id("openbot-sp-more-close-other-tabs")
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(ob.hover()))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(12.5))
-                            .text_color(ob.text_secondary())
+                        ob_menu_row("openbot-sp-more-close-other-tabs", &ob, ob.text_secondary())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -14655,18 +14473,7 @@ impl AppShell {
 
                 if real_open_tabs_count > 0 {
                     menu = menu.child(
-                        div()
-                            .id("openbot-sp-more-close-all-tabs")
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(ob.hover()))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(12.5))
-                            .text_color(rgb(0xEF4444))
+                        ob_menu_row("openbot-sp-more-close-all-tabs", &ob, rgb(0xEF4444))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -16247,29 +16054,7 @@ impl AppShell {
                             .child(tab.title.clone()),
                     ),
             )
-            .child(
-                div()
-                    .id("custom-tab-send-to-chat")
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(7.0))
-                    .bg(ob.bg_control())
-                    .border_1()
-                    .border_color(ob.border_hairline())
-                    .hover(|s| s.bg(ob.bg_control_hover()))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ob.text_primary())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.send_active_custom_tab_to_chat(cx);
-                        }),
-                    )
-                    .child(tr_str(lang, "发送到对话", "Send to Chat")),
-            );
+            .child(self.render_custom_tab_send_to_chat_button(&ob, lang, cx));
 
         match tab.kind {
             WorkspaceCustomTabKind::Page => unreachable!("handled above"),
@@ -16354,18 +16139,7 @@ impl AppShell {
                             .gap(px(6.0))
                             .flex_shrink_0()
                             .child(
-                                div()
-                                    .id("custom-terminal-clear-btn")
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(7.0))
-                                    .bg(ob.bg_control())
-                                    .border_1()
-                                    .border_color(ob.border_hairline())
-                                    .hover(|s| s.bg(ob.bg_control_hover()))
-                                    .text_size(px(11.5))
-                                    .text_color(ob.text_secondary())
+                                ob_toolbar_chip_btn("custom-terminal-clear-btn", &ob)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -16392,18 +16166,7 @@ impl AppShell {
                                     .child(tr_str(lang, "清屏", "Clear")),
                             )
                             .child(
-                                div()
-                                    .id("custom-terminal-restart-btn")
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(7.0))
-                                    .bg(ob.bg_control())
-                                    .border_1()
-                                    .border_color(ob.border_hairline())
-                                    .hover(|s| s.bg(ob.bg_control_hover()))
-                                    .text_size(px(11.5))
-                                    .text_color(ob.text_secondary())
+                                ob_toolbar_chip_btn("custom-terminal-restart-btn", &ob)
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -16413,29 +16176,7 @@ impl AppShell {
                                     )
                                     .child(tr_str(lang, "重启", "Restart")),
                             )
-                            .child(
-                                div()
-                                    .id("custom-tab-send-to-chat")
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(7.0))
-                                    .bg(ob.bg_control())
-                                    .border_1()
-                                    .border_color(ob.border_hairline())
-                                    .hover(|s| s.bg(ob.bg_control_hover()))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ob.text_primary())
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.send_active_custom_tab_to_chat(cx);
-                                        }),
-                                    )
-                                    .child(tr_str(lang, "发送到对话", "Send to Chat")),
-                            ),
+                            .child(self.render_custom_tab_send_to_chat_button(&ob, lang, cx)),
                     );
 
                 let term_bg = match pal.mode {
@@ -18396,31 +18137,10 @@ impl AppShell {
                     let url_copy = effective_url.clone();
                     let has_url = !effective_url.trim().is_empty()
                         && !effective_url.eq_ignore_ascii_case("about:blank");
-                    let mut menu = div()
-                        .id("openbot-sp-br-page-menu")
-                        .w(px(216.0))
-                        .p(px(4.0))
-                        .rounded(px(10.0))
-                        .bg(ob.bg_surface())
-                        .border_1()
-                        .border_color(ob.border_strong_hairline())
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
+                    let mut menu = ob_menu_popover_shell("openbot-sp-br-page-menu", 216.0, &ob)
                         .gap(px(2.0))
                         .child(
-                            div()
-                                .id("openbot-sp-br-menu-new-tab")
-                                .cursor_pointer()
-                                .h(px(30.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(ob.hover()))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .text_size(px(12.5))
-                                .text_color(ob.text_primary())
+                            ob_menu_row("openbot-sp-br-menu-new-tab", &ob, ob.text_primary())
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -18440,18 +18160,7 @@ impl AppShell {
                                 }),
                         )
                         .child(
-                            div()
-                                .id("openbot-sp-br-menu-hard-reload")
-                                .cursor_pointer()
-                                .h(px(30.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(ob.hover()))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .text_size(px(12.5))
-                                .text_color(ob.text_primary())
+                            ob_menu_row("openbot-sp-br-menu-hard-reload", &ob, ob.text_primary())
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -18478,18 +18187,7 @@ impl AppShell {
                     if has_url {
                         menu = menu
                             .child(
-                                div()
-                                    .id("openbot-sp-br-menu-open-external")
-                                    .cursor_pointer()
-                                    .h(px(30.0))
-                                    .px(px(8.0))
-                                    .rounded(px(6.0))
-                                    .hover(|s| s.bg(ob.hover()))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .text_size(px(12.5))
-                                    .text_color(ob.text_primary())
+                                ob_menu_row("openbot-sp-br-menu-open-external", &ob, ob.text_primary())
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -18512,18 +18210,7 @@ impl AppShell {
                                     }),
                             )
                             .child(
-                                div()
-                                    .id("openbot-sp-br-menu-copy-url")
-                                    .cursor_pointer()
-                                    .h(px(30.0))
-                                    .px(px(8.0))
-                                    .rounded(px(6.0))
-                                    .hover(|s| s.bg(ob.hover()))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .text_size(px(12.5))
-                                    .text_color(ob.text_primary())
+                                ob_menu_row("openbot-sp-br-menu-copy-url", &ob, ob.text_primary())
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
@@ -18552,18 +18239,7 @@ impl AppShell {
                     }
 
                     menu = menu.child(
-                        div()
-                            .id("openbot-sp-br-menu-open-dl-dir")
-                            .cursor_pointer()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(ob.hover()))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(12.5))
-                            .text_color(ob.text_primary())
+                        ob_menu_row("openbot-sp-br-menu-open-dl-dir", &ob, ob.text_primary())
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -18719,18 +18395,7 @@ impl AppShell {
                     menu = menu
                         .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(ob.border_hairline()))
                         .child(
-                            div()
-                                .id("openbot-sp-br-menu-toggle-tabs")
-                                .cursor_pointer()
-                                .h(px(30.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(ob.hover()))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .text_size(px(12.5))
-                                .text_color(ob.text_primary())
+                            ob_menu_row("openbot-sp-br-menu-toggle-tabs", &ob, ob.text_primary())
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -18762,18 +18427,7 @@ impl AppShell {
 
                     if !maximized && !has_split {
                         menu = menu.child(
-                            div()
-                                .id("openbot-sp-br-menu-split-down")
-                                .cursor_pointer()
-                                .h(px(30.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(ob.hover()))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .text_size(px(12.5))
-                                .text_color(ob.text_primary())
+                            ob_menu_row("openbot-sp-br-menu-split-down", &ob, ob.text_primary())
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -18801,18 +18455,7 @@ impl AppShell {
                     if let Some(url) = miniapp_url {
                         let u_launch = url.clone();
                         menu = menu.child(
-                            div()
-                                .id("openbot-sp-br-launch-miniapp")
-                                .cursor_pointer()
-                                .h(px(30.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(ob.hover()))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .text_size(px(12.5))
-                                .text_color(ob.text_primary())
+                            ob_menu_row("openbot-sp-br-launch-miniapp", &ob, ob.text_primary())
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
@@ -18836,18 +18479,7 @@ impl AppShell {
                     menu = menu
                         .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(ob.border_hairline()))
                         .child(
-                            div()
-                                .id("openbot-sp-br-menu-settings")
-                                .cursor_pointer()
-                                .h(px(30.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(ob.hover()))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .text_size(px(12.5))
-                                .text_color(ob.text_primary())
+                            ob_menu_row("openbot-sp-br-menu-settings", &ob, ob.text_primary())
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
@@ -19249,20 +18881,7 @@ impl AppShell {
                             let dismiss_tab_key = tab_key.clone();
                             actions = actions
                                 .child(
-                                    div()
-                                        .id("openbot-sp-wk-passkey-import")
-                                        .h(px(24.0))
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(ob.bg_control())
-                                        .border_1()
-                                        .border_color(ob.border_hairline())
-                                        .hover(|s| s.bg(ob.bg_control_hover()))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.0))
-                                        .text_color(ob.text_primary())
+                                    ob_compact_control_btn("openbot-sp-wk-passkey-import", 24.0, 6.0, &ob)
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |_, _, _, cx| {
@@ -19405,20 +19024,7 @@ impl AppShell {
                                             .child(if is_zh { "打开" } else { "Open" }),
                                     )
                                     .child(
-                                        div()
-                                            .id("openbot-sp-wk-dl-reveal")
-                                            .h(px(22.0))
-                                            .px(px(8.0))
-                                            .rounded(px(5.0))
-                                            .bg(ob.bg_control())
-                                            .border_1()
-                                            .border_color(ob.border_hairline())
-                                            .hover(|s| s.bg(ob.bg_control_hover()))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.0))
-                                            .text_color(ob.text_primary())
+                                        ob_compact_control_btn("openbot-sp-wk-dl-reveal", 22.0, 5.0, &ob)
                                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                                 crate::views::app_shell::shell_stage_actions::open_path_with_os(
                                                     std::path::Path::new(&reveal_path),
@@ -19433,20 +19039,7 @@ impl AppShell {
                                     let retry_name = dl.name.clone();
                                     let bw_retry = bw.clone();
                                     dl_actions = dl_actions.child(
-                                        div()
-                                            .id("openbot-sp-wk-dl-retry")
-                                            .h(px(22.0))
-                                            .px(px(8.0))
-                                            .rounded(px(5.0))
-                                            .bg(ob.bg_control())
-                                            .border_1()
-                                            .border_color(ob.border_hairline())
-                                            .hover(|s| s.bg(ob.bg_control_hover()))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.0))
-                                            .text_color(ob.text_primary())
+                                        ob_compact_control_btn("openbot-sp-wk-dl-retry", 22.0, 5.0, &ob)
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |_, _, _, cx| {
@@ -20330,12 +19923,16 @@ impl AppShell {
                     .into_any_element()
             }
             SidePanelPaneKind::Plugins => {
-                let mut plugins = self.miniapps.fapp_installed_records.clone();
-                plugins.sort_by_key(|r| {
-                    (
-                        r.status != fabushi_harness::apps::InstalledAppStatus::Active,
-                        r.name.to_ascii_lowercase(),
-                    )
+                let mut plugins: Vec<_> = self.miniapps.fapp_installed_records.iter().collect();
+                plugins.sort_by(|a, b| {
+                    let a_inactive = a.status != fabushi_harness::apps::InstalledAppStatus::Active;
+                    let b_inactive = b.status != fabushi_harness::apps::InstalledAppStatus::Active;
+                    a_inactive.cmp(&b_inactive).then_with(|| {
+                        a.name
+                            .bytes()
+                            .map(|c| c.to_ascii_lowercase())
+                            .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+                    })
                 });
 
                 let mut list = div()
@@ -20415,7 +20012,7 @@ impl AppShell {
                             ),
                     );
                 } else {
-                    for (idx, rec) in plugins.iter().enumerate() {
+                    for (idx, &rec) in plugins.iter().enumerate() {
                         let is_active =
                             rec.status == fabushi_harness::apps::InstalledAppStatus::Active;
                         let aid_open = rec.app_id.clone();
@@ -22822,6 +22419,112 @@ impl AppShell {
             )
             .into_any_element()
     }
+
+    pub(crate) fn render_custom_tab_send_to_chat_button(
+        &self,
+        ob: &crate::theme::OpenBotPalette,
+        lang: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let hover_bg = ob.bg_control_hover();
+        div()
+            .id("custom-tab-send-to-chat")
+            .cursor_pointer()
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(7.0))
+            .bg(ob.bg_control())
+            .border_1()
+            .border_color(ob.border_hairline())
+            .hover(move |s| s.bg(hover_bg))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(ob.text_primary())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.send_active_custom_tab_to_chat(cx);
+                }),
+            )
+            .child(tr_str(lang, "发送到对话", "Send to Chat"))
+    }
+}
+
+fn ob_menu_popover_shell(
+    id: impl Into<ElementId>,
+    width_px: f32,
+    ob: &crate::theme::OpenBotPalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(width_px))
+        .p(px(4.0))
+        .rounded(px(10.0))
+        .bg(ob.bg_surface())
+        .border_1()
+        .border_color(ob.border_strong_hairline())
+        .shadow_lg()
+        .flex()
+        .flex_col()
+}
+
+fn ob_compact_control_btn(
+    id: impl Into<ElementId>,
+    height_px: f32,
+    radius_px: f32,
+    ob: &crate::theme::OpenBotPalette,
+) -> Stateful<Div> {
+    let hover_bg = ob.bg_control_hover();
+    div()
+        .id(id)
+        .h(px(height_px))
+        .px(px(8.0))
+        .rounded(px(radius_px))
+        .bg(ob.bg_control())
+        .border_1()
+        .border_color(ob.border_hairline())
+        .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .text_size(px(11.0))
+        .text_color(ob.text_primary())
+}
+
+fn ob_toolbar_chip_btn(
+    id: impl Into<ElementId>,
+    ob: &crate::theme::OpenBotPalette,
+) -> Stateful<Div> {
+    let hover_bg = ob.bg_control_hover();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .bg(ob.bg_control())
+        .border_1()
+        .border_color(ob.border_hairline())
+        .hover(move |s| s.bg(hover_bg))
+        .text_size(px(11.5))
+        .text_color(ob.text_secondary())
+}
+
+fn ob_menu_row(id: impl Into<ElementId>, ob: &crate::theme::OpenBotPalette, color: Rgba) -> Stateful<Div> {
+    let hover_bg = ob.hover();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .h(px(30.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .hover(move |s| s.bg(hover_bg))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .text_size(px(12.5))
+        .text_color(color)
 }
 
 #[cfg(test)]

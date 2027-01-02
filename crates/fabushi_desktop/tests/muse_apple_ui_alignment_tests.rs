@@ -1717,7 +1717,7 @@ fn top_chrome_avatar_and_decluttered_chrome_invariants() {
         "Side panel header must render Chrome-aligned single-row tabs with context menu"
     );
 
-    let full_view_src = include_str!("../src/views/browser/openbot_full_view.rs");
+    let full_view_src = include_str!("../../fabushi_desktop_browser/src/openbot_full_view.rs");
     assert!(
         full_view_src.contains("compute_chrome_tab_strip_layout(")
             && full_view_src.contains("\"browser-chrome-tab\"")
@@ -1844,7 +1844,7 @@ fn group_header_overlapping_avatar_row_centering_and_alignment_invariants() {
         "floating group header must not use negative margin-left inside auto-width flex rows"
     );
 
-    let cluster_src = include_str!("../src/components/bloub_avatar/clusters_and_editor.rs");
+    let cluster_src = include_str!("../../fabushi_desktop_ui/src/components/bloub_avatar/clusters_and_editor.rs");
     let row_start = cluster_src
         .find("ChannelAvatarLayout::Row => {")
         .and_then(|first| {

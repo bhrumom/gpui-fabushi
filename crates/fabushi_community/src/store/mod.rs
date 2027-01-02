@@ -66,7 +66,8 @@ pub fn apply_pragmas_conn(conn: &Connection) -> Result<()> {
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
         PRAGMA temp_store = MEMORY;
-        PRAGMA cache_size = -32000;
+        PRAGMA cache_size = -32768;
+        PRAGMA mmap_size = 268435456;
         ",
     )
     .map_err(|e| db_err("apply community pragmas", e))

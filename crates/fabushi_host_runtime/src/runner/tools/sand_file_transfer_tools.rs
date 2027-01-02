@@ -8,10 +8,7 @@ use crate::extensions::inference::provider_session::{
 };
 use crate::runner::routed_provider_runtime::RoutedToolBridge;
 
-use crate::r#box::box_transfer::{
-    BoxTransferError, SAND_BOX_UPLOADS_DIR, TransferBox, TransferEndpoint,
-    resolve_box_workspace_path, transfer_file_between_boxes,
-};
+use crate::r#box::box_transfer::BoxTransferError;
 use crate::ports::r#box::SAND_BOX_NOT_READY_MESSAGE;
 
 #[derive(Debug, Clone)]

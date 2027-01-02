@@ -2390,3 +2390,23 @@ Every row below is verified directly against `scripts/run_tdesktop_fusion_e2e.py
 
 - Root profiles: local incremental on `dev` / `release-fast`; CI and shipping `release` remain non-incremental.
 - Cleanup preserves capped local incremental caches and still removes `*.dSYM`, `*.rcgu.o`, stale test binaries, and non-local incremental directories.
+
+
+---
+
+## Fabushi v3.0.0-beta.8 Release Readiness Stamp (`2027-01-02`, Append-Only)
+
+- **Version Bump**: `[workspace.package].version` `3.0.0-beta.7 -> 3.0.0-beta.8` in `Cargo.toml` and synced across `18` workspace entries in `Cargo.lock` (`1,010 -> 997` packages, `-13`).
+- **Protected Paths**: `apps/browser-engine/`, `crates/browser-policy/Cargo.toml` (`0` `{ workspace = true }`), and `crates/bot-browser/src/engine/installer.rs` untouched (browser engine unchanged).
+- **Verified Codebase & Build Delta**: `-100,537` Rust LOC (`2,368,094 -> 2,267,557`, `-4.25%`; `-274` `src/` files), `fabushi_host_runtime` `-50.81%`, `fabushi_desktop` `-11,633`, `fabushi_server` `-1,325`; warm 1-line incremental checks `19.28s` (`fabushi_app`) / `8.36s` (`fabushi_server`).
+- **Runtime Perf**: `O(N^2) -> O(N)` batched SSE streaming across 5 LLM providers (`fabushi_agent`), `247+` cached SQLite statements + PRAGMAs + `EnrichCache` + pooled HTTP (`fabushi_server`/`client`/`community`), zero-clone hot paths & consolidated helpers (`fabushi_desktop`).
+- **Test & Guardrail Status**: `2,008 / 2,008` tests PASS (`0` failed, `1` ignored; debug stack/env caveats logged in `TEST_INFRA.md`), `check_opencode_guardrails.py` `6/6 PASS`, `check_fabushi_harness_guardrails.py` `7/7 PASS`, `verify_ledger_closure.py --ci-without-upstream --skip-cargo` Gates `1–6.6 PASS` (only expected Linux Gate 6.7 missing `dist/Fabushi.app`).
+
+---
+
+## Fabushi v3.0.0-beta.8 Wave 4+5 Readiness Stamp (`2027-01-02`, Append-Only)
+
+- **Governance & Crate-Split Status**: **`READY`** (`refactor/v3.0.0-beta.8-perf-slim`, `40` workspace crates, `24` packages locked to `3.0.0-beta.8`, `0` `3.0.0-beta.7` refs). Legacy tdesktop ledger/Mandate #10/R5 locks formally retired; `fabushi_server_db`, `fabushi_desktop_ui`, `fabushi_desktop_bots`, `fabushi_desktop_community`, `fabushi_desktop_browser`, and `fabushi_desktop_content_hub` split out and wired into root `Cargo.toml` + `.github/workflows/ci.yml`.
+- **Verified Delta (vs `bb7fa7c1`)**: **`-309,775` Rust LOC (`-13.08%`)**, **`-2,102` `src/` files (`4,402 -> 2,300`, `-47.8%`)**, monoliths shrunk (`fabushi_desktop` `-43.2%`, `fabushi_server` `-32.6%`, `fabushi_host_runtime` `-52.0%`), **`Cargo.lock` `1,010 -> 966` (`-44`)** via `vendor/gpui-0.2.2` `image` feature trimming (`rav1e`/`av-scenechange`/`exr`/`tiff`/`imgref`/`v_frame`/`built`/`qoi` all `0`).
+- **Verified Compile Speed**: Alternating `app -> server -> app` thrash eliminated (**`~275s -> 7.51s / 0.58s`**, `0` crates rebuilt on 2nd app check); warm 1-line incremental checks `11.32s` (`fabushi_desktop`, `-41.3%`) / `5.88s` (`fabushi_server`, `-29.7%`); non-inc per-crate check `fabushi_desktop` **`67.70s` (`-55.4%`)**, `fabushi_server` **`74.53s` (`-42.8%`)**, `fabushi_harness` **`39.88s` (`-46.8%`)**, `fabushi_agent` **`47.86s` (`-25.2%`)**.
+- **Tests & Guardrails**: **`1,875 / 1,875` tests PASS** (`0` failed, `1` ignored; `cargo check --workspace --bins --keep-going` exit 0), `check_opencode_guardrails.py` **5/5 PASS** (self-test **6/6 PASS**), `check_fabushi_harness_guardrails.py` **7/7 PASS** (self-test **8/8 PASS**), `apps/browser-engine` standalone `cargo metadata` OK, `crates/browser-policy/Cargo.toml` zero `{ workspace = true }`.

@@ -33,21 +33,17 @@ pub mod sand_activity;
 pub mod sha256;
 pub mod storage;
 pub mod host_diagnostics;
-pub mod host_invariant;
 pub mod r#box;
 pub mod automations;
 pub mod workflows;
 pub mod watched_directory;
-pub mod groups;
 pub mod attachment_paths;
 pub mod media_mime;
-pub mod media_understanding_defaults;
 pub mod ports;
 pub mod durable_file_policy;
 pub mod sand_user_identity;
 pub mod agents;
 pub mod transcript_mutation_events;
-pub mod selected_image_inputs;
 pub mod host_request_context;
 pub mod agent_isolation;
 pub mod host_secret_store;
@@ -55,8 +51,6 @@ pub mod transcript_mirror;
 
 pub mod cloud_agents;
 
-pub mod connectors;
-pub mod send_trace_host;
 
 pub mod sand_multitask;
 
@@ -65,4 +59,3 @@ pub use device_pairing_owner::DevicePairingOwner;
 
 pub mod host_gateway_api;
 pub mod error_diagnostics;
-pub mod process_spawn_diagnostics;

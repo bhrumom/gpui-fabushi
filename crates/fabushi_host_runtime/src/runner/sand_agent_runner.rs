@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -13,14 +12,11 @@ use super::background_work::{
     BackgroundShellWatchOptions, CloudAgentWatchOptions,
     RunnerBackgroundShellWatches, RunnerCloudAgentWatches,
 };
-use super::computer_use::{ComputerUseCoordination, ComputerUseUsageSnapshot};
+use super::computer_use::ComputerUseCoordination;
 use super::production_turn_agent_owner::ProductionTurnAgentOwner;
 use super::production_turn_input_projection::ProductionTurnInputProjection;
 use super::routed_provider_runtime::RoutedProviderCancellation;
-use super::subagent_runtime::{
-    ControlResult, PendingWake, RunOutcome, RunningSubagentInfo, SettleResult,
-    SubagentLineage, SubagentRecord, SubagentRuntime, SubagentSessionSnapshot,
-};
+use super::subagent_runtime::{ControlResult, PendingWake, RunningSubagentInfo, SubagentLineage, SubagentRecord, SubagentRuntime, SubagentSessionSnapshot};
 use super::turn_observation::TurnObservationHandle;
 use super::{TerminalOutcome, TurnRunFinished, TurnRunOptions};
 

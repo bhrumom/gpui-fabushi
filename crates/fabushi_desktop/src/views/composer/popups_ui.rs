@@ -638,15 +638,6 @@ pub fn render_autocomplete_popup<V: 'static>(
     Some(box_el.into_any_element())
 }
 
-pub fn render_attachments_drawer<V: 'static>(
-    palette: &TdesktopThemePalette,
-    lang_id: &str,
-    cx: &mut Context<V>,
-    on_action: impl Fn(&mut V, ComposerPopupAction, &mut Context<V>) + Clone + 'static,
-) -> AnyElement {
-    render_attachments_drawer_with_apps(&[], 0, palette, lang_id, cx, on_action)
-}
-
 pub fn render_attachments_drawer_with_apps<V: 'static>(
     attach_apps: &[ComposerAttachMiniApp],
     current_peer_type_mask: u8,

@@ -33,6 +33,15 @@ use fabushi_ui_specs::contracts::avatar::{
     avatar_seed_for_face,
 };
 
+#[inline]
+fn inspector_card_shell(pal: TdesktopThemePalette) -> Div {
+    div()
+        .rounded(px(12.0))
+        .bg(pal.card_surface_rgba())
+        .border_1()
+        .border_color(pal.separator_rgba())
+}
+
 fn cua_ax_pill_label(os: &str) -> &'static str {
     match os.to_ascii_lowercase().as_str() {
         "macos" | "darwin" => "AX",
@@ -924,296 +933,6 @@ pub fn render_bot_profile_main(
         .child(info_sec)
         .when_some(cmds_sec, |col, sec| col.child(sec))
         .child(actions_sec)
-        .into_any_element()
-}
-
-/// Renders the synchronized Built-in Browser status & live preview card.
-/// No longer mounted inside Bot Profile (`bot资料页`) per user UX specification.
-#[allow(dead_code)]
-pub fn render_bot_profile_synced_browser_card(
-    inspector: &ContextInspector,
-    pal: TdesktopThemePalette,
-    lang: &str,
-    id_suffix: &str,
-    cx: &mut Context<ContextInspector>,
-) -> AnyElement {
-    let ob = pal.openbot_palette();
-    let is_zh = lang.starts_with("zh");
-    let br = &inspector.synced_browser;
-    let tab_count = br.tabs.len();
-    let active_sid = br.active_session_id.clone();
-    let display_title = if !br.active_title.trim().is_empty() {
-        br.active_title.trim().to_string()
-    } else if !br.active_url.trim().is_empty() {
-        br.active_url.trim().to_string()
-    } else if is_zh {
-        "未打开网页 · 与内置浏览器实时同步".to_string()
-    } else {
-        "No page open · Synced with built-in browser".to_string()
-    };
-    let display_url = if !br.active_url.trim().is_empty() {
-        br.active_url.trim().to_string()
-    } else if is_zh {
-        "点击下方「打开预览」可同步查看与操控".to_string()
-    } else {
-        "Click Open Preview to view & control live".to_string()
-    };
-    let badge_text = if br.needs_takeover {
-        if is_zh {
-            "须采取行动".to_string()
-        } else {
-            "Action needed".to_string()
-        }
-    } else if !br.status_label.trim().is_empty() {
-        br.status_label.trim().to_string()
-    } else if tab_count > 0 {
-        if is_zh {
-            format!("已同步 · {tab_count} 页")
-        } else {
-            format!("Synced · {tab_count} tab(s)")
-        }
-    } else if is_zh {
-        "已同步".to_string()
-    } else {
-        "Synced".to_string()
-    };
-    let badge_fg = if br.needs_takeover {
-        ob.warning()
-    } else {
-        ob.success()
-    };
-    let sid_for_thumb = active_sid.clone();
-    let sid_for_preview = active_sid.clone();
-    let sid_for_full = active_sid;
-    let preview_img = br.preview_image.clone();
-
-    div()
-        .id(SharedString::from(format!(
-            "bot-profile-synced-browser-{id_suffix}"
-        )))
-        .w_full()
-        .p(px(12.0))
-        .rounded(px(12.0))
-        .bg(ob.bg_surface())
-        .border_1()
-        .border_color(if br.needs_takeover {
-            ob.warning()
-        } else {
-            ob.border_hairline()
-        })
-        .flex()
-        .flex_col()
-        .gap(px(9.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .rounded_full()
-                                .bg(rgb(0xEA580C))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(tg_icon(IconName::CommunityGlobe, 13.5, 0xFFFFFF)),
-                        )
-                        .child(
-                            div()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(ob.text_primary())
-                                        .truncate()
-                                        .child(tr_str(lang, "浏览器", "Browser")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(ob.text_muted())
-                                        .truncate()
-                                        .child(tr_str(
-                                            lang,
-                                            "与内置浏览器实时同步",
-                                            "Synced with built-in browser",
-                                        )),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(ob.bg_control())
-                        .border_1()
-                        .border_color(ob.border_hairline())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(badge_fg)
-                        .flex_shrink_0()
-                        .child(badge_text),
-                ),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!(
-                    "bot-profile-browser-thumb-{id_suffix}"
-                )))
-                .w_full()
-                .h(px(136.0))
-                .rounded(px(9.0))
-                .overflow_hidden()
-                .bg(rgb(0x111827))
-                .border_1()
-                .border_color(ob.border_hairline())
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.pending_openbot_action =
-                            Some(OpenBotInspectorAction::OpenBrowserPreview {
-                                session_id: sid_for_thumb.clone(),
-                            });
-                        cx.notify();
-                    }),
-                )
-                .when_some(preview_img.clone(), |el, img_arc| {
-                    el.child(img(img_arc).size_full().object_fit(ObjectFit::Contain))
-                })
-                .when(preview_img.is_none(), |el| {
-                    el.child(
-                        div()
-                            .px(px(12.0))
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(tg_icon(IconName::CommunityGlobe, 20.0, 0x94A3B8))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xE2E8F0))
-                                    .truncate()
-                                    .child(display_title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(0x94A3B8))
-                                    .truncate()
-                                    .child(display_url.clone()),
-                            ),
-                    )
-                }),
-        )
-        .when(preview_img.is_some(), |el| {
-            el.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ob.text_primary())
-                            .truncate()
-                            .child(display_title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(ob.text_muted())
-                            .truncate()
-                            .child(display_url),
-                    ),
-            )
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "bot-profile-open-browser-preview-{id_suffix}"
-                        )))
-                        .flex_1()
-                        .h(px(32.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(pal.accent))
-                        .hover(|s| s.opacity(0.9))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xFFFFFF))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.pending_openbot_action =
-                                    Some(OpenBotInspectorAction::OpenBrowserPreview {
-                                        session_id: sid_for_preview.clone(),
-                                    });
-                                cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "打开预览", "Open Preview")),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "bot-profile-open-builtin-browser-{id_suffix}"
-                        )))
-                        .px(px(12.0))
-                        .h(px(32.0))
-                        .rounded(px(8.0))
-                        .bg(ob.bg_control())
-                        .border_1()
-                        .border_color(ob.border_hairline())
-                        .hover(|s| s.bg(ob.bg_control_hover()))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ob.text_primary())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.pending_openbot_action =
-                                    Some(OpenBotInspectorAction::OpenBuiltInBrowser {
-                                        session_id: sid_for_full.clone(),
-                                    });
-                                cx.notify();
-                            }),
-                        )
-                        .child(tr_str(lang, "内置浏览器", "Full Browser")),
-                ),
-        )
         .into_any_element()
 }
 
@@ -3381,12 +3100,7 @@ pub fn render_bot_computers_subpage(
     );
     if locals.is_empty() {
         local_section = local_section.child(
-            div()
-                .p(px(12.0))
-                .rounded(px(12.0))
-                .bg(pal.card_surface_rgba())
-                .border_1()
-                .border_color(pal.separator_rgba())
+            inspector_card_shell(pal).p(px(12.0))
                 .text_size(px(12.0))
                 .text_color(rgb(pal.text_secondary))
                 .child(tr_str(
@@ -3900,12 +3614,7 @@ pub fn render_bot_config_editor(
         .flex_col()
         .gap(px(12.0))
         .child(
-            div()
-                .p(px(12.0))
-                .rounded(px(12.0))
-                .bg(pal.card_surface_rgba())
-                .border_1()
-                .border_color(pal.separator_rgba())
+            inspector_card_shell(pal).p(px(12.0))
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
@@ -3919,12 +3628,7 @@ pub fn render_bot_config_editor(
                 .child(target_chips),
         )
         .child(
-            div()
-                .p(px(12.0))
-                .rounded(px(12.0))
-                .bg(pal.card_surface_rgba())
-                .border_1()
-                .border_color(pal.separator_rgba())
+            inspector_card_shell(pal).p(px(12.0))
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
@@ -3975,12 +3679,7 @@ pub fn render_bot_config_editor(
                 ),
         )
         .child(
-            div()
-                .p(px(12.0))
-                .rounded(px(12.0))
-                .bg(pal.card_surface_rgba())
-                .border_1()
-                .border_color(pal.separator_rgba())
+            inspector_card_shell(pal).p(px(12.0))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -4191,12 +3890,7 @@ pub fn render_bot_config_editor(
                 ),
         )
         .child(
-            div()
-                .p(px(12.0))
-                .rounded(px(12.0))
-                .bg(pal.card_surface_rgba())
-                .border_1()
-                .border_color(pal.separator_rgba())
+            inspector_card_shell(pal).p(px(12.0))
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
@@ -4252,12 +3946,7 @@ pub fn render_bot_config_editor(
                 ),
         )
         .child(
-            div()
-                .p(px(12.0))
-                .rounded(px(12.0))
-                .bg(pal.card_surface_rgba())
-                .border_1()
-                .border_color(pal.separator_rgba())
+            inspector_card_shell(pal).p(px(12.0))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))

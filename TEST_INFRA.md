@@ -6772,3 +6772,63 @@ Verified on **2026-12-07** after cleanly integrating the Unified Dual-Track Mini
 - Local `[profile.dev]` and `[profile.release-fast]` now use `incremental = true`. `[profile.test]`, `[profile.ci]`, and shipping `[profile.release]` keep `incremental = false`. CI continues to set `CARGO_INCREMENTAL=0`.
 - `scripts/clean_build_garbage.py` keeps `target/debug/incremental` and `target/release-fast/incremental` under a 10 GiB cap, and still deletes incremental caches for other profiles.
 - `scripts/dev_fast.sh run` builds `fabushi_app` and `fabushi_server` together on `release-fast` so the two graphs share feature fingerprints.
+
+
+---
+
+## Fabushi v3.0.0-beta.8 Performance, Slimming & Build-Graph Verification (`2027-01-02`, Append-Only)
+
+- **Codebase & Dependency Slimming** (`refactor/v3.0.0-beta.8-perf-slim`, base `bb7fa7c1`):
+  - Total Rust LOC: `2,368,094 -> 2,267,557` (**-100,537 LOC, -4.25%**); `src/` files: `4,402 -> 4,128` (**-274**); `tests/` dir: `168,232 -> 167,475` (`-757`, `191 -> 191` files).
+  - Top crate deltas: `fabushi_host_runtime` `170,788 -> 84,008` (**-86,780, -50.81%**, `519 -> 246` src files); `fabushi_desktop` `902,593 -> 890,960` (**-11,633, -1.29%**, `1,689 -> 1,688`); `fabushi_server` `284,571 -> 283,246` (**-1,325, -0.47%**); `bot-browser` `-431`; `fabushi_agent` `-309`; `fabushi_remote_engine` `-75`; `fabushi_harness` `-2`; `fabushi_cli` `+8`; `fabushi_client` `+10`.
+  - `Cargo.lock` packages: `1,010 -> 997` (**-13 packages**); pruned unused workspace features (`axum` `macros`/`multipart`, `tower-http` `fs`, `rusqlite` `backup`/`blob`, `zstd` `experimental`, `uuid` `v5`/`v7`/`sha1`, `tokio` `io-std`, `image` defaults for non-GPUI standalone builds), dropped `pbjson-types`, aligned `tungstenite = "0.24"` / `thiserror = "2"` / `webpki-roots = "1"`, and removed unused artificial feature-alignment deps in `fabushi_desktop` and `fabushi_server`.
+- **Build & Incremental Compile Timings** (`flock /tmp/fabushi-cargo.lock`, `CARGO_BUILD_JOBS=4`, single `target/`):
+  - `cargo check --workspace --bins`: **PASS** (`114.75s` delta); `cargo check -p fabushi_app` & `-p fabushi_server --bins --timings`: **PASS**; `cargo metadata --no-deps --manifest-path apps/browser-engine/Cargo.toml`: **exit 0**.
+  - Per-crate `cargo-timing.html` check times (1,092-unit cold baseline -> 38–143-unit cached-dep delta runs; lower CPU contention also contributes): `fabushi_desktop` `151.70s -> 138.20s (-8.9%)`, `fabushi_server` `130.36s -> 107.07s (-17.9%)`, `fabushi_harness` `74.94s -> 50.22s (-33.0%)`, `fabushi_agent` `63.98s -> 59.81s (-6.5%)`, `mahayana-host-runtime` `46.69s -> 13.47s (-71.1%)`, `fabushi_client` `45.11s -> 40.22s (-10.8%)`, `fabushi_proto` `42.33s -> 31.55s (-25.5%)`, `bot-browser` `34.93s -> 24.02s (-31.2%)`, `fabushi-messaging-core` `17.88s -> 9.96s (-44.3%)`, `fabushi_core` `13.66s -> 8.51s (-37.7%)`, `fabushi_ui_specs` `10.45s -> 6.87s (-34.3%)`, `fabushi_remote_engine` `9.82s -> 5.97s (-39.2%)`, `fabushi_cli` `4.45s -> 4.19s (-5.8%)`, `mahayana-node-agent-coordinator` `4.36s -> 3.04s (-30.3%)`, `fabushi_community` `2.10s -> 1.79s (-14.8%)`.
+  - Warm 1-line incremental checks (reverted byte-for-byte): `fabushi_app --bin gpui_telegram_desktop` (`shell_bot_fusion.rs`) **`19.28s`**; `fabushi_server --bins` (`routes/hermes.rs`) **`8.36s`**. *(Alternating between `-p fabushi_app` and `-p fabushi_server` triggers a `tower` feature-unification miss of ~275s.)*
+- **Runtime Performance Upgrades**:
+  - **LLM SSE streaming (`fabushi_agent/src/hermes/providers.rs`)**: `O(N^2) -> O(N)` batched `raw_bytes.drain(..=last_nl)` + zero-alloc `Cow<str>` across all 5 providers (`ChatCompletions`, `CodexResponses`, `Anthropic`, `Vertex AI`, `Gemini`).
+  - **SQLite & Server (`fabushi_server`, `fabushi_client`, `fabushi_community`)**: **247+ cached SQLite statements** (`OnceLock<String>` + `prepare_cached`), tuned PRAGMAs, N+1 `EnrichCache`, privacy short-circuit, and pooled HTTP clients.
+  - **GPUI Desktop (`fabushi_desktop`)**: zero-clone/zero-alloc `Plugins` sort and `play_count` lookup; consolidated shared menu/dock/card/state helpers across shell and view modules.
+- **Test Suites (`2,008 passed, 0 failed, 1 ignored`)**:
+  - `mahayana-host-runtime --lib` `53/53`, `fabushi-messaging-core --lib` `111/111` + `websocket_gateway_contract` `5/5`, `mahayana-node-agent-coordinator --lib` `9/9`, `bot-browser --lib` `82/82` + `browser_subagent_sandbox_tests` `25/25` + `sidecar_cdp_tests` `21/21`, `fabushi_remote_engine --lib` `45/45`, `fabushi_cli --lib` `44/44`, `fabushi_community --lib` `38/38`, `fabushi_client --lib` `94/94` + `auth_client_tests` `10/10`, `fabushi_harness --lib` `536/536` (`+1 ignored`), `fabushi_agent --lib` `195/195` (`env -u AI_GATEWAY_URL RUST_MIN_STACK=16777216`), `fabushi_server --lib` `122/122` (`RUST_MIN_STACK=16777216`) + `server_routes_auth_tests` `20/20`, `fabushi_desktop --lib` `573/573` (`RUST_MIN_STACK=16777216`) + `desktop_views_tests` `18/18` + `tdesktop_full_parity_integration_tests` `7/7`.
+  - Pre-existing non-regression caveats: two tests require `RUST_MIN_STACK=16777216` under debug 2MB stack (`miniapp_official_ai_auto_publish_private_visibility_and_honest_status_reporting`, `test_cloud_agent_http_dispatch_and_bot_profile_binding`); `test_default_runner_routes_through_pure_rust_hermes` requires `env -u AI_GATEWAY_URL` when `dev_fast.sh` sets dead port `9`.
+- **Guardrails & Cleanup**:
+  - `check_opencode_guardrails.py`: **6/6 PASS** (R1–R6, `4,128` files).
+  - `check_fabushi_harness_guardrails.py`: **7/7 PASS** (strict H1–H7 incl. H5 & H7, `433` files, max `799 <= 800` lines).
+  - `verify_ledger_closure.py --ci-without-upstream --skip-cargo`: **PASS Gates 1–6.6** (`194/194` inherited, `3,441/3,441` targets, `0` missing symbols, `0` Gate 6.4/6.5 violations, `9/9` Gate 6.6 at `100%`; Gate 6.7 reports only the `96` expected Linux missing `dist/Fabushi.app` violations).
+  - `clean_build_garbage.py`: freed `2.01 GB` (`89` items; `target/` `28G`).
+
+---
+
+## Fabushi v3.0.0-beta.8 Wave 4+5 Verification & Parallel Crate-Split Benchmarks (`2027-01-02`, Append-Only)
+
+- **Governance Unlock & Monolith Split** (`refactor/v3.0.0-beta.8-perf-slim`, vs `bb7fa7c1` baseline):
+  - Formally retired legacy tdesktop ledger file-path/re-export locks (`ledger-parity-audit` job removed from `.github/workflows/ci.yml`), Mandate #10 forced deps (`fabushi-messaging-core`, `mahayana-node-agent-coordinator`, `mahayana-host-runtime` dropped from `fabushi_desktop`/`fabushi_server`), and R5 fixed desktop layout const lock (`scripts/check_opencode_guardrails.py` now runs 5 active invariants: R1/R2/R3/R4/R6).
+  - Workspace expanded from `34` to **`40` crates** with **6 new parallel crates**: `fabushi_server_db`, `fabushi_desktop_ui`, `fabushi_desktop_bots`, `fabushi_desktop_community`, `fabushi_desktop_browser`, `fabushi_desktop_content_hub`.
+  - Patched `vendor/gpui-0.2.2/Cargo.toml` `image` dependency to `default-features = false` (`png`, `jpeg`, `gif`, `webp`, `bmp`, `ico`), eliminating `rav1e`, `av-scenechange`, `exr`, `tiff`, `imgref`, `v_frame`, `built`, and `qoi` (`0` occurrences in `Cargo.lock`).
+  - Eliminated `fabushi_app` <-> `fabushi_server` feature-unification thrash via shared-ancestor feature alignment (`uuid` `v4/v5/v7/serde` in root `Cargo.toml`, `schemars/indexmap2` in `fabushi_core`, `tokio-util/io+compat` & `tower` in `fabushi_harness`); all 9 shared crates match (`tower`, `tower-http`, `reqwest`, `axum`, `tokio-util`, `serde_json`, `uuid`, `schemars`, `image`).
+  - Version lockstep verified: `[workspace.package].version = "3.0.0-beta.8"`, `24` workspace packages at `3.0.0-beta.8`, `0` `3.0.0-beta.7` refs in `Cargo.lock`.
+- **Final Footprint (vs `bb7fa7c1` baseline)**:
+  - `Cargo.lock`: **`1,010 -> 966` packages (-44)** (`960` after Wave 4.5 + `6` new workspace crates).
+  - `crates/*/src`: **`2,300` files / `1,899,755` LOC** (vs `4,402` `src` files original -> **`-2,102` files / `-47.8%`**).
+  - `crates/*/tests`: **`155` files / `150,389` LOC** (vs `191` original).
+  - `crates/**` total: **`2,463` files / `2,058,319` LOC** (vs `2,368,094` original -> **`-309,775` LOC / `-13.08%`**).
+  - Monolith shrinkage: `fabushi_desktop` `902,593 -> 512,897` src LOC (**-43.2%**), `fabushi_server` `284,571 -> 191,844` src LOC (**-32.6%**), `fabushi_host_runtime` `170,788 -> 81,912` src LOC (**-52.0%**).
+- **Compile & Incremental Benchmarks** (`flock`, `CARGO_BUILD_JOBS=4`, single root `target/`):
+  - `cargo check --workspace --bins --keep-going`: **exit 0, 0 errors** (`1m 34s`).
+  - Alternating thrash test (`app -> server -> app`) — eliminated `~275s` `tower` rebuild: `fabushi_app --bins` (1st) **`13.90s`** (`7` crates), `fabushi_server --bins` **`7.51s`** (`2` crates: `fabushi_server_db`, `fabushi_server`; `0` `tower` rebuild), `fabushi_app --bins` (2nd) **`0.58s`** (**`0` crates rebuilt, 100% cache hit**).
+  - Warm 1-line incremental checks (temp touches reverted byte-for-byte): `fabushi_desktop` (`shell_bot_fusion.rs`) **`11.32s`** (vs `19.28s`, **-41.3%**), `fabushi_desktop_community` (`lib.rs`) **`11.62s`**, `fabushi_desktop_ui` (`lib.rs`) **`13.08s`**, `fabushi_server` (`routes/hermes.rs`) **`5.88s`** (vs `8.36s`, **-29.7%**), `fabushi_server_db` (`lib.rs`) **`6.97s`**.
+  - Non-incremental per-crate check (`CARGO_INCREMENTAL=0`, cached external deps, 50 units, `196.18s` wall; vs cold baseline / Wave 3): `fabushi_desktop` `151.70s -> 138.20s ->` **`67.70s (-55.4%)`**, `fabushi_server` `130.36s -> 107.07s ->` **`74.53s (-42.8%)`**, `fabushi_agent` `63.98s -> 59.81s ->` **`47.86s (-25.2%)`**, `fabushi_harness` `74.94s -> 50.22s ->` **`39.88s (-46.8%)`**, `fabushi_client` `45.11s -> 40.22s ->` **`22.88s (-49.3%)`**, `fabushi_proto` `42.33s -> 31.55s ->` **`21.89s (-48.3%)`**, `bot-browser` `34.93s -> 24.02s ->` **`21.73s (-37.8%)`**, `mahayana-host-runtime` `46.69s -> 13.47s ->` **`11.47s (-75.4%)`**, `fabushi-messaging-core` `17.88s -> 9.96s ->` **`3.01s (-83.2%)`**, `fabushi_core` `13.66s -> 8.51s ->` **`1.93s (-85.9%)`**, `fabushi_ui_specs` `10.45s -> 6.87s ->` **`5.70s (-45.5%)`**, `fabushi_remote_engine` `9.82s -> 5.97s ->` **`4.68s (-52.3%)`**, `mahayana-node-agent-coordinator` `4.36s -> 3.04s ->` **`1.18s (-72.9%)`**.
+  - New parallel crates (non-inc): `fabushi_server_db` **`7.01s`**, `fabushi_desktop_community` **`6.43s`**, `fabushi_desktop_ui` **`3.64s`**, `fabushi_desktop_browser` **`2.93s`**, `fabushi_desktop_bots` **`2.69s`**, `fabushi_desktop_content_hub` **`2.51s`**.
+  - Warm incremental 23-crate DAG `--timings`: **`37.84s` wall** (`fabushi_harness` `11.24s`, `fabushi_desktop` `10.60s`, `fabushi_server` `5.80s`).
+- **Test Sweep (`1,875 passed, 0 failed, 1 ignored`; `-- --test-threads=2`, `RUST_MIN_STACK=16777216`, `env -u AI_GATEWAY_URL`)**:
+  - Split crates (`171/171`): `fabushi_server_db` `15/15` (`15.84s`), `fabushi_desktop_ui` `48/48` (`3.31s`), `fabushi_desktop_bots` `45/45` (`0.31s`), `fabushi_desktop_browser` `29/29` (`0.14s`), `fabushi_desktop_community` `28/28` (`0.05s`), `fabushi_desktop_content_hub` `6/6` (`0.00s`).
+  - Core / runtime / client (`499/499`): `bot-browser` `82/82`, `fabushi-messaging-core` `48/48`, `mahayana-host-runtime` `53/53`, `mahayana-node-agent-coordinator` `0/0`, `fabushi_cli` `44/44`, `fabushi_client` `92/92`, `fabushi_community` `56/56`, `fabushi_core` `14/14`, `fabushi_media` `1/1`, `fabushi_proto` `59/59`, `fabushi_remote_engine` `45/45`, `fabushi_webrtc` `5/5`.
+  - Heavy 4 `--lib` (`1,150/1,150`, `+1 ignored`): `fabushi_harness` `536/536` (`+1i`, `17.20s`), `fabushi_agent` `194/194` (`9.26s`), `fabushi_server` `107/107` (`109.20s`), `fabushi_desktop` `313/313` (`reconcile_remote_and_local_messages_achieves_at_least_100x_speedup` hit `75.8x` under `--test-threads=2` contention and passed `1/1` single-threaded in `2.48s`).
+  - Integration (`55/55`): `auth_client_tests` `10/10` (`0.04s`), `server_routes_auth_tests` `20/20` (`28.81s`), `desktop_views_tests` `18/18` (`0.00s`), `tdesktop_full_parity_integration_tests` `7/7` (`0.10s`).
+- **Guardrails & Cleanup**:
+  - `check_opencode_guardrails.py --self-test`: **6/6 PASS** (`0.006s`); strict run: **5/5 PASS** (`0.571s`, `2,300` files).
+  - `check_fabushi_harness_guardrails.py --self-test`: **8/8 PASS** (`0.002s`); strict run: **7/7 PASS** (`2.226s`, H1–H7).
+  - `cargo metadata --no-deps --manifest-path apps/browser-engine/Cargo.toml`: **OK**.
+  - `clean_build_garbage.py`: freed **`8.94 GB`** (`161` items); single root `target/` at `42G`.

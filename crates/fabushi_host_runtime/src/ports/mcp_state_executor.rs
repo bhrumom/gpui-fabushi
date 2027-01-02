@@ -23,7 +23,7 @@ pub struct CanonicalMcpToolDefinition {
     #[prost(string, tag = "2")]
     pub description: String,
     #[prost(message, optional, tag = "3")]
-    pub input_schema: Option<pbjson_types::Value>,
+    pub input_schema: Option<prost_types::Value>,
     #[prost(string, tag = "4")]
     pub provider_identifier: String,
     #[prost(string, tag = "5")]
@@ -179,14 +179,30 @@ pub fn decode_canonical_mcp_state_args(
         .map_err(|error| format!("invalid agent.v1.McpStateExecArgs protobuf: {error}"))
 }
 
-fn json_to_proto_value(value: Value) -> Result<pbjson_types::Value, String> {
-    serde_json::from_value(value)
-        .map_err(|error| format!("invalid MCP input schema protobuf Value: {error}"))
-}
-
-fn proto_to_json_value(value: pbjson_types::Value) -> Result<Value, String> {
-    serde_json::to_value(value)
-        .map_err(|error| format!("invalid MCP input schema JSON projection: {error}"))
+fn proto_to_json_value(value: prost_types::Value) -> Result<Value, String> {
+    use prost_types::value::Kind;
+    Ok(match value.kind {
+        None | Some(Kind::NullValue(_)) => Value::Null,
+        Some(Kind::BoolValue(b)) => Value::Bool(b),
+        Some(Kind::NumberValue(n)) => serde_json::Number::from_f64(n)
+            .map(Value::Number)
+            .ok_or_else(|| format!("invalid non-finite MCP input schema number: {n}"))?,
+        Some(Kind::StringValue(s)) => Value::String(s),
+        Some(Kind::ListValue(list)) => {
+            let mut out = Vec::with_capacity(list.values.len());
+            for item in list.values {
+                out.push(proto_to_json_value(item)?);
+            }
+            Value::Array(out)
+        }
+        Some(Kind::StructValue(map)) => {
+            let mut out = serde_json::Map::with_capacity(map.fields.len());
+            for (k, v) in map.fields {
+                out.insert(k, proto_to_json_value(v)?);
+            }
+            Value::Object(out)
+        }
+    })
 }
 
 pub fn encode_canonical_mcp_state_result(
@@ -200,7 +216,11 @@ pub fn encode_canonical_mcp_state_result(
             tools.push(CanonicalMcpToolDefinition {
                 name: tool.name.clone(),
                 description: tool.description.clone().unwrap_or_default(),
-                input_schema: Some(json_to_proto_value(tool.input_schema.clone())?),
+                input_schema: Some(
+                    crate::extensions::inference::cursor_inference_transport::json_to_proto(
+                        &tool.input_schema,
+                    ),
+                ),
                 provider_identifier: tool.provider_identifier.clone(),
                 tool_name: tool.tool_name.clone(),
                 input_schema_json: None,

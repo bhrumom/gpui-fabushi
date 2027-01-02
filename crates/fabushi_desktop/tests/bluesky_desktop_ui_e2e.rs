@@ -426,7 +426,7 @@ fn bsky_compact_viewport_zero_overlap_and_host_chrome_guard() {
     );
 
     // Guard against reintroducing negative `ml(px(bsky_layout.center_offset_x_px))` in workspace.rs.
-    let ws_src = include_str!("../src/views/community/workspace.rs");
+    let ws_src = include_str!("../../fabushi_desktop_community/src/workspace.rs");
     assert!(
         !ws_src.contains("ml(px(bsky_layout.center_offset_x_px))"),
         "workspace.rs must not apply negative center_offset_x_px margin-left to bsky-center-column"

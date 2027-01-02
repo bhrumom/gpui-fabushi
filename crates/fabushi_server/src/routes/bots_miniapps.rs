@@ -9047,22 +9047,40 @@ pub async fn bots_block(
 // Media Previews & Ownership Transfer)
 // ============================================================================
 
+fn require_owned_bot(
+    state: &AppState,
+    auth: &AuthBearer,
+    bot_id: i64,
+    forbidden_msg: &str,
+) -> Result<BotRegistryRecord, Response> {
+    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
+        return Err(err_resp(
+            StatusCode::NOT_FOUND,
+            "bot_not_found",
+            "Bot not found",
+        ));
+    };
+    if bot.owner_user_id != auth.user_id.0 as i64 {
+        return Err(err_resp(StatusCode::FORBIDDEN, "forbidden", forbidden_msg));
+    }
+    Ok(bot)
+}
+
 /// POST /api/v1/bots/{bot_id}/rotate-token
 pub async fn bots_rotate_token(
     auth: AuthBearer,
     State(state): State<Arc<AppState>>,
     Path(bot_id): Path<i64>,
 ) -> Response {
-    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    let bot = match require_owned_bot(
+        &state,
+        &auth,
+        bot_id,
+        "Only the bot owner can rotate the bot token",
+    ) {
+        Ok(b) => b,
+        Err(r) => return r,
     };
-    if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Only the bot owner can rotate the bot token",
-        );
-    }
     match state.db.regenerate_bot_token(bot.bot_user_id) {
         Ok(updated) => {
             state.bot_event_hub.disconnect_bot_ws(bot.bot_user_id);
@@ -9088,16 +9106,10 @@ pub async fn bots_set_privacy(
     Path(bot_id): Path<i64>,
     body: axum::body::Bytes,
 ) -> Response {
-    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    let bot = match require_owned_bot(&state, &auth, bot_id, "Only the bot owner can change privacy mode") {
+        Ok(b) => b,
+        Err(r) => return r,
     };
-    if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Only the bot owner can change privacy mode",
-        );
-    }
     let payload = match crate::routes::parse_json_object(&body) {
         Ok(v) => v,
         Err(r) => return r,
@@ -9188,16 +9200,10 @@ pub async fn bots_localized_info_put(
     Path(bot_id): Path<i64>,
     body: axum::body::Bytes,
 ) -> Response {
-    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    let bot = match require_owned_bot(&state, &auth, bot_id, "Only the bot owner can update localized info") {
+        Ok(b) => b,
+        Err(r) => return r,
     };
-    if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Only the bot owner can update localized info",
-        );
-    }
     let payload = match crate::routes::parse_json_object(&body) {
         Ok(v) => v,
         Err(r) => return r,
@@ -9287,16 +9293,10 @@ pub async fn bots_media_previews_create(
     Path(bot_id): Path<i64>,
     body: axum::body::Bytes,
 ) -> Response {
-    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    let bot = match require_owned_bot(&state, &auth, bot_id, "Only the bot owner can manage media previews") {
+        Ok(b) => b,
+        Err(r) => return r,
     };
-    if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Only the bot owner can manage media previews",
-        );
-    }
     let payload = match crate::routes::parse_json_object(&body) {
         Ok(v) => v,
         Err(r) => return r,
@@ -9383,16 +9383,10 @@ pub async fn bots_media_previews_delete(
     State(state): State<Arc<AppState>>,
     Path((bot_id, preview_id)): Path<(i64, String)>,
 ) -> Response {
-    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    let bot = match require_owned_bot(&state, &auth, bot_id, "Only the bot owner can delete media previews") {
+        Ok(b) => b,
+        Err(r) => return r,
     };
-    if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Only the bot owner can delete media previews",
-        );
-    }
     match state
         .db
         .delete_bot_media_preview(bot.bot_user_id, &preview_id)
@@ -9435,16 +9429,10 @@ pub async fn bots_transfer_ownership(
     Path(bot_id): Path<i64>,
     body: axum::body::Bytes,
 ) -> Response {
-    let Some(bot) = state.db.get_bot_by_user_id(bot_id).ok().flatten() else {
-        return err_resp(StatusCode::NOT_FOUND, "bot_not_found", "Bot not found");
+    let bot = match require_owned_bot(&state, &auth, bot_id, "Only the bot owner can transfer ownership") {
+        Ok(b) => b,
+        Err(r) => return r,
     };
-    if bot.owner_user_id != auth.user_id.0 as i64 {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Only the bot owner can transfer ownership",
-        );
-    }
     let payload = match crate::routes::parse_json_object(&body) {
         Ok(v) => v,
         Err(r) => return r,

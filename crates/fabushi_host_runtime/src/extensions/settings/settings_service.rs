@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,13 +11,6 @@ use chrono::{SecondsFormat, Utc};
 use chrono_tz::Tz;
 use serde_json::{Map, Value, json};
 
-use crate::agents::agent_roster::{
-    apply_implicit_agent_roster_defaults, collect_agent_entries,
-    can_write_doctor_include,
-    pin_survivor_workspace_for_roster_collapse, try_resolve_default_agent_id,
-};
-use crate::extensions::secrets::audit_manager::SecretsAuditManager;
-use crate::host_diagnostics::report_diagnostic_event;
 use crate::host_paths::get_sand_root_dir;
 
 pub const MCP_CUSTOM_INSTRUCTIONS_MAX_LENGTH: usize = 500;

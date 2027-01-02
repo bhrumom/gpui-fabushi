@@ -13,7 +13,7 @@ pub const ADMIN_RIGHTS_POST_MESSAGES: u32 = 1 << 1;
 pub const ADMIN_RIGHTS_EDIT_MESSAGES: u32 = 1 << 2;
 pub const ADMIN_RIGHTS_DELETE_MESSAGES: u32 = 1 << 3;
 pub const ADMIN_RIGHTS_BAN_USERS: u32 = 1 << 4;
-pub const ADMIN_RIGHTS_INVITE_USERS: u32 = 1 << 5;
+pub use fabushi_server_db::shared_helpers::ADMIN_RIGHTS_INVITE_USERS;
 pub const ADMIN_RIGHTS_POST_STORIES: u32 = 1 << 6;
 pub const ADMIN_RIGHTS_PIN_MESSAGES: u32 = 1 << 7;
 pub const ADMIN_RIGHTS_EDIT_STORIES: u32 = 1 << 8;

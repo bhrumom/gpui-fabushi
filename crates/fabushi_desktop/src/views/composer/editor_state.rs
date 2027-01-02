@@ -424,13 +424,7 @@ impl ComposerEditorState {
     }
 }
 
-pub fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
+pub use fabushi_desktop_ui::shared_helpers::clamp_char_boundary;
 
 pub fn line_range_at(text: &str, byte_idx: usize) -> std::ops::Range<usize> {
     if text.is_empty() {

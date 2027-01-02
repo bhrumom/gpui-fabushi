@@ -1,0 +1,37 @@
+[package]
+name = "fabushi_server_db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fabushi_core = { workspace = true }
+fabushi_proto = { workspace = true }
+fabushi_harness = { workspace = true }
+fabushi_miniapp = { workspace = true, features = ["server"] }
+fabushi_subscription = { workspace = true }
+fabushi_community = { workspace = true, features = ["storage"] }
+fabushi_agent = { workspace = true }
+bot-browser = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+parking_lot = { workspace = true }
+rusqlite = { workspace = true }
+sha2 = { workspace = true, features = ["oid"] }
+hmac = { workspace = true }
+subtle = "2.6"
+base64 = "0.22"
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+zeroize = { workspace = true }
+getrandom = { workspace = true }
+url = "2"
+crossbeam-queue = "0.3"
+tempfile = "3"
+
+[dev-dependencies]
+tokio = { workspace = true }
+async-trait = { workspace = true }

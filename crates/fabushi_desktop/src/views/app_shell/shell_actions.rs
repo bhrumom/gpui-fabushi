@@ -16,13 +16,7 @@ use crate::views::global_tasks_workspace::{AcpTaskEntry, McpServerEntry};
 use crate::views::media_viewer::MediaViewerItem;
 use crate::views::stage::cards::{MediaType, MessageContent, MessageItemModel};
 
-const PEER_COLORS: [u32; 7] = [
-    0xE17076, 0xFAA774, 0xA695E7, 0x7BC862, 0x6EC9CB, 0x65AADD, 0xEE7AAE,
-];
-
-pub fn peer_avatar_color(id: u64) -> u32 {
-    PEER_COLORS[(id as usize) % PEER_COLORS.len()]
-}
+pub use fabushi_desktop_ui::shared_helpers::peer_avatar_color;
 
 pub fn resolve_active_target_chat_id(
     stage_chat_id: Option<u64>,

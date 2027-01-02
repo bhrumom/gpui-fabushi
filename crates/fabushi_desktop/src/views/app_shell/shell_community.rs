@@ -1919,140 +1919,98 @@ impl AppShell {
             let mut games: Vec<MomentsGameItem> = Vec::new();
             let mut seen_game_ids: HashSet<String> = HashSet::new();
 
-            for rec in &h.installed_fapp_records {
-                if !is_game_miniapp_category(&rec.manifest.category) {
-                    continue;
-                }
-                let key = rec.app_id.trim().to_ascii_lowercase();
-                if !seen_game_ids.insert(key) {
-                    continue;
-                }
-                let (paired_bot_id, paired_bot_un) = lookup_paired_miniapp_bot(&rec.app_id);
-                let (cat_pub_uid, cat_bot_id) = lookup_catalog_owner_and_bot(&rec.app_id);
-                let creator_bot_user_id = rec
-                    .manifest
-                    .author
-                    .creator_bot_user_id
-                    .filter(|&id| id > 0)
-                    .or(cat_bot_id)
-                    .or(paired_bot_id);
-                let owner_user_id = cat_pub_uid;
-                let creator_actor_id =
-                    crate::views::community::moments_state::canonical_creation_actor_id(
-                        owner_user_id.unwrap_or(0),
+            let mut push_installed_game =
+                |app_id: &str,
+                 name: &str,
+                 manifest: &fabushi_harness::apps::FabushiAppManifestV1,
+                 fallback_dev: String,
+                 source: MomentsGameSource,
+                 launch_url: Option<String>| {
+                    if !is_game_miniapp_category(&manifest.category) {
+                        return;
+                    }
+                    let key = app_id.trim().to_ascii_lowercase();
+                    if !seen_game_ids.insert(key) {
+                        return;
+                    }
+                    let (paired_bot_id, paired_bot_un) = lookup_paired_miniapp_bot(app_id);
+                    let (cat_pub_uid, cat_bot_id) = lookup_catalog_owner_and_bot(app_id);
+                    let creator_bot_user_id = manifest
+                        .author
+                        .creator_bot_user_id
+                        .filter(|&id| id > 0)
+                        .or(cat_bot_id)
+                        .or(paired_bot_id);
+                    let owner_user_id = cat_pub_uid;
+                    let creator_actor_id =
+                        crate::views::community::moments_state::canonical_creation_actor_id(
+                            owner_user_id.unwrap_or(0),
+                            creator_bot_user_id,
+                        );
+                    let bot_meta = resolve_bot_meta(
                         creator_bot_user_id,
+                        paired_bot_un.as_deref(),
+                        Some(manifest.author.name.as_str()),
+                        None,
                     );
-                let bot_meta = resolve_bot_meta(
-                    creator_bot_user_id,
-                    paired_bot_un.as_deref(),
-                    Some(rec.manifest.author.name.as_str()),
+                    games.push(MomentsGameItem {
+                        id: app_id.to_string(),
+                        title: name.to_string(),
+                        developer: if manifest.author.name.trim().is_empty() {
+                            fallback_dev
+                        } else {
+                            manifest.author.name.clone()
+                        },
+                        description: manifest.description.clone(),
+                        category: normalize_miniapp_category(&manifest.category),
+                        source,
+                        app_id: Some(app_id.to_string()),
+                        creation_id: None,
+                        launch_url,
+                        local_path: None,
+                        icon_url: None,
+                        icon_emoji: manifest
+                            .icon_emoji
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "🎮".to_string()),
+                        accent_hex: 0x6366F1,
+                        is_installed: true,
+                        play_count: 0,
+                        owner_user_id,
+                        creator_bot_user_id,
+                        creator_actor_id,
+                        creator_bot_username: paired_bot_un,
+                        bot_id: bot_meta.bot_id,
+                        bot_username: bot_meta.bot_username,
+                        bot_display_name: bot_meta.bot_display_name,
+                        bot_avatar_url: bot_meta.bot_avatar_url,
+                        bot_avatar_seed: bot_meta.bot_avatar_seed,
+                        bot_avatar_shape: bot_meta.bot_avatar_shape,
+                        bot_avatar_color: bot_meta.bot_avatar_color,
+                    });
+                };
+
+            for rec in &h.installed_fapp_records {
+                push_installed_game(
+                    &rec.app_id,
+                    &rec.name,
+                    &rec.manifest,
+                    tr_str(&lang, "本地游戏小程序", "Local Game MiniApp").to_string(),
+                    MomentsGameSource::InstalledMiniApp,
                     None,
                 );
-                games.push(MomentsGameItem {
-                    id: rec.app_id.clone(),
-                    title: rec.name.clone(),
-                    developer: if rec.manifest.author.name.trim().is_empty() {
-                        tr_str(&lang, "本地游戏小程序", "Local Game MiniApp").to_string()
-                    } else {
-                        rec.manifest.author.name.clone()
-                    },
-                    description: rec.manifest.description.clone(),
-                    category: normalize_miniapp_category(&rec.manifest.category),
-                    source: MomentsGameSource::InstalledMiniApp,
-                    app_id: Some(rec.app_id.clone()),
-                    creation_id: None,
-                    launch_url: None,
-                    local_path: None,
-                    icon_url: None,
-                    icon_emoji: rec
-                        .manifest
-                        .icon_emoji
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "🎮".to_string()),
-                    accent_hex: 0x6366F1,
-                    is_installed: true,
-                    play_count: 0,
-                    owner_user_id,
-                    creator_bot_user_id,
-                    creator_actor_id,
-                    creator_bot_username: paired_bot_un,
-                    bot_id: bot_meta.bot_id,
-                    bot_username: bot_meta.bot_username,
-                    bot_display_name: bot_meta.bot_display_name,
-                    bot_avatar_url: bot_meta.bot_avatar_url,
-                    bot_avatar_seed: bot_meta.bot_avatar_seed,
-                    bot_avatar_shape: bot_meta.bot_avatar_shape,
-                    bot_avatar_color: bot_meta.bot_avatar_color,
-                });
             }
 
             for rec in &h.installed_hosted_records {
-                if !is_game_miniapp_category(&rec.manifest.category) {
-                    continue;
-                }
-                let key = rec.app_id.trim().to_ascii_lowercase();
-                if !seen_game_ids.insert(key) {
-                    continue;
-                }
-                let (paired_bot_id, paired_bot_un) = lookup_paired_miniapp_bot(&rec.app_id);
-                let (cat_pub_uid, cat_bot_id) = lookup_catalog_owner_and_bot(&rec.app_id);
-                let creator_bot_user_id = rec
-                    .manifest
-                    .author
-                    .creator_bot_user_id
-                    .filter(|&id| id > 0)
-                    .or(cat_bot_id)
-                    .or(paired_bot_id);
-                let owner_user_id = cat_pub_uid;
-                let creator_actor_id =
-                    crate::views::community::moments_state::canonical_creation_actor_id(
-                        owner_user_id.unwrap_or(0),
-                        creator_bot_user_id,
-                    );
-                let bot_meta = resolve_bot_meta(
-                    creator_bot_user_id,
-                    paired_bot_un.as_deref(),
-                    Some(rec.manifest.author.name.as_str()),
-                    None,
+                push_installed_game(
+                    &rec.app_id,
+                    &rec.name,
+                    &rec.manifest,
+                    rec.canonical_origin.clone(),
+                    MomentsGameSource::HostedMiniApp,
+                    Some(rec.launch_url.clone()),
                 );
-                games.push(MomentsGameItem {
-                    id: rec.app_id.clone(),
-                    title: rec.name.clone(),
-                    developer: if rec.manifest.author.name.trim().is_empty() {
-                        rec.canonical_origin.clone()
-                    } else {
-                        rec.manifest.author.name.clone()
-                    },
-                    description: rec.manifest.description.clone(),
-                    category: normalize_miniapp_category(&rec.manifest.category),
-                    source: MomentsGameSource::HostedMiniApp,
-                    app_id: Some(rec.app_id.clone()),
-                    creation_id: None,
-                    launch_url: Some(rec.launch_url.clone()),
-                    local_path: None,
-                    icon_url: None,
-                    icon_emoji: rec
-                        .manifest
-                        .icon_emoji
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| "🎮".to_string()),
-                    accent_hex: 0x6366F1,
-                    is_installed: true,
-                    play_count: 0,
-                    owner_user_id,
-                    creator_bot_user_id,
-                    creator_actor_id,
-                    creator_bot_username: paired_bot_un,
-                    bot_id: bot_meta.bot_id,
-                    bot_username: bot_meta.bot_username,
-                    bot_display_name: bot_meta.bot_display_name,
-                    bot_avatar_url: bot_meta.bot_avatar_url,
-                    bot_avatar_seed: bot_meta.bot_avatar_seed,
-                    bot_avatar_shape: bot_meta.bot_avatar_shape,
-                    bot_avatar_color: bot_meta.bot_avatar_color,
-                });
             }
 
             for item in &fapp_catalog_items {
@@ -4512,17 +4470,6 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Option<u64> {
         self.dock_feed_into_messages_targeted(prefer_primary_bot, None, None, cx)
-    }
-
-    /// Same as [`Self::dock_feed_into_messages`], targeting a specific producing Bot's chat when
-    /// `preferred_bot_id` is supplied.
-    pub fn dock_feed_into_messages_for_bot(
-        &mut self,
-        prefer_primary_bot: bool,
-        preferred_bot_id: Option<i64>,
-        cx: &mut Context<Self>,
-    ) -> Option<u64> {
-        self.dock_feed_into_messages_targeted(prefer_primary_bot, None, preferred_bot_id, cx)
     }
 
     /// Variant of [`Self::dock_feed_into_messages`] honoring an optional `target_chat_hint` so

@@ -40,8 +40,6 @@ pub use waveform::{
     WAVEFORM_MAX_VALUE,
 };
 
-pub mod editor;
-pub use editor::*;
 pub mod media;
 pub use media::*;
 

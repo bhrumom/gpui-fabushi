@@ -1,5 +1,3 @@
-use std::thread;
-use std::time::Duration;
 
 use rusqlite::Error as SqliteError;
 

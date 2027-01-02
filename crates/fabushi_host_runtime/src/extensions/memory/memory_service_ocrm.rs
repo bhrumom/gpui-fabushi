@@ -4,13 +4,12 @@
 //! and cohesive file size budget. Implements `FileMemoryStore` with filesystem-backed
 //! profile, log, explicit, synthesized, and tombstone fact management.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::NaiveDate;
 use sha2::{Digest, Sha256};

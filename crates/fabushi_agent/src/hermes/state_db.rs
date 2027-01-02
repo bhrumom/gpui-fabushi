@@ -749,7 +749,8 @@ impl HermesStateStore {
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
             PRAGMA temp_store = MEMORY;
-            PRAGMA cache_size = -8000;
+            PRAGMA cache_size = -32768;
+            PRAGMA mmap_size = 268435456;
             "#,
         )
         .map_err(db_err)?;
@@ -1847,7 +1848,7 @@ impl HermesStateStore {
         .map_err(db_err)?;
 
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT id, session_id, seq, role, content, reasoning,
                        tool_calls_json, tool_call_id, tool_name, token_count, created_at
@@ -1983,7 +1984,7 @@ impl HermesStateStore {
         };
 
         let mut stmt = tx
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT id, session_id, seq, role, content, reasoning,
                        tool_calls_json, tool_call_id, tool_name, token_count, created_at
@@ -2506,7 +2507,7 @@ impl HermesStateStore {
         } else {
             "SELECT id, name, schedule, timezone, target_chat_id, prompt, model, skills_json, enabled, deliver_to, origin_chat_id, next_run_at, last_run_at, created_at FROM cron_jobs ORDER BY created_at DESC"
         };
-        let mut stmt = conn.prepare(sql).map_err(db_err)?;
+        let mut stmt = conn.prepare_cached(sql).map_err(db_err)?;
         let rows = stmt.query_map([], Self::row_to_cron_job).map_err(db_err)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)
@@ -2602,7 +2603,7 @@ impl HermesStateStore {
     pub fn list_due_cron_jobs(&self, current_ms: i64) -> Result<Vec<CronJobRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT id, name, schedule, timezone, target_chat_id, prompt, model,
                        skills_json, enabled, deliver_to, origin_chat_id,
@@ -2681,7 +2682,7 @@ impl HermesStateStore {
     pub fn list_cron_history(&self, job_id: &str, limit: usize) -> Result<Vec<CronHistoryRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 r#"
                 SELECT id, job_id, run_at, status, output_preview, error, duration_ms
                 FROM cron_history
@@ -2939,7 +2940,7 @@ impl HermesStateStore {
         let conn = self.conn.lock();
         if let Some(turn) = turn_index {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT id, session_id, turn_index, file_path, original_content, created_at
                     FROM checkpoints
@@ -2955,7 +2956,7 @@ impl HermesStateStore {
                 .map_err(db_err)
         } else {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT id, session_id, turn_index, file_path, original_content, created_at
                     FROM checkpoints
@@ -3063,7 +3064,7 @@ impl HermesStateStore {
     pub fn list_kanban_boards(&self) -> Result<Vec<KanbanBoardRecord>> {
         let conn = self.conn.lock();
         let mut stmt = conn
-            .prepare("SELECT id, name, description, columns_json, created_at, updated_at FROM kanban_boards ORDER BY created_at ASC")
+            .prepare_cached("SELECT id, name, description, columns_json, created_at, updated_at FROM kanban_boards ORDER BY created_at ASC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], Self::row_to_kanban_board)
@@ -3364,7 +3365,7 @@ impl HermesStateStore {
         let conn = self.conn.lock();
         if let Some(col) = column_name {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT id, board_id, column_name, title, description, priority, assignee,
                            labels_json, comments_json, checklist_json, position, created_at, updated_at
@@ -3381,7 +3382,7 @@ impl HermesStateStore {
                 .map_err(db_err)
         } else {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     r#"
                     SELECT id, board_id, column_name, title, description, priority, assignee,
                            labels_json, comments_json, checklist_json, position, created_at, updated_at

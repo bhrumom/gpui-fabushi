@@ -1299,52 +1299,6 @@ impl AppShell {
         cx.notify();
         self.auto_accept_enabled
     }
-
-    /// Cycles the primary agent mode (`Build` -> `Plan` -> `Explore`) on `Tab` / `Shift+Tab` (`backtab`).
-    pub fn cycle_agent_mode_shortcut(
-        &mut self,
-        reverse: bool,
-        cx: &mut Context<Self>,
-    ) -> &'static str {
-        let mode = self.composer.update(cx, |composer, ccx| {
-            let next = composer.cycle_agent_mode(reverse);
-            ccx.notify();
-            next
-        });
-        self.stage.update(cx, |st, scx| {
-            st.set_hud_agent_mode(mode);
-            scx.notify();
-        });
-        let next = match mode {
-            fabushi_agent::opencode::AgentMode::Build => "Build",
-            fabushi_agent::opencode::AgentMode::Plan => "Plan",
-            fabushi_agent::opencode::AgentMode::Explore => "Explore",
-        };
-        self.active_agent_mode = next;
-        cx.notify();
-        next
-    }
-
-    /// Handles `Ctrl+B` background detach with a strict safe no-op guard when idle (`!can_background`).
-    pub fn handle_ctrl_b_background_task(
-        &mut self,
-        can_background: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !can_background {
-            return false;
-        }
-        let stage_detached = self.stage.update(cx, |st, scx| {
-            let ok = st.try_background_detach();
-            if ok {
-                scx.notify();
-            }
-            ok
-        });
-        stage_detached || self.try_background_active_work(can_background, cx)
-    }
-
-
 }
 
 #[cfg(test)]

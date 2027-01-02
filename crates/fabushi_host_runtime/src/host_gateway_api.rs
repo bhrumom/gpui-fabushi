@@ -1,6 +1,5 @@
 use std::collections::{HashMap, VecDeque};
 
-use serde_json::Value;
 
 pub const CREATE_AGENT_NONCE_LEDGER_CAP: usize = 64;
 pub const DISABLE_SEND_ACCEPT_RETURN_ENV: &str = "SAND_DISABLE_SEND_ACCEPT_RETURN";

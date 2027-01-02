@@ -148,40 +148,7 @@ pub fn format_authoritative_timestamp(raw_ts: Option<i64>) -> String {
         .unwrap_or_default()
 }
 
-pub fn derive_initials(title: &str) -> String {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    if words.len() >= 2 {
-        let two: String = words
-            .iter()
-            .filter_map(|w| {
-                w.chars()
-                    .find(|c| c.is_alphanumeric())
-                    .or_else(|| w.chars().next())
-            })
-            .take(2)
-            .collect();
-        if !two.is_empty() {
-            return two.to_uppercase();
-        }
-    }
-    let single = words.first().copied().unwrap_or(trimmed);
-    let alnum: Vec<char> = single.chars().filter(|c| c.is_alphanumeric()).collect();
-    if !alnum.is_empty() {
-        if alnum.iter().all(|c| c.is_ascii_digit()) {
-            return alnum.into_iter().take(2).collect();
-        }
-        return alnum[0].to_uppercase().collect();
-    }
-    single
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_default()
-}
+pub use fabushi_desktop_ui::shared_helpers::derive_initials;
 
 /// Strictly validates URLs used by inline keyboard buttons (`Url`, `WebApp`, `LoginUrl`)
 /// and `CallbackQueryAnswered.url`. Allows ONLY `http://`, `https://`, and `tg://` schemes,

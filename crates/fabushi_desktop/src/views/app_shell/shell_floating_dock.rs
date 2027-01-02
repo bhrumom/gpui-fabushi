@@ -11,7 +11,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use fabushi_media::media::audio::{MusicPlaybackState, MusicRepeatMode};
 use fabushi_proto::creations::{
-    BookRichBlock, CoverArtwork, MusicUserState, UpsertCreationStateRequest, UserCreationDto,
+    BookRichBlock, CoverArtwork, UpsertCreationStateRequest, UserCreationDto,
 };
 use fabushi_proto::miniapp_contracts::MiniAppLaunchMode;
 
@@ -1410,8 +1410,8 @@ impl AppShell {
             let st_opt = cid.as_deref().and_then(|c| h.my_creation_states.get(c));
             let loved = st_opt.is_some_and(|s| s.favorite);
             let local_plays = st_opt
-                .and_then(|s| serde_json::from_value::<MusicUserState>(s.state_json.clone()).ok())
-                .map(|m| m.play_count as u64)
+                .and_then(|s| s.state_json.get("play_count"))
+                .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
             let catalog_plays = cid
                 .as_deref()
@@ -1616,17 +1616,7 @@ impl AppShell {
                                     }),
                             )
                             .child(
-                                div()
-                                    .id("floating-music-close-btn")
-                                    .cursor_pointer()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded_full()
-                                    .bg(subtle_glass)
-                                    .hover(move |s| s.bg(hover_glass))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                dock_round_glass_btn("floating-music-close-btn", 28.0, subtle_glass, hover_glass)
                                     .text_size(px(14.0))
                                     .text_color(text_white)
                                     .on_mouse_down(
@@ -2153,17 +2143,7 @@ impl AppShell {
                             .justify_center()
                             .gap(px(transport_gap))
                             .child(
-                                div()
-                                    .id("floating-music-prev-btn")
-                                    .cursor_pointer()
-                                    .w(px(42.0))
-                                    .h(px(42.0))
-                                    .rounded_full()
-                                    .bg(subtle_glass)
-                                    .hover(move |s| s.bg(hover_glass))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                dock_round_glass_btn("floating-music-prev-btn", 42.0, subtle_glass, hover_glass)
                                     .text_size(px(17.0))
                                     .text_color(text_white)
                                     .on_mouse_down(
@@ -2227,17 +2207,7 @@ impl AppShell {
                                     )),
                             )
                             .child(
-                                div()
-                                    .id("floating-music-next-btn")
-                                    .cursor_pointer()
-                                    .w(px(42.0))
-                                    .h(px(42.0))
-                                    .rounded_full()
-                                    .bg(subtle_glass)
-                                    .hover(move |s| s.bg(hover_glass))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                dock_round_glass_btn("floating-music-next-btn", 42.0, subtle_glass, hover_glass)
                                     .text_size(px(17.0))
                                     .text_color(text_white)
                                     .on_mouse_down(
@@ -3248,17 +3218,7 @@ impl AppShell {
                                 )
                             })
                             .child(
-                                div()
-                                    .id("floating-game-close-btn")
-                                    .cursor_pointer()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded_full()
-                                    .bg(subtle_glass)
-                                    .hover(move |s| s.bg(hover_glass))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
+                                dock_round_glass_btn("floating-game-close-btn", 28.0, subtle_glass, hover_glass)
                                     .text_size(px(14.0))
                                     .text_color(text_white)
                                     .on_mouse_down(
@@ -3353,14 +3313,7 @@ impl AppShell {
                 moves_used,
                 ..
             } => {
-                div()
-                    .p(px(18.0))
-                    .rounded(px(14.0))
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border_col)
-                    .flex()
-                    .flex_col()
+                dock_card_shell(18.0, card_bg, border_col)
                     .items_center()
                     .gap(px(12.0))
                     .child(
@@ -3430,16 +3383,9 @@ impl AppShell {
                 selected_choice,
                 awaiting_next,
                 ..
-            } => div()
+            } => dock_card_shell(20.0, card_bg, border_col)
                 .w_full()
                 .max_w(px(560.0))
-                .p(px(20.0))
-                .rounded(px(14.0))
-                .bg(card_bg)
-                .border_1()
-                .border_color(border_col)
-                .flex()
-                .flex_col()
                 .gap(px(12.0))
                 .child(
                     div()
@@ -3519,16 +3465,9 @@ impl AppShell {
                 body,
                 choices,
                 ..
-            } => div()
+            } => dock_card_shell(20.0, card_bg, border_col)
                 .w_full()
                 .max_w(px(580.0))
-                .p(px(20.0))
-                .rounded(px(14.0))
-                .bg(card_bg)
-                .border_1()
-                .border_color(border_col)
-                .flex()
-                .flex_col()
                 .gap(px(12.0))
                 .child(
                     div()
@@ -3575,16 +3514,9 @@ impl AppShell {
                 total_pairs,
                 moves,
                 ..
-            } => div()
+            } => dock_card_shell(16.0, card_bg, border_col)
                 .w_full()
                 .max_w(px(((cols.max(2) as f32) * 86.0).min(560.0)))
-                .p(px(16.0))
-                .rounded(px(14.0))
-                .bg(card_bg)
-                .border_1()
-                .border_color(border_col)
-                .flex()
-                .flex_col()
                 .items_center()
                 .gap(px(10.0))
                 .child(
@@ -3654,14 +3586,7 @@ impl AppShell {
             } => {
                 let b = bot_username.clone();
                 let s = short_name.clone();
-                div()
-                    .p(px(22.0))
-                    .rounded(px(14.0))
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border_col)
-                    .flex()
-                    .flex_col()
+                dock_card_shell(22.0, card_bg, border_col)
                     .items_center()
                     .gap(px(12.0))
                     .child(
@@ -3703,16 +3628,9 @@ impl AppShell {
                 entities,
                 ticks_simulated,
                 ..
-            } => div()
+            } => dock_card_shell(22.0, card_bg, border_col)
                 .w_full()
                 .max_w(px(460.0))
-                .p(px(22.0))
-                .rounded(px(14.0))
-                .bg(card_bg)
-                .border_1()
-                .border_color(border_col)
-                .flex()
-                .flex_col()
                 .items_center()
                 .gap(px(8.0))
                 .child(
@@ -3746,14 +3664,7 @@ impl AppShell {
             } => {
                 let w = grid_width.clamp(6, 20);
                 let h = grid_height.clamp(6, 16);
-                div()
-                    .p(px(14.0))
-                    .rounded(px(14.0))
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border_col)
-                    .flex()
-                    .flex_col()
+                dock_card_shell(14.0, card_bg, border_col)
                     .gap(px(2.0))
                     .children((0..h).map(|y| {
                         div().flex().gap(px(2.0)).children((0..w).map(|x| {
@@ -4193,6 +4104,36 @@ fn render_floating_book_block(
 /// Pure transition helper exported for unit testing and cross-module callers.
 pub fn global_floating_dock_allows_occlusion(dock: &GlobalFloatingDockState) -> bool {
     dock.is_full_view()
+}
+
+fn dock_card_shell(pad_px: f32, card_bg: Rgba, border_col: Rgba) -> Div {
+    div()
+        .p(px(pad_px))
+        .rounded(px(14.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(border_col)
+        .flex()
+        .flex_col()
+}
+
+fn dock_round_glass_btn(
+    id: impl Into<ElementId>,
+    size_px: f32,
+    subtle_glass: Rgba,
+    hover_glass: Rgba,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .w(px(size_px))
+        .h(px(size_px))
+        .rounded_full()
+        .bg(subtle_glass)
+        .hover(move |s| s.bg(hover_glass))
+        .flex()
+        .items_center()
+        .justify_center()
 }
 
 #[cfg(test)]

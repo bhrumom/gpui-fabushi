@@ -8,10 +8,7 @@ use uuid::Uuid;
 
 use crate::storage::store_db::{live_db_handle_count, release_live_db_handle};
 
-use super::agent_db::{
-    parse_transcript_entry, AgentDbProjectionError, SandAgentDb, SandAgentDbOptions,
-    SessionWorkResultReceipt, KV_ORIGIN, KV_PARTNERS, KV_PROFILE_SNAPSHOT, KV_PURPOSE,
-};
+use super::agent_db::{parse_transcript_entry, AgentDbProjectionError, SandAgentDb, SessionWorkResultReceipt, KV_ORIGIN, KV_PARTNERS, KV_PROFILE_SNAPSHOT, KV_PURPOSE};
 use super::agent_db_recovery::{open_configured_db, DbRecoveryOptions};
 use super::agent_db_schema::{GET_KV_SQL, LIST_TRANSCRIPT_ENTRIES_SQL, NEWEST_DIVIDER_ANCHOR_TIMESTAMP_SQL};
 use super::agent_db_transcript_pages::{
@@ -19,11 +16,7 @@ use super::agent_db_transcript_pages::{
     TranscriptPageQuery, TranscriptWindow, TranscriptWindowQuery,
 };
 use super::ocrm_agent_db_persisted_metadata::valid_agent_purpose;
-use super::ocrm_agent_db_persisted_ops::{
-    branch_reply_counts_from_entries, main_transcript_entries_from_entries,
-    read_branched_entries_from_db, read_transcript_entries_from_db,
-    read_transcript_entry_from_db, thread_descendants_from_entries,
-};
+use super::ocrm_agent_db_persisted_ops::{branch_reply_counts_from_entries, read_branched_entries_from_db, read_transcript_entries_from_db, read_transcript_entry_from_db, thread_descendants_from_entries};
 
 impl SandAgentDb {
     pub fn get_agent_profile_prompt_snapshot(

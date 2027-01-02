@@ -67,6 +67,34 @@ pub struct ActionOutcome {
     pub extracted_text: Option<String>,
 }
 
+impl ActionOutcome {
+    pub(crate) fn ok_coords(operation: &str, duration_ms: u64, x: f64, y: f64) -> Self {
+        Self {
+            ok: true,
+            operation: operation.to_string(),
+            duration_ms,
+            matched_strategy: Some("coords".to_string()),
+            matched_selector: None,
+            x: Some(x),
+            y: Some(y),
+            extracted_text: None,
+        }
+    }
+
+    pub(crate) fn ok_bare(operation: &str, duration_ms: u64) -> Self {
+        Self {
+            ok: true,
+            operation: operation.to_string(),
+            duration_ms,
+            matched_strategy: None,
+            matched_selector: None,
+            x: None,
+            y: None,
+            extracted_text: None,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct OffscreenFrameBuffer {
     pub width: u32,
@@ -860,16 +888,7 @@ pub trait BrowserSessionBackend: Send + Sync {
             })
             .await?;
         }
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "click_coords".to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            matched_strategy: Some("coords".to_string()),
-            matched_selector: None,
-            x: Some(x),
-            y: Some(y),
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_coords("click_coords", started.elapsed().as_millis() as u64, x, y))
     }
 
     /// Smoothly moves the pointer to `(x, y)` over `steps.clamp(1, 64)` incremental `Move` events.
@@ -900,16 +919,7 @@ pub trait BrowserSessionBackend: Send + Sync {
             })
             .await?;
         }
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "mouse_move_steps".to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            matched_strategy: Some("coords".to_string()),
-            matched_selector: None,
-            x: Some(x),
-            y: Some(y),
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_coords("mouse_move_steps", started.elapsed().as_millis() as u64, x, y))
     }
 
     /// Dispatches a pointer `Down` event at `(x, y)` with `button` and `click_count`.
@@ -943,16 +953,7 @@ pub trait BrowserSessionBackend: Send + Sync {
             modifiers: 0,
         })
         .await?;
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "mouse_down".to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            matched_strategy: Some("coords".to_string()),
-            matched_selector: None,
-            x: Some(x),
-            y: Some(y),
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_coords("mouse_down", started.elapsed().as_millis() as u64, x, y))
     }
 
     /// Dispatches a pointer `Up` event at `(x, y)` with `button` and `click_count`.
@@ -986,16 +987,7 @@ pub trait BrowserSessionBackend: Send + Sync {
             modifiers: 0,
         })
         .await?;
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "mouse_up".to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            matched_strategy: Some("coords".to_string()),
-            matched_selector: None,
-            x: Some(x),
-            y: Some(y),
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_coords("mouse_up", started.elapsed().as_millis() as u64, x, y))
     }
 
     /// Dispatches a pointer wheel scroll at explicit viewport coordinates `(x, y)`.
@@ -1023,16 +1015,7 @@ pub trait BrowserSessionBackend: Send + Sync {
             modifiers: 0,
         })
         .await?;
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "mouse_wheel_at".to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            matched_strategy: Some("coords".to_string()),
-            matched_selector: None,
-            x: Some(x),
-            y: Some(y),
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_coords("mouse_wheel_at", started.elapsed().as_millis() as u64, x, y))
     }
 
     /// Fills a locator honoring [`FillOptions`] (`is_secret`, `clear_first`, plus HTML5
@@ -1072,16 +1055,7 @@ pub trait BrowserSessionBackend: Send + Sync {
             modifiers: spec.modifiers,
         })
         .await?;
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "keyboard_down".to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            matched_strategy: None,
-            matched_selector: None,
-            x: None,
-            y: None,
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_bare("keyboard_down", started.elapsed().as_millis() as u64))
     }
 
     /// Releases a previously held `key`.
@@ -1099,16 +1073,7 @@ pub trait BrowserSessionBackend: Send + Sync {
             modifiers: spec.modifiers,
         })
         .await?;
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "keyboard_up".to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            matched_strategy: None,
-            matched_selector: None,
-            x: None,
-            y: None,
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_bare("keyboard_up", started.elapsed().as_millis() as u64))
     }
 
     /// Types `text` character-by-character with an optional per-keystroke `delay_ms`.
@@ -1127,16 +1092,7 @@ pub trait BrowserSessionBackend: Send + Sync {
                 tokio::time::sleep(delay).await;
             }
         }
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "keyboard_type".to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            matched_strategy: None,
-            matched_selector: None,
-            x: None,
-            y: None,
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_bare("keyboard_type", started.elapsed().as_millis() as u64))
     }
 
     /// Selects zero (clears selection), one, or multiple options on a `<select>` (including
@@ -5039,16 +4995,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             return Err(e);
         }
         let duration_ms = self.record_op("drag_coords", &label, started, true, None);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "drag_coords".to_string(),
-            duration_ms,
-            matched_strategy: Some("coords".to_string()),
-            matched_selector: None,
-            x: Some(to_x),
-            y: Some(to_y),
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_coords("drag_coords", duration_ms, to_x, to_y))
     }
 
     async fn scroll_target_into_view_or_container(
@@ -5442,16 +5389,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             return Err(e);
         }
         let duration_ms = self.record_op("click_coords", &label, started, true, None);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "click_coords".to_string(),
-            duration_ms,
-            matched_strategy: Some("coords".to_string()),
-            matched_selector: None,
-            x: Some(x),
-            y: Some(y),
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_coords("click_coords", duration_ms, x, y))
     }
 
     async fn mouse_move_steps(
@@ -5493,16 +5431,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             }
         }
         let duration_ms = self.record_op("mouse_move_steps", &label, started, true, None);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "mouse_move_steps".to_string(),
-            duration_ms,
-            matched_strategy: Some("coords".to_string()),
-            matched_selector: None,
-            x: Some(x),
-            y: Some(y),
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_coords("mouse_move_steps", duration_ms, x, y))
     }
 
     async fn mouse_down(
@@ -5539,16 +5468,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         })
         .await?;
         let duration_ms = self.record_op("mouse_down", &label, started, true, None);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "mouse_down".to_string(),
-            duration_ms,
-            matched_strategy: Some("coords".to_string()),
-            matched_selector: None,
-            x: Some(x),
-            y: Some(y),
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_coords("mouse_down", duration_ms, x, y))
     }
 
     async fn mouse_up(
@@ -5585,16 +5505,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         })
         .await?;
         let duration_ms = self.record_op("mouse_up", &label, started, true, None);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "mouse_up".to_string(),
-            duration_ms,
-            matched_strategy: Some("coords".to_string()),
-            matched_selector: None,
-            x: Some(x),
-            y: Some(y),
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_coords("mouse_up", duration_ms, x, y))
     }
 
     async fn mouse_wheel_at(
@@ -5625,16 +5536,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
         })
         .await?;
         let duration_ms = self.record_op("mouse_wheel_at", &label, started, true, None);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "mouse_wheel_at".to_string(),
-            duration_ms,
-            matched_strategy: Some("coords".to_string()),
-            matched_selector: None,
-            x: Some(x),
-            y: Some(y),
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_coords("mouse_wheel_at", duration_ms, x, y))
     }
 
     async fn keyboard_down(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
@@ -5673,16 +5575,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             return Err(err);
         }
         let duration_ms = self.record_op("keyboard_down", key, started, true, None);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "keyboard_down".to_string(),
-            duration_ms,
-            matched_strategy: None,
-            matched_selector: None,
-            x: None,
-            y: None,
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_bare("keyboard_down", duration_ms))
     }
 
     async fn keyboard_up(&self, key: &str) -> Result<ActionOutcome, BotBrowserError> {
@@ -5711,16 +5604,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             return Err(err);
         }
         let duration_ms = self.record_op("keyboard_up", key, started, true, None);
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "keyboard_up".to_string(),
-            duration_ms,
-            matched_strategy: None,
-            matched_selector: None,
-            x: None,
-            y: None,
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_bare("keyboard_up", duration_ms))
     }
 
     async fn keyboard_type(
@@ -5754,16 +5638,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
             true,
             None,
         );
-        Ok(ActionOutcome {
-            ok: true,
-            operation: "keyboard_type".to_string(),
-            duration_ms,
-            matched_strategy: None,
-            matched_selector: None,
-            x: None,
-            y: None,
-            extracted_text: None,
-        })
+        Ok(ActionOutcome::ok_bare("keyboard_type", duration_ms))
     }
 
     async fn select_options_multi(
@@ -5982,16 +5857,7 @@ impl BrowserSessionBackend for CdpBrowserBackend {
                     true,
                     Some(format!("state={state:?}")),
                 );
-                return Ok(ActionOutcome {
-                    ok: true,
-                    operation: "wait_for_locator_state".to_string(),
-                    duration_ms,
-                    matched_strategy: None,
-                    matched_selector: None,
-                    x: None,
-                    y: None,
-                    extracted_text: None,
-                });
+                return Ok(ActionOutcome::ok_bare("wait_for_locator_state", duration_ms));
             }
 
             consecutive_transient_cdp = 0;
@@ -9308,6 +9174,30 @@ pub fn url_matches_pattern(url: &str, pattern: &str) -> Result<bool, BotBrowserE
             "URL wait pattern cannot be empty".to_string(),
         ));
     }
+    fn cached_url_regex(
+        cache_key: String,
+        build: impl FnOnce() -> Result<regex::Regex, BotBrowserError>,
+    ) -> Result<regex::Regex, BotBrowserError> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        const MAX_CACHED_URL_REGEXES: usize = 256;
+        static CACHE: OnceLock<Mutex<HashMap<String, regex::Regex>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(re) = guard.get(&cache_key) {
+                return Ok(re.clone());
+            }
+        }
+        let re = build()?;
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_CACHED_URL_REGEXES {
+                guard.clear();
+            }
+            guard.insert(cache_key, re.clone());
+        }
+        Ok(re)
+    }
+
     if let Some(raw_re) = pat.strip_prefix("regex:").or_else(|| pat.strip_prefix("re:")) {
         let re_src = raw_re.trim();
         if re_src.is_empty() || re_src.len() > 512 {
@@ -9315,42 +9205,43 @@ pub fn url_matches_pattern(url: &str, pattern: &str) -> Result<bool, BotBrowserE
                 "regex URL pattern must be 1..=512 bytes".to_string(),
             ));
         }
-        let re = regex::RegexBuilder::new(re_src)
-            .size_limit(1 << 20)
-            .build()
-            .map_err(|e| BotBrowserError::Cdp(format!("invalid URL regex '{re_src}': {e}")))?;
+        let re = cached_url_regex(format!("re:{re_src}"), || {
+            regex::RegexBuilder::new(re_src)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| BotBrowserError::Cdp(format!("invalid URL regex '{re_src}': {e}")))
+        })?;
         return Ok(re.is_match(url));
     }
     if pat.contains('*') || pat.contains('?') {
-        let mut re_str = String::with_capacity(pat.len() * 2 + 4);
-        re_str.push('^');
-        let chars: Vec<char> = pat.chars().collect();
-        let mut i = 0usize;
-        while i < chars.len() {
-            if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
-                if i + 2 < chars.len() && chars[i + 2] == '/' {
-                    re_str.push_str("(?:.*/)?");
-                    i += 3;
+        let re = cached_url_regex(format!("glob:{pat}"), || {
+            let mut re_str = String::with_capacity(pat.len() * 2 + 4);
+            re_str.push('^');
+            let mut it = pat.chars().peekable();
+            let mut utf8_buf = [0u8; 4];
+            while let Some(ch) = it.next() {
+                if ch == '*' && it.peek() == Some(&'*') {
+                    it.next();
+                    if it.peek() == Some(&'/') {
+                        it.next();
+                        re_str.push_str("(?:.*/)?");
+                    } else {
+                        re_str.push_str(".*");
+                    }
+                } else if ch == '*' {
+                    re_str.push_str("[^/]*");
+                } else if ch == '?' {
+                    re_str.push('.');
                 } else {
-                    re_str.push_str(".*");
-                    i += 2;
+                    re_str.push_str(&regex::escape(ch.encode_utf8(&mut utf8_buf)));
                 }
-            } else if chars[i] == '*' {
-                re_str.push_str("[^/]*");
-                i += 1;
-            } else if chars[i] == '?' {
-                re_str.push('.');
-                i += 1;
-            } else {
-                re_str.push_str(&regex::escape(&chars[i].to_string()));
-                i += 1;
             }
-        }
-        re_str.push('$');
-        let re = regex::RegexBuilder::new(&re_str)
-            .size_limit(1 << 20)
-            .build()
-            .map_err(|e| BotBrowserError::Cdp(format!("invalid URL glob '{pat}': {e}")))?;
+            re_str.push('$');
+            regex::RegexBuilder::new(&re_str)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| BotBrowserError::Cdp(format!("invalid URL glob '{pat}': {e}")))
+        })?;
         if re.is_match(url) {
             return Ok(true);
         }

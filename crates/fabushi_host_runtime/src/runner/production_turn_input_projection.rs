@@ -9,9 +9,7 @@ use crate::extensions::session::typed_replay::TypedReplayEntry;
 
 use super::conversation_state::RecentUserMessage;
 use super::production_agent_checkpoint::AgentStateCheckpointSink;
-use super::prompt_collector_glue::{
-    PromptCollectorTurnAction, collect_turn_action_for_projection,
-};
+use super::prompt_collector_glue::PromptCollectorTurnAction;
 use super::routed_provider_runtime::RoutedProviderCancellation;
 use super::turn_agent_composition::TurnAgentComposition;
 use super::TurnRunOptions;

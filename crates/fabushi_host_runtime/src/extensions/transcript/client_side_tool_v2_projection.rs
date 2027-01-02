@@ -1,8 +1,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Map, Number, Value};
 
-use crate::extensions::inference::provider_session::{ProviderSessionError, RoutedToolDefinition};
-use crate::extensions::transcript::client_side_tool_v2_producer::ClientSideToolV2ProducedValue;
+use crate::extensions::inference::provider_session::RoutedToolDefinition;
 
 const CALL_TYPE: &str = "aiserver.v1.ClientSideToolV2Call";
 const RESULT_TYPE: &str = "aiserver.v1.ClientSideToolV2Result";

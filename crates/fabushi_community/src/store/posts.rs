@@ -40,7 +40,7 @@ pub(crate) fn load_poll_for_post_conn(
         opt.bot_votes = 0;
     }
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT option_id, actor_kind, COUNT(*) FROM community_poll_votes
              WHERE post_id = ?1 GROUP BY option_id, actor_kind",
         )
@@ -81,7 +81,7 @@ pub(crate) fn load_poll_for_post_conn(
     poll.viewer_voted_option_ids.clear();
     if let Some(vid) = viewer_actor_id {
         let mut vstmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT option_id FROM community_poll_votes WHERE post_id = ?1 AND actor_id = ?2",
             )
             .map_err(|e| db_err("prepare viewer poll votes", e))?;
@@ -102,7 +102,7 @@ pub(crate) fn load_awards_conn(
     target_id: &str,
 ) -> Result<Vec<PostAwardDto>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT aw.award_id, aw.award_kind, aw.icon_emoji, aw.giver_actor_id, a.handle, aw.message, aw.created_at_ms
              FROM community_awards aw
              JOIN community_actors a ON a.actor_id = aw.giver_actor_id
@@ -172,7 +172,7 @@ fn load_embedded_summary_conn(
 
 pub fn list_post_edits_conn(conn: &Connection, post_id: &str) -> Result<Vec<PostEditRevisionDto>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT revision, previous_title, previous_body_markdown, edited_at_ms
              FROM community_post_edits WHERE post_id = ?1 ORDER BY revision ASC",
         )
@@ -890,7 +890,7 @@ pub fn create_post_tx(
     // Fetch recent bodies for duplicate spam guard
     let recent_bodies: Vec<String> = {
         let mut stmt = tx
-            .prepare("SELECT body_markdown FROM community_posts WHERE author_actor_id = ?1 ORDER BY created_at_ms DESC LIMIT 5")
+            .prepare_cached("SELECT body_markdown FROM community_posts WHERE author_actor_id = ?1 ORDER BY created_at_ms DESC LIMIT 5")
             .map_err(|e| db_err("prepare recent bodies", e))?;
         let rows = stmt
             .query_map(params![author_actor_id], |r| r.get::<_, String>(0))
@@ -1945,7 +1945,7 @@ pub fn publish_due_scheduled_posts_tx(
     now_ms: i64,
 ) -> Result<Vec<CommunityPostDto>> {
     let mut stmt = tx
-        .prepare(
+        .prepare_cached(
             "SELECT post_id, author_actor_id, community_id, upvotes, downvotes, is_removed, thread_index
              FROM community_posts
              WHERE status = 'scheduled' AND scheduled_at_ms IS NOT NULL AND scheduled_at_ms <= ?1
@@ -2001,7 +2001,7 @@ pub fn publish_due_scheduled_posts_tx(
 
 pub fn close_expired_polls_tx(tx: &Transaction<'_>, now_ms: i64) -> Result<Vec<String>> {
     let mut stmt = tx
-        .prepare(
+        .prepare_cached(
             "SELECT post_id FROM community_posts
              WHERE poll_is_closed = 0 AND poll_closes_at_ms IS NOT NULL AND poll_closes_at_ms <= ?1",
         )
@@ -2240,7 +2240,7 @@ impl CommunityStore {
             let mut ids = Vec::new();
             let root_id = post.thread_root_id.as_deref().unwrap_or(&post.post_id);
             let mut stmt = conn
-                .prepare("SELECT post_id FROM community_posts WHERE post_id = ?1 OR thread_root_id = ?1 ORDER BY thread_index ASC")
+                .prepare_cached("SELECT post_id FROM community_posts WHERE post_id = ?1 OR thread_root_id = ?1 ORDER BY thread_index ASC")
                 .map_err(|e| db_err("prepare thread pool", e))?;
             let rows = stmt
                 .query_map(params![root_id], |r| r.get::<_, String>(0))
@@ -2426,7 +2426,7 @@ mod perf_proof_tests {
                 return Ok(true);
             }
             let mut stmt = conn
-                .prepare("SELECT media_json FROM community_posts WHERE status = 'published' AND is_removed = 0 AND media_json != '[]'")
+                .prepare_cached("SELECT media_json FROM community_posts WHERE status = 'published' AND is_removed = 0 AND media_json != '[]'")
                 .map_err(|e| db_err("naive post", e))?;
             for r in stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| db_err("naive post q", e))? {
                 let json = r.map_err(|e| db_err("naive post row", e))?;
@@ -2437,7 +2437,7 @@ mod perf_proof_tests {
                 }
             }
             let mut cstmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT c.media_json
                      FROM community_comments c
                      JOIN community_posts p ON p.post_id = c.post_id
@@ -2486,7 +2486,7 @@ mod perf_proof_tests {
                 .map_err(|e| db_err("set comm icon", e))?;
 
                 let mut post_stmt = tx
-                    .prepare(
+                    .prepare_cached(
                         "INSERT INTO community_posts (
                             post_id, community_id, author_actor_id, post_format, title, body_markdown,
                             media_json, status, is_removed, created_at_ms, updated_at_ms
@@ -2511,7 +2511,7 @@ mod perf_proof_tests {
                 }
 
                 let mut cmt_stmt = tx
-                    .prepare(
+                    .prepare_cached(
                         "INSERT INTO community_comments (
                             comment_id, post_id, author_actor_id, body_markdown, media_json,
                             path, is_removed, is_deleted, created_at_ms, updated_at_ms

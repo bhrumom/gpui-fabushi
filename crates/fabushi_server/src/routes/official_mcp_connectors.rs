@@ -50,6 +50,8 @@ pub struct ExposedConnectorTool {
     pub description: String,
     pub input_schema: Value,
     pub allowed: bool,
+    /// Sensitivity tier (`"Standard"` or `"Vault"`).
+    pub sensitivity: String,
     /// Name of the injected account-routing parameter (`"account"` or `"connector_account"`)
     /// when `>= 2` authorized accounts are connected for this connector.
     pub account_param_name: Option<String>,
@@ -58,19 +60,18 @@ pub struct ExposedConnectorTool {
 }
 
 pub fn is_connector_allowed(verified: &McpVerifiedAccessToken, app_id: &str) -> bool {
-    if verified.allowed_connector_ids.is_empty()
-        || verified
-            .allowed_connector_ids
-            .iter()
-            .any(|allowed| allowed == "*")
-    {
-        return true;
-    }
-    let base_id = base_app_id_for(app_id);
-    verified
-        .allowed_connector_ids
-        .iter()
-        .any(|allowed| allowed == app_id || allowed == base_id)
+    crate::routes::mcp_vault_policy::is_connector_allowed_with_vault_gate(verified, app_id, None)
+}
+
+pub fn is_marketplace_connection_allowed(
+    verified: &McpVerifiedAccessToken,
+    conn: &MarketplaceConnectionDto,
+) -> bool {
+    crate::routes::mcp_vault_policy::is_connector_allowed_with_vault_gate(
+        verified,
+        &conn.app_id,
+        Some(&conn.metadata),
+    )
 }
 
 pub fn has_any_connector_scope(verified: &McpVerifiedAccessToken) -> bool {
@@ -326,6 +327,12 @@ pub fn resolve_account_for_exposed_tool(
     exposed: &ExposedConnectorTool,
     raw_args: &Value,
 ) -> std::result::Result<(String, Value), String> {
+    if !exposed.allowed {
+        return Err(format!(
+            "Tool `{}` on connector `{}` (`{}`) is not authorized (requires explicit connector allowlist entry and matching `vault:*` OAuth scope when sensitivity is Vault).",
+            exposed.exposed_name, exposed.connector_name, exposed.app_id
+        ));
+    }
     let mut forwarded = raw_args.clone();
     let selector_key = exposed.account_param_name.as_deref();
     let selector_val = if let Some(key) = selector_key {
@@ -428,7 +435,7 @@ pub fn build_user_connector_tool_catalog(
                 account_label: c.account_label.clone(),
                 is_default: is_default_account_connection(c)
                     || (idx == 0 && !conns.iter().any(|x| is_default_account_connection(x))),
-                allowed: is_connector_allowed(verified, &c.app_id),
+                allowed: is_marketplace_connection_allowed(verified, c),
             })
             .collect();
 
@@ -504,6 +511,24 @@ pub fn build_user_connector_tool_catalog(
                 (normalized_schema, None)
             };
 
+            let group_is_vault = conns.iter().any(|c| {
+                crate::routes::mcp_vault_policy::is_vault_sensitivity_connector(
+                    &c.app_id,
+                    None,
+                    Some(&c.metadata),
+                )
+            });
+            let tool_allowed = if group_is_vault {
+                allowed
+                    && crate::routes::mcp_vault_policy::has_required_vault_scope_for_tool(
+                        &verified.scopes,
+                        &tool.name,
+                    )
+            } else {
+                allowed
+            };
+            let sensitivity_label = if group_is_vault { "Vault" } else { "Standard" };
+
             catalog.push(ExposedConnectorTool {
                 exposed_name,
                 upstream_name: tool.name.clone(),
@@ -518,7 +543,8 @@ pub fn build_user_connector_tool_catalog(
                     &tool.description,
                 ),
                 input_schema: final_schema,
-                allowed,
+                allowed: tool_allowed,
+                sensitivity: sensitivity_label.to_string(),
                 account_param_name,
                 accounts: accounts.clone(),
             });
@@ -550,11 +576,21 @@ pub fn list_user_exposed_mcp_tools(
         .into_iter()
         .filter(|entry| entry.allowed)
         .map(|entry| {
-            json!({
-                "name": entry.exposed_name,
-                "description": entry.description,
-                "inputSchema": entry.input_schema,
-            })
+            if entry.sensitivity == "Vault" {
+                json!({
+                    "name": entry.exposed_name,
+                    "description": entry.description,
+                    "inputSchema": entry.input_schema,
+                    "sensitivity": "Vault",
+                    "annotations": { "sensitivity": "Vault" },
+                })
+            } else {
+                json!({
+                    "name": entry.exposed_name,
+                    "description": entry.description,
+                    "inputSchema": entry.input_schema,
+                })
+            }
         })
         .collect()
 }
@@ -694,7 +730,7 @@ pub fn build_connectors_inventory_json(
     let mut groups_map: BTreeMap<String, Vec<&MarketplaceConnectionDto>> = BTreeMap::new();
 
     for conn in &conns {
-        if !is_connector_allowed(verified, &conn.app_id) {
+        if !is_marketplace_connection_allowed(verified, conn) {
             continue;
         }
         let base_id = base_app_id_for(&conn.app_id);
@@ -840,7 +876,7 @@ pub fn build_initialize_instructions(
                 c,
                 state.config.ssrf_allow_private_nets,
             )
-            && is_connector_allowed(verified, &c.app_id)
+            && is_marketplace_connection_allowed(verified, c)
         {
             groups
                 .entry(base_app_id_for(&c.app_id).to_string())

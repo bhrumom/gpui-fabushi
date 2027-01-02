@@ -45,6 +45,7 @@ pub mod magpie_api;
 pub mod marketplace;
 pub mod marketplace_support;
 pub mod mcp_oauth;
+pub mod mcp_vault_policy;
 pub mod media;
 pub mod messages;
 pub mod miniapp_auth;
